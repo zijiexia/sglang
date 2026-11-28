@@ -5,15 +5,14 @@
 //
 // It replaces `route_warp` + `mask_topk_ids` + `deep_gemm.mega_moe_pre_dispatch`
 // (nvfp4) with the same bytes:
-//   - warp 0 of each token's CTA runs `route_warp_token`, the routing body of
+//   - an extra warp of each token's CTA runs `route_warp_token`, the routing body of
 //     `route_warp_kernel`, so ids, slot order and weights are bit-identical;
 //     padded rows keep their weights and get id -1, as `mask_topk_ids` leaves
 //     them;
 //   - every thread runs the pre-dispatch quantizer: 8 bf16 per thread, 16-wide
 //     groups (2 threads), UE4M3 group scales over a per-token fp32 outer scale.
-//     DeepGEMM JIT-compiles it with --use_fast_math; this TU is built without
-//     it (route_warp's exactness needs that), so the divisions, reciprocal and
-//     maxima the fast-math build emits are spelled out below;
+//     same expressions, IEEE division and reciprocal as the pre-dispatch build
+//     (checked byte for byte; this TU has no fast-math, which route_warp needs);
 //   - trailing CTAs fill topk rows [num_tokens, pad_rows) with (-1, 0).
 
 #pragma once
@@ -33,44 +32,7 @@
 
 namespace sglang {
 
-namespace device::megamoe_stage::ptx {
-
-// What nvcc --use_fast_math emits for `a / b`, `1.0f / a`, `a * b`, fmaxf.
-SGL_DEVICE float div_ftz(float a, float b) {
-  float y;
-  asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
-  return y;
-}
-
-SGL_DEVICE float rcp_ftz(float a) {
-  float y;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(a));
-  return y;
-}
-
-SGL_DEVICE float mul_ftz(float a, float b) {
-  float y;
-  asm("mul.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
-  return y;
-}
-
-SGL_DEVICE float max_ftz(float a, float b) {
-  float y;
-  asm("max.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
-  return y;
-}
-
-SGL_DEVICE float abs_ftz(float a) {
-  float y;
-  asm("abs.ftz.f32 %0, %1;" : "=f"(y) : "f"(a));
-  return y;
-}
-
-}  // namespace device::megamoe_stage::ptx
-
 namespace moe::megamoe_stage {
-
-namespace ptx = device::megamoe_stage::ptx;
 
 struct StageParams {
   const bf16_t* __restrict__ x;                // [T, H], row stride `x_stride`
@@ -87,7 +49,7 @@ struct StageParams {
 
 // E2M1 code of v, rounding at the midpoints with ties to the even code.
 SGL_DEVICE uint32_t e2m1_code(float v) {
-  const float ax = fminf(ptx::abs_ftz(v), 6.0f);
+  const float ax = fminf(fabsf(v), 6.0f);
   uint32_t code =
       (ax > 0.25f) + (ax >= 0.75f) + (ax > 1.25f) + (ax >= 1.75f) + (ax > 2.5f) + (ax >= 3.5f) + (ax > 5.0f);
   if (v < 0.0f && code != 0u) code |= 0x8u;
@@ -98,20 +60,26 @@ template <uint32_t kWidth>
 SGL_DEVICE float xor_max(float v) {
 #pragma unroll
   for (uint32_t off = kWidth / 2; off > 0; off /= 2) {
-    v = ptx::max_ftz(v, __shfl_xor_sync(0xffffffffu, v, off));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
   }
   return v;
 }
 
+// Quant threads: 8 bf16 (one 16 B load) each. One more warp routes beside them.
+template <uint32_t kHidden>
+inline constexpr uint32_t kQuantThreads = kHidden / 8;
+template <uint32_t kHidden>
+inline constexpr uint32_t kBlockThreads = kQuantThreads<kHidden> + 32;
+
 template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL>
-__global__ __launch_bounds__(kHidden / 8) void megamoe_route_stage_kernel(
+__global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_kernel(
     const __grid_constant__ route_warp::Params rp, const __grid_constant__ StageParams sp) {
   using namespace device;
-  constexpr uint32_t kThreads = kHidden / 8;  // 8 bf16 (one 16 B load) per thread
-  constexpr uint32_t kNumWarps = kThreads / 32;
+  constexpr uint32_t kThreads = kQuantThreads<kHidden>;
+  constexpr uint32_t kNumWarps = kThreads / 32;  // quant warps
   constexpr uint32_t kNumGroups = kHidden / 16;
   constexpr uint32_t kPitch = route_warp::smem_pitch(E / 32);
-  static_assert(kHidden % 256 == 0 && kThreads <= 1024 && K <= 32);
+  static_assert(kHidden % 256 == 0 && kThreads + 32 <= 1024 && K <= 32);
   __shared__ float s_val[32 * kPitch];
   __shared__ uint32_t s_key[32 * kPitch];
   __shared__ float s_max[kNumWarps];
@@ -123,8 +91,8 @@ __global__ __launch_bounds__(kHidden / 8) void megamoe_route_stage_kernel(
   // Before any store too: the previous layer's MegaMoE kernel reads these buffer rows.
   PDLWaitPrimary<kUsePDL>();
   if (blockIdx.x >= sp.num_tokens) {
-    const uint64_t slot =
-        static_cast<uint64_t>(sp.num_tokens) * K + static_cast<uint64_t>(blockIdx.x - sp.num_tokens) * kThreads + tid;
+    const uint64_t slot = static_cast<uint64_t>(sp.num_tokens) * K +
+                          static_cast<uint64_t>(blockIdx.x - sp.num_tokens) * kBlockThreads<kHidden> + tid;
     if (slot < static_cast<uint64_t>(sp.pad_rows) * K) {
       sp.buf_topk_idx[slot] = -1;
       sp.buf_topk_weights[slot] = 0.0f;
@@ -133,7 +101,8 @@ __global__ __launch_bounds__(kHidden / 8) void megamoe_route_stage_kernel(
   }
   const uint32_t token = blockIdx.x;
 
-  if (warp_id == 0) {
+  if (warp_id == kNumWarps) {
+    // The routing warp: overlaps the quant warps, takes no part in their barrier.
     const auto [expert, w] =
         route_warp::route_warp_token<E, K, 1, 1, route_warp::Scoring::SIGMOID, fp32_t, fp32_t, true, false>(
             rp, static_cast<const fp32_t*>(rp.bias), token, lane_id, s_val, s_key);
@@ -143,6 +112,7 @@ __global__ __launch_bounds__(kHidden / 8) void megamoe_route_stage_kernel(
       sp.buf_topk_idx[off] = padded ? -1 : static_cast<int64_t>(expert);
       sp.buf_topk_weights[off] = w;
     }
+    return;
   }
 
   // ---- NVFP4: x ~= e2m1 * ue4m3(group scale) * pts, pts = row_absmax / (448 * 6) ----
@@ -155,27 +125,26 @@ __global__ __launch_bounds__(kHidden / 8) void megamoe_route_stage_kernel(
     const float2 f = __bfloat1622float2(pairs[i]);
     vals[2 * i] = f.x;
     vals[2 * i + 1] = f.y;
-    group_max = ptx::max_ftz(group_max, ptx::max_ftz(ptx::abs_ftz(f.x), ptx::abs_ftz(f.y)));
+    group_max = fmaxf(group_max, fmaxf(fabsf(f.x), fabsf(f.y)));
   }
   group_max = xor_max<2>(group_max);  // a 16-wide group is a thread pair
 
   const float warp_max = xor_max<32>(group_max);
   if (lane_id == 0) s_max[warp_id] = warp_max;
-  __syncthreads();
-  const float row_max = ptx::max_ftz(xor_max<32>(lane_id < kNumWarps ? s_max[lane_id] : 0.0f), 1e-4f);
+  asm volatile("bar.sync 1, %0;" ::"r"(kThreads) : "memory");  // the quant warps only
+  const float row_max = fmaxf(xor_max<32>(lane_id < kNumWarps ? s_max[lane_id] : 0.0f), 1e-4f);
 
-  const float pts = ptx::div_ftz(row_max, 448.0f * 6.0f);
-  const __nv_fp8_storage_t sf =
-      __nv_cvt_float_to_fp8(ptx::div_ftz(group_max, ptx::mul_ftz(pts, 6.0f)), __NV_SATFINITE, __NV_E4M3);
+  const float pts = row_max / (448.0f * 6.0f);
+  const __nv_fp8_storage_t sf = __nv_cvt_float_to_fp8(group_max / (6.0f * pts), __NV_SATFINITE, __NV_E4M3);
   const __half_raw sf_half = __nv_cvt_fp8_to_halfraw(sf, __NV_E4M3);
   const float sf_dec = __half2float(*reinterpret_cast<const __half*>(&sf_half));
-  const float inv_scale = sf_dec > 0.0f ? ptx::rcp_ftz(ptx::mul_ftz(pts, sf_dec)) : 0.0f;
+  const float inv_scale = sf_dec > 0.0f ? 1.0f / (sf_dec * pts) : 0.0f;
 
   uint32_t packed = 0;
 #pragma unroll
   for (uint32_t i = 0; i < 4; ++i) {
-    const uint32_t lo = e2m1_code(ptx::mul_ftz(vals[2 * i], inv_scale));
-    const uint32_t hi = e2m1_code(ptx::mul_ftz(vals[2 * i + 1], inv_scale));
+    const uint32_t lo = e2m1_code(vals[2 * i] * inv_scale);
+    const uint32_t hi = e2m1_code(vals[2 * i + 1] * inv_scale);
     packed |= (lo | (hi << 4)) << (8 * i);
   }
   sp.buf_x[static_cast<uint64_t>(token) * (kHidden / 8) + tid] = packed;
@@ -260,7 +229,7 @@ struct RouteStageKernel {
     sp.num_tokens = num_tokens;
     sp.pad_rows = static_cast<uint32_t>(pad_rows);
 
-    constexpr uint32_t kThreads = kHidden / 8;
+    constexpr uint32_t kThreads = kBlockThreads<kHidden>;
     const uint32_t num_pad_ctas = div_ceil((static_cast<uint32_t>(pad_rows) - num_tokens) * K, kThreads);
     const uint32_t num_blocks = num_tokens + num_pad_ctas;
     if (num_blocks == 0) return;
