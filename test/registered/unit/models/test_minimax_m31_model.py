@@ -518,6 +518,8 @@ class TestMiniMaxM31Forward(CustomTestCase):
             shared_experts=object(),
             _forward_shared_experts=lambda h: shared,
             _compute_router_logits=lambda h: None,
+            # Stock path: the low-batch MoE kernels are opt-in and off here.
+            _forward_low_batch_experts=lambda h, logits: None,
             topk=lambda h, logits: None,
             experts=experts,
         )
