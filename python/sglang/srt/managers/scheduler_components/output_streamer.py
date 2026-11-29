@@ -63,6 +63,7 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
+FIRST_CHUNK_AT_INTERVAL = envs.SGLANG_STREAM_FIRST_CHUNK_AT_INTERVAL.get()
 
 
 class OutputSink(Enum):
@@ -288,6 +289,7 @@ class SchedulerOutputStreamer:
             disaggregation_mode=self.disaggregation_mode,
             default_stream_interval=get_serving().stream_interval,
             default_force_stream_interval=DEFAULT_FORCE_STREAM_INTERVAL,
+            first_chunk_at_interval=FIRST_CHUNK_AT_INTERVAL,
             build_request_stats=self.build_request_stats,
             is_request_level_customized_info_key=(
                 self.is_request_level_customized_info_key
@@ -460,6 +462,8 @@ class _GenerationStreamAccumulator:
     disaggregation_mode: DisaggregationMode
     default_stream_interval: int
     default_force_stream_interval: int
+    # Hold the first chunk until stream_interval tokens are ready, like every later one.
+    first_chunk_at_interval: bool = False
     build_request_stats: Callable[[Req], RequestOutputStats]
     is_request_level_customized_info_key: Callable[[str], bool]
     current_weight_version: Optional[str]
@@ -590,15 +594,19 @@ class _GenerationStreamAccumulator:
                 )
 
                 # Send every step at the default interval of 1. Otherwise send
-                # the first token at once, then whenever at least
-                # stream_interval tokens are unsent: a step can append several
-                # tokens (speculative decoding, dLLM), so it can pass a multiple
-                # of the interval without landing on it.
+                # the first token at once (unless first_chunk_at_interval), then
+                # whenever at least stream_interval tokens are unsent: a step can
+                # append several tokens (speculative decoding, dLLM), so it can
+                # pass a multiple of the interval without landing on it.
                 num_unsent = len(req.output_ids) - req.send_token_offset
                 should_output = (
                     stream_interval == 1
                     or num_unsent >= stream_interval
-                    or (req.send_token_offset == 0 and num_unsent > 0)
+                    or (
+                        not self.first_chunk_at_interval
+                        and req.send_token_offset == 0
+                        and num_unsent > 0
+                    )
                 )
 
                 if should_output:
