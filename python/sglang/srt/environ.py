@@ -2530,6 +2530,10 @@ class Envs:
     SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ = EnvBool(False)
     # Debug: also run the stock o_proj on eager low-batch calls and log the output error.
     SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ_COMPARE = EnvBool(False)
+    # MiniMax-M3: also autotune the MXFP8 dense linears and the routed MoE at the
+    # prefill token ceiling. The DSpark dummy forward is verify-shaped (a few
+    # rows), so prefill-sized GEMMs otherwise run FlashInfer's untuned default.
+    SGLANG_MINIMAX_M3_PREFILL_AUTOTUNE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
