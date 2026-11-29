@@ -2541,6 +2541,12 @@ class Envs:
     # prefill token ceiling. The DSpark dummy forward is verify-shaped (a few
     # rows), so prefill-sized GEMMs otherwise run FlashInfer's untuned default.
     SGLANG_MINIMAX_M3_PREFILL_AUTOTUNE = EnvBool(False)
+    # TP4 MiniMax-M3.1-Flash decode at 1-32 rows: the attention output's all-reduce + residual add
+    # + post-attention RMSNorm on FlashInfer's one-shot Lamport kernel ("trtllm" or "mnnvl";
+    # empty keeps the push-plane kernel). Same BF16 in and out, FP32 accumulation.
+    SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR = EnvStr("")
+    # Debug: also run the push-plane kernel on eager calls and log the error.
+    SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

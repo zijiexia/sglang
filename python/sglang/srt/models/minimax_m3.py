@@ -2028,11 +2028,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
         options = {}
         if _uses_push_plane_fusion():
-            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
-                CustomAllReduceFusion,
+            from sglang.srt.models.minimax_common.nvidia.low_batch_attn_out import (
+                ar_norm,
             )
 
-            options["fusions"] = CustomAllReduceFusion(
+            options["fusions"] = ar_norm.push_plane_fusion(
                 hidden_size=config.hidden_size,
                 defers_finalize=self.is_layer_sparse
                 and self.mlp.supports_deferred_finalize,
@@ -2457,6 +2457,13 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
             # Decode and verify batches up to 341 rows at hidden 6144.
             register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
+            from sglang.srt.models.minimax_common.nvidia.low_batch_attn_out import (
+                ar_norm,
+            )
+
+            ar_norm.prepare(
+                getattr(self.config, "text_config", self.config).hidden_size
+            )
         if envs.SGLANG_MINIMAX_M3_LOW_BATCH_FRONT.get() and _uses_push_plane_fusion():
             from sglang.srt.models.minimax_common.nvidia.low_batch_front import (
                 layer as low_batch_front,
