@@ -1368,6 +1368,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
+            expert_distribution_metrics=target_verify.expert_distribution_metrics,
         )
 
     def _force_watermark(
