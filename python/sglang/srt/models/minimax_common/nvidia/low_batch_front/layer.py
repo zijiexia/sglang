@@ -4,7 +4,7 @@
 ``SGLANG_MINIMAX_M3_LOW_BATCH_FRONT=1``: on a sparse attention layer whose
 input is the previous MoE layer's deferred finalize, one launch
 (``front.QkvFrontStage``) replaces, for decode and target-verify batches of
-1-16 rows:
+1-16 rows (1-8 when a rank has fewer than 16 head clusters, as at TP8):
 
 * the MoE finalize + TP all-reduce + residual add + Gemma RMSNorm
   (``moe_finalize_all_reduce_residual_norm``),
@@ -43,9 +43,19 @@ HIDDEN = 6144
 HEAD_DIM = 128
 PAGE = 128
 BUCKETS = (8, 16)
-MAX_ROWS = 16
 MAX_TOP_K = 8
 _ARENA_ALIGN = 256
+
+
+def servable_buckets(heads: int) -> tuple[int, ...]:
+    """The row buckets a rank of ``heads`` head clusters (Q, K, V, index-Q and
+    index-K heads) can run: head cluster c carries boundary row c, so a bucket
+    needs as many clusters as rows. MiniMax-M3.1 has 20 at TP4 and 12 at TP8."""
+    return tuple(b for b in BUCKETS if b <= heads)
+
+
+def _heads(attn) -> int:
+    return attn.num_heads + 2 * attn.num_kv_heads + attn.num_idx_heads + 1
 
 
 def enabled() -> bool:
@@ -69,18 +79,20 @@ class FrontOutput:
 
 @dataclass
 class _LayerFront:
-    stages: dict
+    stages: dict  # by row bucket
+    max_rows: int  # the largest built bucket
     weights: dict
-    q_fp8: torch.Tensor  # e4m3 [16, nq * 128]
-    index_q: torch.Tensor  # e4m3 [16, niq * 128]
+    q_fp8: torch.Tensor  # e4m3 [max_rows, nq * 128]
+    index_q: torch.Tensor  # e4m3 [max_rows, niq * 128]
 
 
 class FusedFronts:
     """The built fronts of a model's local decoder layers (keyed by layer)."""
 
-    def __init__(self, layers: dict[int, _LayerFront], transport):
+    def __init__(self, layers: dict[int, _LayerFront], transport, max_rows: int):
         self.layers = layers
         self.transport = transport
+        self.max_rows = max_rows
 
 
 _fronts: Optional[FusedFronts] = None
@@ -160,11 +172,11 @@ def _bf16(t: torch.Tensor) -> torch.Tensor:
     return t.detach().to(torch.bfloat16).contiguous()
 
 
-def _build_layer(layer, transport) -> _LayerFront:
+def _build_layer(layer, transport, buckets: tuple[int, ...]) -> _LayerFront:
     from .front import QkvFrontStage
 
     attn = layer.self_attn
-    heads = attn.num_heads + 2 * attn.num_kv_heads + attn.num_idx_heads + 1
+    heads = _heads(attn)
     w, sf = _qkv_operands(attn)
     if tuple(w.shape) != (heads * HEAD_DIM, HIDDEN):
         raise ValueError(
@@ -198,18 +210,20 @@ def _build_layer(layer, transport) -> _LayerFront:
         q_scale=1.0 if q_scale is None else float(q_scale),
         with_step_meta=False,
     )
-    stages = {b: QkvFrontStage(max_rows=b, **kwargs) for b in BUCKETS}
+    stages = {b: QkvFrontStage(max_rows=b, **kwargs) for b in buckets}
+    max_rows = max(buckets)
     for stage in stages.values():
         stage.precompile()  # outside graph capture; nothing is launched
     dev = w.device
     return _LayerFront(
         stages=stages,
+        max_rows=max_rows,
         weights=weights,
         q_fp8=torch.zeros(
-            MAX_ROWS, attn.num_heads * HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev
+            max_rows, attn.num_heads * HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev
         ),
         index_q=torch.zeros(
-            MAX_ROWS,
+            max_rows,
             attn.num_idx_heads * HEAD_DIM,
             dtype=torch.float8_e4m3fn,
             device=dev,
@@ -247,6 +261,8 @@ def build_fronts(model) -> None:
         )
 
     layers = _candidates(model)
+    # The same on every rank: the head split is the model's, not the rank's.
+    buckets = servable_buckets(min((_heads(x.self_attn) for x in layers), default=0))
     ready = True
     try:
         from . import _arch, _dtypes, front
@@ -255,6 +271,11 @@ def build_fronts(model) -> None:
         front._ext(_dtypes.CacheFormat.NVFP4, world)
         if parallel.attn_tp_size != parallel.tp_size or not 1 < world <= 16:
             raise ValueError(f"tensor parallel {world} with attention TP only")
+        if layers and not buckets:
+            raise ValueError(
+                f"fewer than {BUCKETS[0]} head clusters per rank at tensor "
+                f"parallel {world}"
+            )
     except Exception as err:
         logger.warning("MiniMax-M3 fused attention front unavailable: %s", err)
         ready = False
@@ -265,7 +286,7 @@ def build_fronts(model) -> None:
     from ._comm import make_transport
     from ._exchange import exchange_words, push_workspace
 
-    capacity = sum(4 * exchange_words(world, b) + _ARENA_ALIGN for b in BUCKETS)
+    capacity = sum(4 * exchange_words(world, b) + _ARENA_ALIGN for b in buckets)
     try:
         transport = make_transport(
             "symm_mem",
@@ -274,7 +295,7 @@ def build_fronts(model) -> None:
             world=world,
             capacity=capacity,
         )
-        for b in BUCKETS:
+        for b in buckets:
             push_workspace(transport, b, "front")
         peer_ok = True
     except Exception:
@@ -288,7 +309,7 @@ def build_fronts(model) -> None:
     oks = []
     for layer in layers:
         try:
-            built[id(layer)] = _build_layer(layer, transport)
+            built[id(layer)] = _build_layer(layer, transport, buckets)
             oks.append(True)
         except Exception:
             logger.exception(
@@ -302,13 +323,13 @@ def build_fronts(model) -> None:
     if not built:
         off("the front did not build on some rank")
         return
-    _fronts = FusedFronts(built, transport)
+    _fronts = FusedFronts(built, transport, max(buckets))
     logger.info(
         "MiniMax-M3 fused attention front (finalize + all-reduce + norm, QKV, head "
         "norms, RoPE, NVFP4 K/V and index-K stores in one launch) built for %d "
         "sparse layers, 1-%d rows, %s transport of %d ranks.",
         len(built),
-        MAX_ROWS,
+        _fronts.max_rows,
         transport.kind,
         world,
     )
@@ -410,8 +431,8 @@ def try_run(layer, owed, residual: torch.Tensor, forward_batch):
     rows = owed.m
     positions = forward_batch.positions
     loc = forward_batch.out_cache_loc
-    if not 0 < rows <= MAX_ROWS:
-        return None  # the stock path serves larger batches
+    if not 0 < rows <= lf.max_rows:
+        return None  # the stock path serves batches above the largest built bucket
     if not (
         residual is not None
         and residual.dtype == torch.bfloat16
