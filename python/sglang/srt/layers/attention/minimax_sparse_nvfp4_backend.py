@@ -371,6 +371,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
                         device,
                         self.idx_head_dim**-0.5,
                         self.kv_pool.main_pool.global_scale,
+                        heads=self._msa_v1_num_q_heads,
                     )
                 )
             else:

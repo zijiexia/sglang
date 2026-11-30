@@ -28,6 +28,12 @@ merges the partials, and four of its threads quantize each 32-value MXFP8
 block. A row with no live page (a padding request, a negative position)
 writes zeros.
 
+A rank with 8 query heads (TP8) uses heads 0-7 of the same 16-head tile:
+heads 8-15 get zero queries and are not stored, so o_proj's input is
+[rows, 1024]. Rows of the MMA tile, softmax statistics, merges and MXFP8
+blocks are all per head, so the 8 heads equal those of a 16-head row bit for
+bit.
+
 o_proj's launch (PDL): up to eight rows, a CTA whose row ranks at most 256
 pages releases it once its pages are known, any other CTA once its row's
 record is loaded; past eight rows every CTA releases it before its own grid
@@ -370,11 +376,15 @@ class Ranking:
 
 
 class SparseAttention:
-    """The module docstring's kernel, ``ctas`` CTAs a row."""
+    """The module docstring's kernel, ``ctas`` CTAs a row, for ``heads``
+    query heads a rank (16, or 8 in the first half of the tile)."""
 
-    def __init__(self, ctas: int) -> None:
+    def __init__(self, ctas: int, heads: int = HEADS) -> None:
         assert ctas in (2, 4, 8)
+        assert heads in (8, HEADS)
         self.ctas = ctas
+        self.heads = heads
+        self.q_size = heads * HEAD_DIM  # a row of q and of o_proj's input
         self.slots = TOPK // ctas
         self.chunks = self.slots * 4 // WARPS  # 32-token steps a warp
 
@@ -400,10 +410,10 @@ class SparseAttention:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        """Addresses: ``q`` E4M3 [rows, 2048]; ``kv`` NVFP4 pages (K slot, V
+        """Addresses: ``q`` E4M3 [rows, heads x 128]; ``kv`` NVFP4 pages (K slot, V
         slot) ``page_stride`` bytes apart; ``records`` the step's row records;
         ``scores`` the index scores; ``k_scale``, ``v_scale`` FP32 global
-        scales; ``act`` E4M3 [rows, 2048] and ``act_scale`` its 128x4 scales;
+        scales; ``act`` E4M3 [rows, heads x 128] and ``act_scale`` its 128x4 scales;
         ``partial`` and ``counters`` scratch; ``weight``, ``weight_scale``
         o_proj's (prefetched into L2 past eight rows). ``logit_scale`` is the
         softmax scale times log2(e)."""
@@ -482,17 +492,22 @@ class SparseAttention:
         first_v, first_p = ld_f32_s32(row_scores + Int64(tid) * 8)
         scale = logit_scale * ld_f32(k_scale)
         v_global = ld_f32(v_scale)
-        # Heads g and g + 8, dims 32t .. 32t + 31.
+        # Heads g and g + 8, dims 32t .. 32t + 31. With 8 heads, head g + 8
+        # has a zero query.
         q_words = cute.make_rmem_tensor((2, 2, 4), Uint32)
         for hh in cutlass.range_constexpr(2):
             for half in cutlass.range_constexpr(2):
-                words = ld_u32x4(
-                    q
-                    + Int64(r) * Q_SIZE
-                    + Int64((g + 8 * hh) * HEAD_DIM + 32 * t + 16 * half)
-                )
-                for i in cutlass.range_constexpr(4):
-                    q_words[hh, half, i] = words[i]
+                if cutlass.const_expr(8 * hh < self.heads):
+                    words = ld_u32x4(
+                        q
+                        + Int64(r) * self.q_size
+                        + Int64((g + 8 * hh) * HEAD_DIM + 32 * t + 16 * half)
+                    )
+                    for i in cutlass.range_constexpr(4):
+                        q_words[hh, half, i] = words[i]
+                else:
+                    for i in cutlass.range_constexpr(4):
+                        q_words[hh, half, i] = Uint32(0)
         # o_proj streams its weights once released. Past eight rows that was
         # before the wait; up to eight, a CTA whose row ranks at most 256
         # pages releases it once its pages are known (its stream does not
@@ -709,14 +724,26 @@ class SparseAttention:
             amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 1 << d))
         code = block_scale(amax)
         inverse = inverse_scale(code)
-        row = act + Int64(r) * Q_SIZE + Int64(tid * 8)
+        row = act + Int64(r) * self.q_size + Int64(tid * 8)
+        words = []
         for half in cutlass.range_constexpr(2):
             word = Uint32(0)
             for i in cutlass.range_constexpr(4):
                 word = word | (e4m3_byte(out[4 * half + i] * inverse) << (8 * i))
-            st_u32(row + 4 * half, word)
-        if tid % 4 == 0:
-            st_u8(act_scale + Int64(swizzled_scale_offset(r, tid // 4)), code)
+            words.append(word)
+        if cutlass.const_expr(self.heads == HEADS):
+            for half in cutlass.range_constexpr(2):
+                st_u32(row + 4 * half, words[half])
+            if tid % 4 == 0:
+                st_u8(act_scale + Int64(swizzled_scale_offset(r, tid // 4)), code)
+        else:
+            # Only the rank's heads are o_proj's input: the first 128 threads
+            # (four whole warps), the first blocks of the row.
+            if head < self.heads:
+                for half in cutlass.range_constexpr(2):
+                    st_u32(row + 4 * half, words[half])
+                if tid % 4 == 0:
+                    st_u8(act_scale + Int64(swizzled_scale_offset(r, tid // 4)), code)
 
     @cute.jit
     def attend(

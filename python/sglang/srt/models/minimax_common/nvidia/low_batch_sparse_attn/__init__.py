@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Low-batch (1-32 rows) sparse decode attention of MiniMax-M3.1-Flash at TP4
-on SM100.
+"""Low-batch (1-32 rows) sparse decode attention of MiniMax-M3.1-Flash on SM100,
+for a rank of 16 query heads (TP4) or 8 (TP8).
 
 After the stock QKV projection and KV store, two PDL-chained CuTe DSL launches
 a layer replace the MSA-v1 decode indexer GEMM, its top-k kernel and the Q8KV4

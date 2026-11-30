@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Low-batch (1-32 rows) attention output of MiniMax-M3.1-Flash at TP4 on SM100.
+"""Low-batch (1-32 rows) attention output of MiniMax-M3.1-Flash at TP4 or TP8
+on SM100.
 
 o_proj runs FlashInfer's low-latency MXFP8 GEMM with a fixed tactic per
 activation tile, the way vLLM's MiniMax-M3 ``specialized_decode`` attention

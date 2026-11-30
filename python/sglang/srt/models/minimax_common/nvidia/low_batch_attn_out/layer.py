@@ -2,7 +2,7 @@
 """Binds the low-latency o_proj to a ``MiniMaxM3Attention`` layer.
 
 ``SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ=1`` runs o_proj of the 1-32 row calls of a
-TP4 MiniMax-M3.1-Flash layer through the low-latency MXFP8 GEMM; any other
+TP4 or TP8 MiniMax-M3.1-Flash layer through the low-latency MXFP8 GEMM; any other
 layer, backend or row count keeps the layer's own linear method.
 ``SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ_COMPARE=1`` also runs the stock o_proj on
 eager (non-captured) calls and logs the output error.
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 MAX_ROWS = 32
 HIDDEN = 6144
-Q_SIZE = 2048  # 16 query heads x 128 per TP4 rank
+Q_SIZES = (2048, 1024)  # 16 query heads x 128 per TP4 rank, 8 per TP8 rank
 _compare_calls = 0
 
 
@@ -30,14 +30,14 @@ def enabled() -> bool:
 
 
 class LowBatchOProj(NamedTuple):
-    weight: torch.Tensor  # [HIDDEN, Q_SIZE] E4M3, K-major
+    weight: torch.Tensor  # [HIDDEN, q_size] E4M3, K-major
     weight_scale: torch.Tensor  # 128x4 swizzled UE8M0
 
     def run(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
     ) -> torch.Tensor:
         """o_proj's BF16 output [rows, HIDDEN] of the attention output ``x``:
-        BF16 [rows, Q_SIZE], or already MXFP8 as ``(data, swizzled scale)``."""
+        BF16 [rows, q_size], or already MXFP8 as ``(data, swizzled scale)``."""
         from .o_proj import o_proj_gemm
 
         if isinstance(x, tuple):
@@ -46,7 +46,7 @@ class LowBatchOProj(NamedTuple):
             from flashinfer import mxfp8_quantize
 
             act, act_scale = mxfp8_quantize(
-                x.reshape(-1, Q_SIZE),
+                x.reshape(-1, self.weight.shape[1]),
                 is_sf_swizzled_layout=True,
                 alignment=32,
                 enable_pdl=True,
@@ -63,11 +63,13 @@ def _unsupported_reason(o_proj) -> Optional[str]:
     scale = getattr(o_proj, "weight_scale_inv_swizzled", None)
     if weight is None or scale is None:
         return "o_proj is not a FlashInfer (cute-dsl / cutlass) MXFP8 linear"
-    if weight.dtype != torch.float8_e4m3fn or tuple(weight.shape) != (HIDDEN, Q_SIZE):
-        return f"o_proj weight {tuple(weight.shape)} {weight.dtype} (TP4 only)"
+    if weight.dtype != torch.float8_e4m3fn or tuple(weight.shape) not in {
+        (HIDDEN, q_size) for q_size in Q_SIZES
+    }:
+        return f"o_proj weight {tuple(weight.shape)} {weight.dtype} (TP4 and TP8 only)"
     if not weight.is_contiguous() or weight.data_ptr() % 16:
         return "o_proj weight is not contiguous and 16-byte aligned"
-    if scale.numel() != HIDDEN * Q_SIZE // 32 or scale.data_ptr() % 32:
+    if scale.numel() != HIDDEN * weight.shape[1] // 32 or scale.data_ptr() % 32:
         return f"o_proj scale has {scale.numel()} bytes"
     return None
 

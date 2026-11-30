@@ -1,6 +1,6 @@
 """Numerical test of the MiniMax-M3 low-latency MXFP8 o_proj (SM100 only).
 
-A random o_proj weight [6144, 2048] quantized to MXFP8 the way SGLang loads it
+A random o_proj weight [6144, 2048] (TP4) or [6144, 1024] (TP8) quantized to MXFP8 the way SGLang loads it
 (canonical UE8M0 scales, then ``block_scale_interleave``), and BF16 attention
 outputs at every row count the kernel serves. The output is checked against
 the FP32 product of the dequantized operands and against FlashInfer's
@@ -14,7 +14,7 @@ import unittest
 
 import torch
 
-N, K = 6144, 2048
+N = 6144
 
 
 def _sm100() -> bool:
@@ -31,6 +31,8 @@ def _dequant(data: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
 
 @unittest.skipUnless(_sm100(), "needs an SM100 GPU")
 class TestLowBatchOProj(unittest.TestCase):
+    K = 2048  # 16 query heads x 128, a TP4 rank
+
     @classmethod
     def setUpClass(cls):
         from flashinfer import block_scale_interleave, mxfp8_quantize
@@ -39,6 +41,7 @@ class TestLowBatchOProj(unittest.TestCase):
             LowBatchOProj,
         )
 
+        K = cls.K
         torch.manual_seed(0)
         w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda") * 0.02
         w_q, w_scale = mxfp8_quantize(w, is_sf_swizzled_layout=False, alignment=32)
@@ -52,7 +55,7 @@ class TestLowBatchOProj(unittest.TestCase):
         from flashinfer import mxfp8_quantize
 
         x_q, x_scale = mxfp8_quantize(x, is_sf_swizzled_layout=False, alignment=32)
-        x_scale = x_scale.view(torch.uint8).view(-1, K // 32)
+        x_scale = x_scale.view(torch.uint8).view(-1, self.K // 32)
         return _dequant(x_q, x_scale) @ self.w_ref.t()
 
     def _stock(self, x: torch.Tensor) -> torch.Tensor:
@@ -82,7 +85,7 @@ class TestLowBatchOProj(unittest.TestCase):
     def test_eager(self):
         for rows in (1, 2, 7, 8, 9, 16, 17, 24, 32):
             with self.subTest(rows=rows):
-                x = torch.randn(rows, K, dtype=torch.bfloat16, device="cuda")
+                x = torch.randn(rows, self.K, dtype=torch.bfloat16, device="cuda")
                 out = self.o_proj.run(x)
                 torch.cuda.synchronize()
                 self.assertEqual(tuple(out.shape), (rows, N))
@@ -91,7 +94,7 @@ class TestLowBatchOProj(unittest.TestCase):
     def test_prequantized_input(self):
         from flashinfer import mxfp8_quantize
 
-        x = torch.randn(16, K, dtype=torch.bfloat16, device="cuda")
+        x = torch.randn(16, self.K, dtype=torch.bfloat16, device="cuda")
         x_q, x_scale = mxfp8_quantize(x, is_sf_swizzled_layout=True, alignment=32)
         out = self.o_proj.run((x_q, x_scale.view(torch.uint8)))
         torch.cuda.synchronize()
@@ -100,7 +103,7 @@ class TestLowBatchOProj(unittest.TestCase):
     def test_cuda_graph(self):
         for rows in (1, 16, 32):
             with self.subTest(rows=rows):
-                x = torch.randn(rows, K, dtype=torch.bfloat16, device="cuda")
+                x = torch.randn(rows, self.K, dtype=torch.bfloat16, device="cuda")
                 self.o_proj.run(x)  # compile and warm up outside the capture
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
@@ -110,6 +113,10 @@ class TestLowBatchOProj(unittest.TestCase):
                 graph.replay()
                 torch.cuda.synchronize()
                 self._check(out, x)
+
+
+class TestLowBatchOProjTP8(TestLowBatchOProj):
+    K = 1024  # 8 query heads x 128, a TP8 rank
 
 
 if __name__ == "__main__":

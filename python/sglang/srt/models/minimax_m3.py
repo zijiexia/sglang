@@ -1896,6 +1896,15 @@ class MiniMaxM3Attention(nn.Module):
         if layer.enabled() and 0 < rows <= layer.MAX_ROWS:
             low_batch = layer.get_low_batch_o_proj(self)
         if low_batch is None:
+            if isinstance(attn_output, tuple):
+                # The attention already wrote MXFP8 for a low-batch o_proj
+                # this layer turned out not to have: the stock linear takes
+                # BF16.
+                from sglang.srt.models.minimax_common.nvidia.low_batch_sparse_attn.layer import (
+                    dequant_mxfp8,
+                )
+
+                attn_output = dequant_mxfp8(*attn_output).to(torch.bfloat16)
             output, _ = self.o_proj(attn_output)
             return output
         output = low_batch.run(attn_output)
