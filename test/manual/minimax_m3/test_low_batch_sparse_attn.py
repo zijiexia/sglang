@@ -336,6 +336,49 @@ class TestLowBatchSparseAttention(unittest.TestCase):
             self.assertTrue(torch.equal(got_value, want_value), str(lens))
             self.assertGreater(got_value.abs().max().item(), 0.0)
 
+    def test_cluster(self):
+        """The cluster kernel's MXFP8 data and scales equal the per-CTA
+        kernel's bit for bit, at 16 and 8 heads: short rows, every ranking
+        regime up to the page limit, tied pages, batches and padding."""
+        kv, index = self._views()
+        cases = (
+            ([5], 8, None, False),
+            ([15 * PAGE + 8], 8, None, False),
+            ([16 * PAGE + 3], 8, None, False),
+            ([200 * PAGE + 7], 8, None, False),
+            ([300 * PAGE + 9], 8, None, True),
+            ([2500 * PAGE + 100], 8, None, False),
+            ([8192 * PAGE - 3], 8, 8192, False),
+            ([8192 * PAGE - 3], 8, 8192, True),
+            ([40 * PAGE + 2, 700, 2500 * PAGE + 100, 16 * PAGE + 5], 8, None, False),
+            ([(i + 1) * 3 * PAGE + i for i in range(16)], 2, None, False),
+        )
+        for heads in (HEADS, 8):
+            plain = self.layer.LowBatchSparseAttention(
+                self.device, SM_SCALE, self.global_scale, heads=heads
+            )
+            cluster = self.layer.LowBatchSparseAttention(
+                self.device, SM_SCALE, self.global_scale, heads=heads, cluster=True
+            )
+            self.assertIsNot(plain.kernels.attention, cluster.kernels.attention)
+            for lens, query_len, width, tied in cases:
+                what = f"heads={heads} lens={lens} query_len={query_len} tied={tied}"
+                num_reqs, rows = len(lens), len(lens) * query_len
+                seq_lens = torch.tensor(lens, dtype=torch.int32, device=self.device)
+                width = width or max(1, (max(lens) + PAGE - 1) // PAGE)
+                page_table = self._page_table(num_reqs, width, tied)
+                q, index_q = self._queries(rows)
+                q = q[:, :heads].contiguous()
+                step = plain.new_step(num_reqs, query_len)
+                plain.prepare(step, page_table, seq_lens)
+                data, scale = plain.run(step, q, index_q, kv, index)
+                want = data.view(torch.uint8).clone()
+                want_value = self.layer.dequant_mxfp8(data, scale).clone()
+                data, scale = cluster.run(step, q, index_q, kv, index)
+                self.assertTrue(torch.equal(data.view(torch.uint8), want), what)
+                got = self.layer.dequant_mxfp8(data, scale)
+                self.assertTrue(torch.equal(got, want_value), what)
+
     def test_cuda_graph_replay(self):
         """One graph serves other lengths and page tables written in place."""
         num_reqs, query_len, width = 2, 8, 400

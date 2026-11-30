@@ -425,3 +425,34 @@ def mma_f16(a, b, c, *, loc=None, ip=None):
         ip,
     )
     return [Float32(x) for x in _fields(res, T.f32(), 4, loc, ip)]
+
+
+@dsl_user_op
+def st_peer_f32(
+    smem: Int32, mbar: Int32, peer: Int32, value: Float32, *, loc=None, ip=None
+) -> None:
+    """Store ``value`` at shared address ``smem`` of cluster CTA ``peer`` (the
+    same offset as a local address), completing 4 bytes on that CTA's
+    mbarrier at ``mbar``."""
+    text = (
+        "{\n.reg .b32 ra, rb;\nmapa.shared::cluster.u32 ra, $0, $2;\n"
+        "mapa.shared::cluster.u32 rb, $1, $2;\n"
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [ra], $3, [rb];\n}"
+    )
+    operands = [_ir(Int32(x), loc, ip) for x in (smem, mbar, peer)]
+    operands.append(_ir(Float32(value), loc, ip))
+    _asm(None, operands, text, "r,r,r,f", loc, ip, True)
+
+
+@dsl_user_op
+def st_peer_s32(
+    smem: Int32, mbar: Int32, peer: Int32, value: Int32, *, loc=None, ip=None
+) -> None:
+    """``st_peer_f32`` of an int32."""
+    text = (
+        "{\n.reg .b32 ra, rb;\nmapa.shared::cluster.u32 ra, $0, $2;\n"
+        "mapa.shared::cluster.u32 rb, $1, $2;\n"
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [ra], $3, [rb];\n}"
+    )
+    operands = [_ir(Int32(x), loc, ip) for x in (smem, mbar, peer, value)]
+    _asm(None, operands, text, "r,r,r,r", loc, ip, True)

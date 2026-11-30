@@ -50,6 +50,10 @@ def enabled() -> bool:
     return envs.SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN.get()
 
 
+def cluster_enabled() -> bool:
+    return envs.SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN_CLUSTER.get()
+
+
 def compare_enabled() -> bool:
     return envs.SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN_COMPARE.get()
 
@@ -134,24 +138,42 @@ def _step_kernels(device_index: int) -> Tuple[int, Any, Any]:
 
 
 @cache
-def _kernels(device_index: int, heads: int = HEADS) -> _Kernels:
-    """The compiled kernels of a rank with ``heads`` query heads."""
+def _kernels(device_index: int, heads: int = HEADS, cluster: bool = False) -> _Kernels:
+    """The compiled kernels of a rank with ``heads`` query heads; with
+    ``cluster`` the attention's CTAs of a row form a thread block cluster.
+    A cluster kernel that does not compile falls back to the per-CTA one."""
     import cutlass.cute as cute
     from cutlass import Float32, Int32, Int64
     from cutlass.cute.runtime import make_fake_stream
 
     from .attend_cute import SparseAttention
 
+    if cluster:
+        from .cluster_cute import CLUSTER, ClusterSparseAttention
+
+        assert CLUSTER == ATTENTION_CTAS
+        kernel = ClusterSparseAttention(heads)
+    else:
+        kernel = SparseAttention(ATTENTION_CTAS, heads)
     address = Int64(0)
-    with torch.cuda.device(device_index):
-        attention = cute.compile(
-            SparseAttention(ATTENTION_CTAS, heads),
-            *(address,) * 11,
-            Float32(0.0),
-            *(address, Int32(0)) * 2,
-            Int32(1),
-            make_fake_stream(),
+    try:
+        with torch.cuda.device(device_index):
+            attention = cute.compile(
+                kernel,
+                *(address,) * 11,
+                Float32(0.0),
+                *(address, Int32(0)) * 2,
+                Int32(1),
+                make_fake_stream(),
+            )
+    except Exception:
+        if not cluster:
+            raise
+        logger.exception(
+            "MiniMax-M3 low-batch sparse attention: the cluster kernel did not "
+            "compile; using the per-CTA kernel."
         )
+        return _kernels(device_index, heads, False)
     return _Kernels(*_step_kernels(device_index), attention)
 
 
@@ -211,12 +233,14 @@ class LowBatchSparseAttention:
         sm_scale: float,
         global_scale: torch.Tensor,
         heads: int = HEADS,
+        cluster: bool = False,
     ) -> None:
         """Compiles the kernels and allocates the scratch; call outside CUDA
         graph capture. ``global_scale`` is the main pool's FP32 outer scale
         (one element, read in place for both K and V). ``heads`` is the
         rank's query heads: 16, or 8 (TP8), which is also o_proj's input
-        width in units of 128."""
+        width in units of 128. ``cluster`` selects ``cluster_cute``'s
+        attention kernel (same output)."""
         assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
         assert heads in QUERY_HEADS
         self.device = device
@@ -224,7 +248,7 @@ class LowBatchSparseAttention:
         self.q_size = heads * HEAD_DIM
         self.logit_scale = float(sm_scale) * math.log2(math.e)
         self.global_scale = global_scale
-        self.kernels = _kernels(device.index, heads)
+        self.kernels = _kernels(device.index, heads, cluster)
         self.scratch = _scratch(device)
 
     def new_step(self, num_reqs: int, query_len: int) -> Step:

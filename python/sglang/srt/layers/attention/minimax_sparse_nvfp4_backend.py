@@ -373,6 +373,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
                         self.idx_head_dim**-0.5,
                         self.kv_pool.main_pool.global_scale,
                         heads=self._msa_v1_num_q_heads,
+                        cluster=_low_batch_sparse_attn().cluster_enabled(),
                     )
                 )
             else:
