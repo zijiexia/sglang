@@ -1,6 +1,7 @@
-"""MSA-v1 NVFP4 prefill at 8 Q heads per KV head (a TP8 rank): the Q8KV4 kernel on
-a zero-padded query against the dequantize + Q8K8 path it replaces."""
+"""MSA-v1 NVFP4 prefill at 8 Q heads per KV head (a TP8 rank): the Q8KV4 kernel built
+for that ratio against the dequantize + Q8K8 path it replaces."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from sglang.srt.layers.attention.minimax_sparse_ops import msa_plan
 from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     MSA_V1_PREFILL_ATTENTION_AVAILABLE,
     MSA_V1_PREFILL_ATTENTION_Q4_AVAILABLE,
+    MSA_V1_PREFILL_ATTENTION_Q4_HALF_HEADS_AVAILABLE,
     MSAV1PrefillPlan,
 )
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import (
@@ -24,6 +26,10 @@ register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-
 pytestmark = pytest.mark.skipif(
     not (MSA_V1_PREFILL_ATTENTION_AVAILABLE and MSA_V1_PREFILL_ATTENTION_Q4_AVAILABLE),
     reason="needs the MiniMax MSA package (minimax-msa)",
+)
+needs_half_heads_kernel = pytest.mark.skipif(
+    not MSA_V1_PREFILL_ATTENTION_Q4_HALF_HEADS_AVAILABLE,
+    reason="needs MSA with docker/patches/minimax-msa/q8kv4-prefill-heads-per-kv.patch",
 )
 
 PAGE = 128
@@ -50,7 +56,7 @@ def _pools(kv_heads):
     return main, index
 
 
-def _plan(kv_heads, *, qmul4):
+def _plan(kv_heads, *, qmul4, half_heads=False):
     q_lens = torch.tensor([new for _, new in REQUESTS], device="cuda")
     # Requests interleave their physical pages, as a shared pool hands them out.
     page_table = (
@@ -59,24 +65,17 @@ def _plan(kv_heads, *, qmul4):
         .t()
         .contiguous()
     )
-    return MSAV1PrefillPlan(
-        cu_seqlens_q=torch.cat((q_lens.new_zeros(1), q_lens.cumsum(0))),
-        seq_lens=torch.tensor([length for length, _ in REQUESTS], device="cuda"),
-        page_table=page_table,
-        total_q=int(q_lens.sum()),
-        max_seqlen_q=int(q_lens.max()),
-        max_seqlen_k=MAX_PAGES * PAGE,
-        prefer_qmul4=qmul4,
-        num_index_heads=kv_heads,
-    )
-
-
-def _padded_plan(kv_heads, max_tokens=1 << 20):
-    with (
-        envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS.override(True),
-        envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS_MAX_TOKENS.override(max_tokens),
-    ):
-        return _plan(kv_heads, qmul4=True)
+    with envs.SGLANG_MINIMAX_M3_PREFILL_Q8KV4_HALF_HEADS.override(half_heads):
+        return MSAV1PrefillPlan(
+            cu_seqlens_q=torch.cat((q_lens.new_zeros(1), q_lens.cumsum(0))),
+            seq_lens=torch.tensor([length for length, _ in REQUESTS], device="cuda"),
+            page_table=page_table,
+            total_q=int(q_lens.sum()),
+            max_seqlen_q=int(q_lens.max()),
+            max_seqlen_k=MAX_PAGES * PAGE,
+            prefer_qmul4=qmul4,
+            num_index_heads=kv_heads,
+        )
 
 
 def _fp8(*shape, seed):
@@ -106,51 +105,56 @@ def _attend(plan, main, q, topk):
         global_scale=main.global_scale,
     )
     torch.cuda.synchronize()
-    return out
+    return out.clone()
 
 
-# One KV head is the TP8 rank; two check that each KV head's group pads on its own.
+# One KV head is the TP8 rank; two check each KV head's group of Q heads.
+@needs_half_heads_kernel
 @pytest.mark.parametrize("kv_heads", [1, 2])
-def test_padded_q4_prefill_matches_fallback_and_unpadded_kernel(kv_heads):
+def test_half_heads_q4_prefill_is_bit_equal_to_q8k8_path(kv_heads):
+    """Both paths dequantize NVFP4 to E4M3 and then do the same arithmetic, so
+    any row the 8-head build maps to the wrong token shows up as a mismatch. A
+    build that changes only the kernel's heads-per-KV constants does exactly
+    that: its epilogue takes a warp's 32 output rows for two tokens (16 heads
+    each), and with four tokens per warp most rows land on another token."""
     main, index = _pools(kv_heads)
-    padded_plan = _padded_plan(kv_heads)
     fallback_plan = _plan(kv_heads, qmul4=False)
+    half_plan = _plan(kv_heads, qmul4=True, half_heads=True)
     topk = _topk(fallback_plan, index, kv_heads)
-    q = _fp8(padded_plan.total_q, kv_heads * 8, 128, seed=2)
+    q = _fp8(half_plan.total_q, kv_heads * 8, 128, seed=2)
 
     fallback = _attend(fallback_plan, main, q, topk)
     assert isinstance(fallback_plan.attention, msa_plan._PrefillAttentionWrapper)
-    # Twice: the second call reuses the plan's padded query, as later layers do.
+    assert fallback.float().norm() > 1  # not a zero-against-zero match
+    # Twice: later layers plan and run again on the same plan object.
     for _ in range(2):
-        padded = _attend(padded_plan, main, q, topk)
-        assert isinstance(padded_plan.attention, msa_plan._PrefillAttentionQ4Wrapper)
-        assert padded.shape == fallback.shape and padded.dtype == fallback.dtype
-        assert padded.is_contiguous() and torch.isfinite(padded).all()
-        # The kernels quantize K/V and the probabilities differently.
-        error = (padded.float() - fallback.float()).norm() / fallback.float().norm()
-        assert error.item() < 0.04
-
-    # The pad heads must not reach the real ones: the kernel's own 16-head call
-    # with other queries in their place returns the same real heads.
-    full_q = _fp8(padded_plan.total_q, kv_heads, 16, 128, seed=3)
-    full_q[:, :, :8] = q.view(-1, kv_heads, 8, 128)
-    full = _attend(_plan(kv_heads, qmul4=True), main, full_q.flatten(1, 2), topk)
-    torch.testing.assert_close(
-        full.view(-1, kv_heads, 16, 128)[:, :, :8].flatten(1, 2),
-        padded,
-        rtol=0,
-        atol=0,
-    )
+        half = _attend(half_plan, main, q, topk)
+        assert isinstance(half_plan.attention, msa_plan._PrefillAttentionQ4Wrapper)
+        assert half.shape == fallback.shape and half.dtype == fallback.dtype
+        torch.testing.assert_close(half, fallback, rtol=0, atol=0)
 
 
-# Off by default, and on only up to the token limit (the batch here is 4619).
-@pytest.mark.parametrize("padded", [None, 4618, 4619])
-def test_prefill_at_8_heads_per_kv_keeps_fallback_outside_switch(padded):
+def test_prefill_at_8_heads_per_kv_keeps_q8k8_without_switch():
     main, index = _pools(1)
-    plan = _plan(1, qmul4=True) if padded is None else _padded_plan(1, padded)
-    if padded == 4619:
-        assert plan.pad_q4_heads
-        return
-    assert not plan.pad_q4_heads
+    plan = _plan(1, qmul4=True)
+    assert not plan.q4_half_heads
     _attend(plan, main, _fp8(plan.total_q, 8, 128, seed=2), _topk(plan, index, 1))
     assert isinstance(plan.attention, msa_plan._PrefillAttentionWrapper)
+
+
+def test_switch_without_half_heads_kernel_warns_once_and_keeps_q8k8(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(
+        msa_plan, "MSA_V1_PREFILL_ATTENTION_Q4_HALF_HEADS_AVAILABLE", False
+    )
+    monkeypatch.setattr(msa_plan, "_prefill_q4_half_heads_loaded", None)
+    main, index = _pools(1)
+    plan = _plan(1, qmul4=True, half_heads=True)
+    q, topk = _fp8(plan.total_q, 8, 128, seed=2), _topk(plan, index, 1)
+    with caplog.at_level(logging.WARNING, logger=msa_plan.__name__):
+        for _ in range(2):
+            _attend(plan, main, q, topk)
+            assert isinstance(plan.attention, msa_plan._PrefillAttentionWrapper)
+    warnings = [r for r in caplog.records if "HALF_HEADS" in r.getMessage()]
+    assert len(warnings) == 1

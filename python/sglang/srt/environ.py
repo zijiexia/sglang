@@ -2541,14 +2541,11 @@ class Envs:
     # prefill token ceiling. The DSpark dummy forward is verify-shaped (a few
     # rows), so prefill-sized GEMMs otherwise run FlashInfer's untuned default.
     SGLANG_MINIMAX_M3_PREFILL_AUTOTUNE = EnvBool(False)
-    # MiniMax-M3 NVFP4 prefill on a rank with 8 Q heads per KV head (TP8): zero-pad
-    # the query to the 16 heads the Q8KV4 kernel serves and keep the real heads of
-    # its output, instead of dequantizing the pages for the Q8K8 kernel.
-    SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS = EnvBool(False)
-    # Largest prefill batch (new tokens) the padded query serves. The pad doubles
-    # the kernel's Q rows, which past a few thousand tokens costs more than the
-    # page gather + dequantize it removes; larger batches keep the Q8K8 path.
-    SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS_MAX_TOKENS = EnvInt(4096)
+    # MiniMax-M3 NVFP4 prefill on a rank with 8 Q heads per KV head (TP8): run the
+    # Q8KV4 kernel built for that ratio on the packed cache instead of dequantizing
+    # the pages for the Q8K8 kernel. Needs the MSA heads-per-KV patch
+    # (docker/patches/minimax-msa); without it the Q8K8 path stays, with a warning.
+    SGLANG_MINIMAX_M3_PREFILL_Q8KV4_HALF_HEADS = EnvBool(False)
     # TP4 MiniMax-M3.1-Flash decode at 1-32 rows: the attention output's all-reduce + residual add
     # + post-attention RMSNorm on FlashInfer's one-shot Lamport kernel ("trtllm" or "mnnvl";
     # empty keeps the push-plane kernel). Same BF16 in and out, FP32 accumulation.
