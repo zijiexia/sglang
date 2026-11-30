@@ -2545,6 +2545,11 @@ class Envs:
     # prefill token ceiling. The DSpark dummy forward is verify-shaped (a few
     # rows), so prefill-sized GEMMs otherwise run FlashInfer's untuned default.
     SGLANG_MINIMAX_M3_PREFILL_AUTOTUNE = EnvBool(False)
+    # MiniMax-M3 DSpark: replay the target verify's attention metadata prep (the MSA
+    # decode plan refresh) as one captured graph per replay key instead of running
+    # its Python and kernel launches every step. Also needs
+    # SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.
+    SGLANG_MINIMAX_M3_GLUE_VERIFY_METADATA = EnvBool(False)
     # TP4 MiniMax-M3.1-Flash decode at 1-32 rows: the attention output's all-reduce + residual add
     # + post-attention RMSNorm on FlashInfer's one-shot Lamport kernel ("trtllm" or "mnnvl";
     # empty keeps the push-plane kernel). Same BF16 in and out, FP32 accumulation.
