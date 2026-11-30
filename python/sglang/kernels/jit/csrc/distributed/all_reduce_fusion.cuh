@@ -538,7 +538,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
         out[j] = cast<bf16x2_t>(fp32x2_t{acc[v][j].x * factor * (wa + off), acc[v][j].y * factor * (wb + off)});
       }
       ptx::st_global_16B(out, kMhc ? params.normalized : params.out, vid[v]);
-      if constexpr (kQuant) mhc_quant_vec<kHiddenDim>(params, out, row_idx, hvec);
+      if constexpr (kQuant) mhc_quant_vec<kHiddenDim>(params, out, row_idx, hvec + v * kBlockSize);
     }
   }
   PDLTriggerSecondary<kUsePDL>();
@@ -707,6 +707,51 @@ struct MoeFinalizeAllReduceKernel {
         weight_offset,
         two_shot,
         vecs_per_thread);
+  }
+
+  /// run_residual_norm() whose epilogue also writes the normed row as MXFP8:
+  /// `quantized` ([T, kHiddenDim] e4m3) and `scales` (UE8M0, one 128-row tile in
+  /// the 128x4 swizzle) are the BF16 `out` quantized as a standalone
+  /// mxfp8_quantize would, for the GEMM that reads the norm. T <= 128.
+  static void run_residual_norm_quant(
+      CommunicatorRef ref,
+      TensorView out,
+      TensorView gemm2_out,
+      TensorView permuted_idx,
+      TensorView expert_weights,
+      std::optional<TensorView> shared_output,
+      TensorView norm_weight,
+      double eps,
+      TensorView add_residual,
+      TensorView residual_out,
+      double weight_offset,
+      bool two_shot,
+      TensorView quantized,
+      TensorView scales) {
+    static_assert(!kMhc && kQuant && kTopK != 0);
+    run_impl(
+        ref,
+        out,
+        gemm2_out,
+        permuted_idx,
+        expert_weights,
+        shared_output,
+        norm_weight,
+        eps,
+        false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        quantized,
+        scales,
+        add_residual,
+        residual_out,
+        weight_offset,
+        two_shot,
+        1);
   }
 
   /// kTopK == 0: out = allreduce(input) [-> residual add] [-> RMSNorm], no finalize.

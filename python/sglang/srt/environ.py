@@ -2547,6 +2547,14 @@ class Envs:
     SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR = EnvStr("")
     # Debug: also run the push-plane kernel on eager calls and log the error.
     SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows: the attention-input boundary kernel (MoE
+    # finalize + all-reduce + residual add + norm) also writes the norm as the
+    # MXFP8 input of the fused QKV + index GEMM, which then skips its own
+    # mxfp8_quantize launch. Same bytes as the standalone quantize.
+    SGLANG_MINIMAX_M3_NORM_MXFP8 = EnvBool(False)
+    # Debug: also quantize the norm with mxfp8_quantize on eager calls and log
+    # the byte agreement.
+    SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

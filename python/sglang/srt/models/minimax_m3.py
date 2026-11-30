@@ -1718,6 +1718,10 @@ class MiniMaxM3Attention(nn.Module):
             return None, forward_batch, inner_state
         fused_out = None
         if self._fused_qkv_index is not None:
+            if getattr(hidden_states, "is_norm_mxfp8_output", False):
+                # The boundary kernel already wrote the norm as this GEMM's
+                # MXFP8 input (SGLANG_MINIMAX_M3_NORM_MXFP8).
+                hidden_states = hidden_states.linear_input()
             fused_out = self.fused_qkv_index_proj(hidden_states)
             qkv = fused_out[:, : self._fused_main_size]
 
@@ -2046,6 +2050,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 )
 
                 options["fusions"].attn_front = partial(low_batch_front.try_run, self)
+            if (
+                envs.SGLANG_MINIMAX_M3_NORM_MXFP8.get()
+                and self.self_attn.is_sparse_attention_layer
+            ):
+                from sglang.srt.models.minimax_common.nvidia import norm_mxfp8
+
+                options["fusions"].attn_front = norm_mxfp8.attn_front(
+                    self, options["fusions"], options["fusions"].attn_front
+                )
         attn, ffn = self.stage_facts(config, layer_id)
         if self._norm_quant is not None:
             ffn = dataclasses.replace(ffn, read=self._norm_quant.ffn_read())
