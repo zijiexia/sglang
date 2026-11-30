@@ -2537,7 +2537,7 @@ class Envs:
     SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ = EnvBool(False)
     # Debug: also run the stock o_proj on eager low-batch calls and log the output error.
     SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ_COMPARE = EnvBool(False)
-    # TP4 MiniMax-M3.1-Flash decode at 1-32 rows: index scores, then page ranking + sparse
+    # TP4 or TP8 MiniMax-M3.1-Flash decode at 1-32 rows: index scores, then page ranking + sparse
     # attention + o_proj's MXFP8 input, in two PDL-chained CuTe DSL launches a layer instead of
     # the MSA-v1 indexer GEMM, top-k and Q8KV4 FMHA. Needs SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ.
     SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN = EnvBool(False)

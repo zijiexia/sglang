@@ -2,8 +2,8 @@
 """Host side of the low-batch sparse decode attention.
 
 ``SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN=1`` runs the sparse decode attention
-of 1-32 row steps of a TP4 MiniMax-M3.1-Flash rank through
-:class:`LowBatchSparseAttention`; any other shape, cache layout or device
+of 1-32 row steps of a MiniMax-M3.1-Flash rank (16 query heads at TP4, 8 at
+TP8) through :class:`LowBatchSparseAttention`; any other shape, cache layout or device
 keeps the MSA-v1 indexer + top-k + Q8KV4 path. It writes o_proj's MXFP8 input,
 so it needs ``SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ=1`` as its consumer.
 ``SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN_COMPARE=1`` also runs the MSA-v1 path
@@ -34,6 +34,7 @@ from .shapes import (
     PAGE,
     PARTIAL_BYTES,
     Q_SIZE,
+    QUERY_HEADS,
     RECORD_BYTES,
     SCORE_STRIDE,
     SLOT_BYTES,
@@ -61,10 +62,10 @@ def unsupported_reason(
         return "not a CUDA device"
     if torch.cuda.get_device_capability(device)[0] != 10:
         return "not an SM100 GPU"
-    if (num_q_heads, num_kv_heads, num_index_heads) != (HEADS, 1, 1):
+    if num_q_heads not in QUERY_HEADS or (num_kv_heads, num_index_heads) != (1, 1):
         return (
             f"{num_q_heads} query heads on {num_kv_heads} KV heads with "
-            f"{num_index_heads} index heads (TP4 only)"
+            f"{num_index_heads} index heads (TP4 and TP8 only)"
         )
     return None
 
@@ -101,12 +102,13 @@ class _Kernels(NamedTuple):
 
 
 @cache
-def _kernels(device_index: int) -> _Kernels:
+def _step_kernels(device_index: int) -> Tuple[int, Any, Any]:
+    """The kernels every head count shares: the step's page list and the
+    index scores."""
     import cutlass.cute as cute
-    from cutlass import Float32, Int32, Int64
+    from cutlass import Int32, Int64
     from cutlass.cute.runtime import make_fake_stream
 
-    from .attend_cute import SparseAttention
     from .index_cute import IndexScores, PageList
 
     sms = torch.cuda.get_device_properties(device_index).multi_processor_count
@@ -128,15 +130,29 @@ def _kernels(device_index: int) -> _Kernels:
             Int32(1),
             make_fake_stream(),
         )
+    return index_ctas, page_list, index_scores
+
+
+@cache
+def _kernels(device_index: int, heads: int = HEADS) -> _Kernels:
+    """The compiled kernels of a rank with ``heads`` query heads."""
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32, Int64
+    from cutlass.cute.runtime import make_fake_stream
+
+    from .attend_cute import SparseAttention
+
+    address = Int64(0)
+    with torch.cuda.device(device_index):
         attention = cute.compile(
-            SparseAttention(ATTENTION_CTAS),
+            SparseAttention(ATTENTION_CTAS, heads),
             *(address,) * 11,
             Float32(0.0),
             *(address, Int32(0)) * 2,
             Int32(1),
             make_fake_stream(),
         )
-    return _Kernels(index_ctas, page_list, index_scores, attention)
+    return _Kernels(*_step_kernels(device_index), attention)
 
 
 class _Scratch(NamedTuple):
@@ -190,16 +206,25 @@ class LowBatchSparseAttention:
     """The low-batch sparse attention of one device (module docstring)."""
 
     def __init__(
-        self, device: torch.device, sm_scale: float, global_scale: torch.Tensor
+        self,
+        device: torch.device,
+        sm_scale: float,
+        global_scale: torch.Tensor,
+        heads: int = HEADS,
     ) -> None:
         """Compiles the kernels and allocates the scratch; call outside CUDA
         graph capture. ``global_scale`` is the main pool's FP32 outer scale
-        (one element, read in place for both K and V)."""
+        (one element, read in place for both K and V). ``heads`` is the
+        rank's query heads: 16, or 8 (TP8), which is also o_proj's input
+        width in units of 128."""
         assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
+        assert heads in QUERY_HEADS
         self.device = device
+        self.heads = heads
+        self.q_size = heads * HEAD_DIM
         self.logit_scale = float(sm_scale) * math.log2(math.e)
         self.global_scale = global_scale
-        self.kernels = _kernels(device.index)
+        self.kernels = _kernels(device.index, heads)
         self.scratch = _scratch(device)
 
     def new_step(self, num_reqs: int, query_len: int) -> Step:
@@ -249,8 +274,8 @@ class LowBatchSparseAttention:
         index: Tuple[torch.Tensor, torch.Tensor],
         o_proj_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """o_proj's MXFP8 input ``(E4M3 [rows, 2048], 128x4 UE8M0 scales)`` of
-        the E4M3 queries ``q`` [rows, 16, 128] and index queries ``index_q``
+        """o_proj's MXFP8 input ``(E4M3 [rows, heads x 128], 128x4 UE8M0 scales)`` of
+        the E4M3 queries ``q`` [rows, heads, 128] and index queries ``index_q``
         [rows, 1, 128] (request-major), on the current stream.
 
         ``kv`` is the layer's NVFP4 ``(K codes, K scales, V codes, V scales)``
@@ -275,7 +300,7 @@ class LowBatchSparseAttention:
         ):
             return None
         assert q.dtype == torch.float8_e4m3fn and q.is_contiguous()
-        assert q.numel() == rows * Q_SIZE and q.data_ptr() % 16 == 0
+        assert q.numel() == rows * self.q_size and q.data_ptr() % 16 == 0
         assert index_q.dtype == torch.float8_e4m3fn and index_q.is_contiguous()
         assert index_q.numel() == rows * HEAD_DIM and index_q.data_ptr() % 16 == 0
         weight_args = (Int64(0), Int32(0), Int64(0), Int32(0))
@@ -318,7 +343,10 @@ class LowBatchSparseAttention:
             Int32(rows),
             stream,
         )
-        return scratch.act[:rows].view(torch.float8_e4m3fn), scratch.act_scale
+        # The scratch is sized for 16 heads; 8 heads use its first bytes.
+        act = scratch.act.view(-1)[: rows * self.q_size].view(rows, self.q_size)
+        act_scale = scratch.act_scale[: 128 * self.q_size // 32]
+        return act.view(torch.float8_e4m3fn), act_scale
 
 
 def dequant_mxfp8(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

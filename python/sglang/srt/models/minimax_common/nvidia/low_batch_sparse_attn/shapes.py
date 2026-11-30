@@ -7,7 +7,8 @@ Plain integers only: the host code reads them without importing ``cutlass``.
 MAX_ROWS = 32  # query rows a step (requests x queries)
 MAX_REQS = 32
 MAX_QUERY_LEN = 8
-HEADS = 16  # query heads a rank, on one KV head
+HEADS = 16  # query heads of the kernels' MMA tile, on one KV head
+QUERY_HEADS = (HEADS, 8)  # a rank's: TP4, or TP8 in the tile's first half
 HEAD_DIM = 128
 Q_SIZE = HEADS * HEAD_DIM
 PAGE = 128  # tokens a page

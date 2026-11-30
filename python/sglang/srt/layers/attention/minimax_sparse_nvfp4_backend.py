@@ -102,6 +102,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
         # once this rank is found not to fit; step buffers per graph bucket.
         self._low_batch_sparse = None
         self._low_batch_sparse_steps = {}
+        self._low_batch_sparse_unlisted = None
         self._max_seqlen_q = self._max_seqlen_k = 1
         self.forward_metadata = None
 
@@ -371,6 +372,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
                         device,
                         self.idx_head_dim**-0.5,
                         self.kv_pool.main_pool.global_scale,
+                        heads=self._msa_v1_num_q_heads,
                     )
                 )
             else:
@@ -387,9 +389,11 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
         plan: MSAV1DecodeIndexerPlan,
         attention_plan: MSAV1DecodeAttentionPlan,
     ) -> None:
-        """Lists the step's pages for the low-batch sparse attention when the
-        step fits it: 1-32 rows whose MSA-v1 attention also writes o_proj's
-        MXFP8 input, so either path feeds the same o_proj."""
+        """Selects the low-batch sparse attention for the step when it fits:
+        1-32 rows whose MSA-v1 attention also writes o_proj's MXFP8 input, so
+        either path feeds the same o_proj. The step's pages are listed by the
+        first layer that runs (``_run_low_batch_sparse``), so under a CUDA
+        graph the listing is part of the graph and costs no launch a step."""
         if not (
             attention_plan.output_mxfp8
             and _low_batch_sparse_attn().accepts(
@@ -404,7 +408,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
         if step is None:
             step = attention.new_step(plan.batch_size, plan.query_length)
             self._low_batch_sparse_steps[key] = step
-        attention.prepare(step, plan.page_table, plan.final_seq_lens)
+        self._low_batch_sparse_unlisted = (step, plan.page_table, plan.final_seq_lens)
         self.forward_metadata.low_batch_sparse_step = step
 
     def _low_batch_sparse_compares(self) -> bool:
@@ -417,6 +421,11 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
         layer's caches are not in the layout they read."""
         layer_id = layer.layer_id
         k_cache, v_cache = self.kv_pool.layer_router.read(layer_id).kv()
+        if self._low_batch_sparse_unlisted is not None:
+            # The plan's page table and lengths are address-stable per graph
+            # bucket and refreshed before every replay.
+            self._low_batch_sparse.prepare(*self._low_batch_sparse_unlisted)
+            self._low_batch_sparse_unlisted = None
         return self._low_batch_sparse.run(
             self.forward_metadata.low_batch_sparse_step,
             q.contiguous(),

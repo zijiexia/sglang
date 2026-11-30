@@ -8,8 +8,9 @@
 tile and one fixed tactic per tile. The kernel computes ``out^T``: its M is
 the weight's N (6144), its N the step's rows. Only the activation (B) load warp
 waits for the previous grid; the weight (A) load warp fills its stages without
-waiting. With K = 2048 and split-K 2 every CTA's whole weight slice fits in its
-four stages, so under PDL the weights are resident before the activation is.
+waiting. With K = 2048 (TP4; 1024 at TP8) and split-K 2 every CTA's whole
+weight slice fits in its four stages, so under PDL the weights are resident
+before the activation is.
 """
 
 from __future__ import annotations

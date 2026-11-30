@@ -305,6 +305,37 @@ class TestLowBatchSparseAttention(unittest.TestCase):
         self._case([(i + 1) * 3 * PAGE + i for i in range(16)], 2)
         self._case([20 * PAGE + 5] * 3, 4)
 
+    def test_eight_heads(self):
+        """A TP8 rank's 8 heads are the first 8 of a 16-head row, bit for
+        bit: MXFP8 data [rows, 1024] and its scales."""
+        eight = self.layer.LowBatchSparseAttention(
+            self.device, SM_SCALE, self.global_scale, heads=8
+        )
+        kv, index = self._views()
+        for lens, query_len in (
+            ([1000], 8),
+            ([40 * PAGE + 2, 700, 300 * PAGE + 100, 16 * PAGE + 5], 8),
+            ([(i + 1) * 3 * PAGE + i for i in range(16)], 2),
+        ):
+            num_reqs, rows = len(lens), len(lens) * query_len
+            seq_lens = torch.tensor(lens, dtype=torch.int32, device=self.device)
+            width = (max(lens) + PAGE - 1) // PAGE
+            page_table = self._page_table(num_reqs, width)
+            q, index_q = self._queries(rows)
+            step = self.attention.new_step(num_reqs, query_len)
+            self.attention.prepare(step, page_table, seq_lens)
+            data, scale = self.attention.run(step, q, index_q, kv, index)
+            want = data.view(torch.uint8)[:, : 8 * DIM].clone()
+            want_value = self.layer.dequant_mxfp8(data, scale)[:, : 8 * DIM].clone()
+            q8 = q[:, :8].contiguous()
+            data, scale = eight.run(step, q8, index_q, kv, index)
+            self.assertEqual(tuple(data.shape), (rows, 8 * DIM))
+            self.assertEqual(scale.numel(), 128 * 8 * DIM // 32)
+            self.assertTrue(torch.equal(data.view(torch.uint8), want), str(lens))
+            got_value = self.layer.dequant_mxfp8(data, scale)
+            self.assertTrue(torch.equal(got_value, want_value), str(lens))
+            self.assertGreater(got_value.abs().max().item(), 0.0)
+
     def test_cuda_graph_replay(self):
         """One graph serves other lengths and page tables written in place."""
         num_reqs, query_len, width = 2, 8, 400
