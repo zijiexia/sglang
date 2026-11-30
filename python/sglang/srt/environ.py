@@ -2555,6 +2555,11 @@ class Envs:
     # Debug: also quantize the norm with mxfp8_quantize on eager calls and log
     # the byte agreement.
     SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
+    # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
+    # Debug: also run the two stock kernels on eager calls and log the byte agreement.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
