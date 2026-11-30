@@ -76,6 +76,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     AcceptOuts,
     CommitInjectCtx,
@@ -1035,6 +1036,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        STEP_TIMER.begin()
 
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
@@ -1061,6 +1063,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
+        STEP_TIMER.mark("verify_window")
 
         sampling_info = batch.sampling_info
         # Simulated acceptance overrides correct_len; the bonus is drawn at that row
@@ -1086,7 +1089,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._begin_simulated_step_ahead(
                 bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
             )
+        STEP_TIMER.mark("pre_draft")
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
+            STEP_TIMER.device_mark("draft_begin")
             proposal = self._proposer.propose(
                 batch=batch,
                 draft_input=draft_input,
@@ -1097,6 +1102,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+            STEP_TIMER.mark("draft_post")
+            STEP_TIMER.device_mark("draft_end")
         if self._verify_inputs_ready is not None:
             self._stage_target_verify_metadata(
                 batch=batch,
@@ -1173,6 +1180,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
                 )
+        STEP_TIMER.mark("verify_plan")
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1200,6 +1208,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                 )
                 hidden_strided = None
+        STEP_TIMER.mark("verify_post")
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
         if batch.has_grammar:
@@ -1266,6 +1275,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
+        STEP_TIMER.mark("accept")
         commit_block_accept_tokens_to_penalties(
             batch.sampling_info, accept.out_tokens, accept.commit_lens
         )
@@ -1385,6 +1395,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if relay is not None:
             relay.published_bonus = next_draft_input.bonus_tokens
+        STEP_TIMER.mark("step_tail")
+        STEP_TIMER.end()
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.out_tokens.reshape(-1),

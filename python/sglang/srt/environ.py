@@ -567,6 +567,10 @@ class Envs:
     # DSpark opt-in: apply the simulated correct_len / bonus inside the folded verify epilogue
     # (CUDA/HIP graph) instead of falling back to the eager accept + commit path.
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
+    # Diagnostic: every N DSpark decode steps, log the p50/p90 host time of each stage of
+    # the step (draft, verify planning, target metadata, graph launches, accept) and the
+    # device time between the draft and target graphs. 0 = off.
+    SGLANG_DSPARK_STEP_TIMING_EVERY = EnvInt(0)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
 
