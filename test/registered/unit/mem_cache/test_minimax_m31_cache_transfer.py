@@ -285,6 +285,56 @@ def test_final_chunk_skips_decode_hit_but_sends_aux_on_full_hit(length, prefix):
     scheduler.disagg_metadata_buffers.set_buf.assert_called_once()
 
 
+@pytest.mark.parametrize("length", [256, 385])
+def test_parked_prefill_sends_everything_in_one_final_chunk(length):
+    """Under deferred decode allocation nothing is sent before prefill ends, so
+    the one final chunk carries every main page and both auxiliary states."""
+    sender = Mock(supports_host_tensor_indices=False)
+    sender.should_send_kv_chunk.return_value = True
+    sender.get_max_transfer_tokens.return_value = None
+    scheduler = SimpleNamespace(
+        tree_cache=SimpleNamespace(supports_prefix_sharing=lambda: True),
+        token_to_kv_pool_allocator=SimpleNamespace(
+            page_size=128, translate_kv_indices_for_transfer=lambda x: x, storage=None
+        ),
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=token_mapping([2, 4, 1, 3], length).unsqueeze(0)
+        ),
+        enable_staging=False,
+        disagg_metadata_buffers=Mock(),
+        disagg_prefill_bootstrap_queue=SimpleNamespace(
+            kv_manager=SimpleNamespace(
+                kv_args=SimpleNamespace(
+                    state_types=[
+                        StateType.MINIMAX_INDEX_K,
+                        StateType.MINIMAX_DENSE_KV,
+                    ],
+                    state_sub_pools=[None, None],
+                )
+            )
+        ),
+    )
+    req = SimpleNamespace(
+        kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=length),
+        skip_radix_cache_insert=False,
+        origin_input_ids=list(range(length)),
+        rid="parked",
+        start_send_idx=0,
+        disagg_decode_prefix_len=0,
+        extend_end=length,
+        disagg_kv_sender=sender,
+    )
+    SchedulerDisaggregationPrefillMixin._send_kv_chunk(scheduler, req, last_chunk=True)
+    sender.send.assert_called_once()
+    main_pages, state_pages = sender.send.call_args.args
+    pages = [2, 4, 1, 3][: (length + 127) // 128]
+    np.testing.assert_array_equal(main_pages, pages)
+    np.testing.assert_array_equal(state_pages[0], pages)
+    np.testing.assert_array_equal(state_pages[1], pages)
+    assert req.start_send_idx == length
+    scheduler.disagg_metadata_buffers.set_buf.assert_called_once()
+
+
 @pytest.mark.parametrize("start_layer", [0, 4])
 def test_retraction_round_trip_preserves_unaligned_rows_and_scales(start_layer):
     pool = make_pool(start_layer)
