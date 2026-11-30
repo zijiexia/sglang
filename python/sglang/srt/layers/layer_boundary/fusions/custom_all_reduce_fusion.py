@@ -18,6 +18,7 @@ from sglang.kernels.ops.communication.all_reduce_fusion import (
     all_reduce_residual_norm,
     moe_finalize_all_reduce_residual_norm,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary import (
     FfnInputFusion,
     SumGroup,
@@ -121,7 +122,16 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
-        return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
+        # Only at a layer boundary: the next launch is the attention input's
+        # MXFP8 quantize or its QKV GEMM, and both wait for this kernel before
+        # they read its output.
+        return self._run_finalize(
+            owed,
+            residual,
+            gamma,
+            plan.norm.variance_epsilon,
+            early_release=envs.SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE.get(),
+        )
 
     def _attn_front(self, plan, owed, residual, forward_batch, post_residual_addition):
         if (
@@ -177,7 +187,7 @@ class CustomAllReduceFusion:
             residual_out=torch.empty_like(residual),
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps):
+    def _run_finalize(self, handoff, residual, gamma, eps, early_release=False):
         return moe_finalize_all_reduce_residual_norm(
             handoff.routed_output,
             handoff.permuted_indices.reshape(-1),
@@ -190,6 +200,7 @@ class CustomAllReduceFusion:
             world_size=get_parallel().tp_size,
             hidden_dim=self.hidden_size,
             residual_out=torch.empty_like(residual),
+            early_release=early_release,
         )
 
     def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:

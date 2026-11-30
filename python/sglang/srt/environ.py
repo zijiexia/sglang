@@ -2526,6 +2526,10 @@ class Envs:
     SGLANG_MINIMAX_M3_LOW_BATCH_MOE = EnvBool(False)
     # Debug: also run the stock routed MoE on eager low-batch calls and log the output error.
     SGLANG_MINIMAX_M3_LOW_BATCH_MOE_COMPARE = EnvBool(False)
+    # The fused MoE finalize + all-reduce + norm at a layer boundary (with or without
+    # SGLANG_MINIMAX_M3_NORM_MXFP8) releases its PDL dependents before its norm epilogue,
+    # so the next launch (the QKV GEMM, or its input quantize) starts up while the norm runs.
+    SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE = EnvBool(False)
     # MiniMax-M3.1-Flash TP4 SM100: fused attention front at 1-16 decode rows (the
     # previous MoE's finalize + all-reduce + norm, QKV, head norms, RoPE and NVFP4
     # K/V + index-K stores in one launch).

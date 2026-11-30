@@ -124,6 +124,9 @@ def attn_front(layer, fusion, fallback: Optional[Callable] = None) -> Callable:
                 hidden_dim=hidden,
                 # A fresh residual, as the stock boundary's.
                 residual_out=torch.empty_like(residual),
+                # The next launch is the QKV + index GEMM, which waits for
+                # this kernel before it reads its input.
+                early_release=envs.SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE.get(),
             )
         )
         if (

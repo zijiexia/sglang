@@ -175,5 +175,64 @@ def test_gemm_reads_the_same_input(rows: int):
     assert torch.equal(fused, stock)
 
 
+@pytest.mark.parametrize("rows", [1, 8, 16, 32])
+def test_early_release_keeps_the_bits(rows: int):
+    """``early_release`` (SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE) launches the
+    kernel's dependents before its norm and quantization are written. The
+    dependent in the server is the QKV GEMM, launched right behind: its output
+    and the kernel's four outputs are the same bits as without it."""
+    from flashinfer import block_scale_interleave
+
+    from sglang.srt.layers.quantization.fp8_utils import (
+        flashinfer_mxfp8_blockscaled_linear,
+    )
+
+    coord = _init()
+    residual, gamma, gemm2, idx, weights, sh = _inputs(rows, True)
+    n = 12 * 128
+    g = torch.Generator(device="cuda").manual_seed(11)
+    w = (torch.randn(n, H, device="cuda", generator=g) * 0.5).to(torch.float8_e4m3fn)
+    w_sf = torch.randint(
+        121, 124, (n, H // 32), dtype=torch.uint8, device="cuda", generator=g
+    )
+    w_sf = block_scale_interleave(w_sf).contiguous().view(torch.uint8).reshape(-1)
+
+    def chain(early_release: bool):
+        out = all_reduce_fusion.moe_finalize_all_reduce_residual_norm_mxfp8(
+            gemm2,
+            idx,
+            weights,
+            TOP_K,
+            sh,
+            residual,
+            gamma,
+            EPS,
+            residual_out=torch.empty_like(residual),
+            world_size=coord.world_size,
+            hidden_dim=H,
+            early_release=early_release,
+        )
+        qkv = flashinfer_mxfp8_blockscaled_linear(
+            out[2],
+            input_scale=out[3],
+            weight=w,
+            weight_scale=w_sf,
+            backend="cute-dsl",
+            pin_tactic=True,
+        )
+        return (*out, qkv)
+
+    ref = chain(False)
+    torch.cuda.synchronize()
+    names = ("normed", "residual_out", "quantized", "scales", "QKV GEMM output")
+    for _ in range(50):
+        got = chain(True)
+        torch.cuda.synchronize()
+        for name, a, b in zip(names, got, ref):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), (
+                f"{name} changed with early_release"
+            )
+
+
 if __name__ == "__main__":
     multigpu_pytest_main(__name__, __file__, num_gpus=(2,))

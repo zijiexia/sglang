@@ -254,6 +254,7 @@ def _moe_finalize_all_reduce_residual_norm_op(
     weight_offset: float,
     two_shot: bool,
     vecs_per_thread: int,
+    early_release: bool,
 ) -> None:
     _jit_module(
         world_size, hidden_dim, top_k, cluster_size, expert_weights.dtype
@@ -271,6 +272,7 @@ def _moe_finalize_all_reduce_residual_norm_op(
         weight_offset,
         two_shot,
         vecs_per_thread,
+        early_release,
     )
 
 
@@ -347,8 +349,17 @@ def moe_finalize_all_reduce_residual_norm(
     cluster_size: Optional[int] = None,
     two_shot: Optional[bool] = None,
     vecs_per_thread: Optional[int] = None,
+    early_release: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`moe_finalize_all_reduce` whose norm epilogue first adds ``residual``.
+
+    :param early_release: launch the kernel's PDL dependents once the cross-rank
+                          sum is done, before the residual add and the norm, so
+                          the next kernel's start-up overlaps them. Valid only
+                          when every kernel launched after this one on the stream
+                          waits (``griddepcontrol.wait``) before it reads
+                          ``normed`` or ``residual_out``. The outputs are the
+                          same bits either way.
 
     :returns: ``(normed, residual_out)``; ``residual_out`` defaults to ``residual``
               (updated in place, like ``fused_add_rmsnorm``).
@@ -386,6 +397,7 @@ def moe_finalize_all_reduce_residual_norm(
         1.0 if gemma else 0.0,
         two_shot,
         vecs_per_thread,
+        early_release,
     )
     return out, residual_out
 
@@ -442,6 +454,7 @@ def _moe_finalize_all_reduce_residual_norm_mxfp8_op(
     residual_out: torch.Tensor,
     weight_offset: float,
     two_shot: bool,
+    early_release: bool,
 ) -> None:
     _jit_norm_mxfp8_module(
         world_size, hidden_dim, top_k, cluster_size, expert_weights.dtype
@@ -460,6 +473,7 @@ def _moe_finalize_all_reduce_residual_norm_mxfp8_op(
         two_shot,
         quantized,
         scales,
+        early_release,
     )
 
 
@@ -478,6 +492,7 @@ def moe_finalize_all_reduce_residual_norm_mxfp8(
     gemma: bool = False,
     residual_out: Optional[torch.Tensor] = None,
     two_shot: Optional[bool] = None,
+    early_release: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`moe_finalize_all_reduce_residual_norm` that also writes the normed
     row as the MXFP8 input of the GEMM reading it, so that GEMM needs no
@@ -487,6 +502,9 @@ def moe_finalize_all_reduce_residual_norm_mxfp8(
     what ``mxfp8_quantize(normed, is_sf_swizzled_layout=True)`` returns: E4M3
     values and UE8M0 scales in the 128x4 swizzle, rows padded to 128 (padding
     scales zeroed). 1-128 rows, one vector per thread.
+
+    ``early_release`` is :func:`moe_finalize_all_reduce_residual_norm`'s, and
+    covers ``quantized`` and ``scales`` too.
 
     :returns: ``(normed, residual_out, quantized, scales)``.
     """
@@ -524,6 +542,7 @@ def moe_finalize_all_reduce_residual_norm_mxfp8(
         residual_out,
         1.0 if gemma else 0.0,
         two_shot,
+        early_release,
     )
     return out, residual_out, quantized, scales
 

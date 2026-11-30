@@ -135,5 +135,60 @@ def test_moe_finalize_all_reduce_residual_norm(rows: int):
     _check(normed, residual_out, local, residual, gamma)
 
 
+# Decode-sized batches (one request verifies 8 rows) and one row count per geometry.
+EARLY_RELEASE_ROWS = [1, 8, 16, 47, 232]
+
+
+@pytest.mark.parametrize("rows", EARLY_RELEASE_ROWS)
+def test_moe_finalize_early_release(rows: int):
+    """``early_release`` moves only the instant the PDL dependents are launched:
+    the outputs, and those of a dependent that waits before reading them, are the
+    same bits as without it."""
+    coord = _init()
+    residual, gamma = _inputs(rows, 2)
+    permuted = rows * TOP_K + 64
+    gemm2_out = torch.randn(permuted, H, device="cuda").bfloat16() / 4
+    idx = torch.randperm(permuted, device="cuda")[: rows * TOP_K].int()
+    weights = torch.rand(rows, TOP_K, device="cuda")
+    shared = torch.randn(rows, H, device="cuda").bfloat16() / 4
+
+    def chain(early_release: bool):
+        normed, residual_out = all_reduce_fusion.moe_finalize_all_reduce_residual_norm(
+            gemm2_out,
+            idx,
+            weights,
+            TOP_K,
+            shared,
+            residual,
+            gamma,
+            EPS,
+            world_size=coord.world_size,
+            hidden_dim=H,
+            residual_out=torch.empty_like(residual),
+            early_release=early_release,
+        )
+        # The dependent: launched right behind, it waits for the finalize kernel
+        # and then reads both of its outputs.
+        after, after_residual = all_reduce_fusion.all_reduce_residual_norm(
+            normed,
+            residual_out,
+            gamma,
+            EPS,
+            world_size=coord.world_size,
+            residual_out=torch.empty_like(residual),
+        )
+        return normed, residual_out, after, after_residual
+
+    ref = chain(False)
+    torch.cuda.synchronize()
+    for _ in range(50):
+        got = chain(True)
+        torch.cuda.synchronize()
+        for name, a, b in zip(
+            ("normed", "residual_out", "dependent", "dependent residual"), got, ref
+        ):
+            assert torch.equal(a, b), f"{name} changed with early_release"
+
+
 if __name__ == "__main__":
     multigpu_pytest_main(__name__, __file__, num_gpus=(4,))
