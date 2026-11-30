@@ -3,14 +3,22 @@
 No server: binds the low-batch routed MoE to random weights at one
 intermediate width and, per (K tile, stages) pair, reports
 
-* the FC2, FC1 and front kernel times (torch profiler, median us),
-* the wall time of the front + FC1 + FC2 chain (median us),
+* the FC2 and FC1 kernel times (torch profiler, median us),
+* the time from FC1's end to FC2's end and from the front's start to FC2's
+  end,
 * the match against the stock FlashInfer TRT-LLM-gen path (lowest per-row
   cosine) and whether a token's output is bitwise the same alone and in the
   batch,
 
 next to the stock path's own FC1 and FC2 kernels at the same rows. A pair the
 kernel cannot be built for is reported as such and skipped.
+
+Reading the numbers: the calls here are eager, so each kernel has finished
+before the next is launched and a kernel's duration is its own work; the two
+intervals are then mostly host launch time. In a server the chain replays
+from a CUDA graph with programmatic dependent launch: FC2 starts before FC1
+ends and its duration includes that wait, so there compare the interval from
+FC1's end to FC2's end, not the durations.
 
     python3 test/manual/minimax_m3/bench_low_batch_fc2.py \
         --columns 384 --rows 8 16 --configs 128x8 192x4 192x6 384x2 384x3
@@ -38,8 +46,8 @@ F = torch.nn.functional
 
 
 def _kernel_times(fn, iters: int) -> dict:
-    """Per kernel name: the durations (us) of its launches over ``iters``
-    calls of ``fn``, in launch order."""
+    """Per kernel name: the (start, end) times (us) of its launches over
+    ``iters`` calls of ``fn``, in launch order."""
     from torch.autograd import DeviceType
     from torch.profiler import ProfilerActivity, profile
 
@@ -55,27 +63,27 @@ def _kernel_times(fn, iters: int) -> dict:
     )
     times: dict = {}
     for e in kernels:
-        times.setdefault(e.name, []).append(e.time_range.end - e.time_range.start)
+        times.setdefault(e.name, []).append((e.time_range.start, e.time_range.end))
     return times
 
 
-def _wall(fn, iters: int) -> float:
-    """Median wall time (us) of one synchronized call of ``fn``."""
-    samples = []
-    for _ in range(iters):
-        torch.cuda.synchronize()
-        start, end = torch.cuda.Event(True), torch.cuda.Event(True)
-        start.record()
-        fn()
-        end.record()
-        end.synchronize()
-        samples.append(start.elapsed_time(end) * 1e3)
-    return statistics.median(samples)
-
-
-def _median(times: dict, key: str) -> float:
+def _spans(times: dict, key: str) -> list:
     found = [v for name, v in times.items() if key in name]
-    return statistics.median(found[0]) if found else float("nan")
+    return found[0] if found else []
+
+
+def _duration(spans: list) -> float:
+    return statistics.median(e - s for s, e in spans) if spans else float("nan")
+
+
+def _between(first: list, last: list, edge: int) -> float:
+    """Median time from ``first``'s start (``edge`` 0) or end (1) to
+    ``last``'s end, launch by launch. With programmatic dependent launch a
+    kernel's own duration includes its wait for the previous kernel, so
+    kernels compare by these intervals, not by their durations."""
+    if not first or len(first) != len(last):
+        return float("nan")
+    return statistics.median(b[1] - a[edge] for a, b in zip(first, last))
 
 
 def _stock_row(layer: _Layer, rows: int, iters: int) -> str:
@@ -86,19 +94,21 @@ def _stock_row(layer: _Layer, rows: int, iters: int) -> str:
         layer.stock(x, ids, weights)
 
     times = _kernel_times(call, iters)
-    wall = _wall(call, iters)
-    gemms = [(name, v) for name, v in times.items() if name.startswith("bmm_")]
+    gemms = [v for name, v in times.items() if name.startswith("bmm_")]
     if len(gemms) == 2:
-        fc1, fc2 = (statistics.median(v) for _, v in gemms)
-    elif len(gemms) == 1 and len(gemms[0][1]) % 2 == 0:
+        fc1, fc2 = gemms
+    elif len(gemms) == 1 and len(gemms[0]) % 2 == 0:
         # FC1 and FC2 under one kernel name: they alternate in launch order.
-        v = gemms[0][1]
-        fc1, fc2 = statistics.median(v[0::2]), statistics.median(v[1::2])
+        fc1, fc2 = gemms[0][0::2], gemms[0][1::2]
     else:
-        fc1 = fc2 = float("nan")
+        fc1 = fc2 = []
+    quant = _spans(times, "QuantizePerToken")
+    names = " | ".join(n[:60] for n in times if n.startswith("bmm_"))
     return (
-        f"  stock          FC2 {fc2:6.2f}  FC1 {fc1:6.2f}"
-        f"  (whole stock call, incl. quantize and finalize: {wall:7.1f})"
+        f"  stock          FC2 {_duration(fc2):6.2f}  FC1 {_duration(fc1):6.2f}"
+        f"  FC1 end->FC2 end {_between(fc1, fc2, 1):6.2f}"
+        f"  input quant start->FC2 end {_between(quant, fc2, 0):6.2f}\n"
+        f"                 {names}"
     )
 
 
@@ -128,13 +138,14 @@ def _config_row(columns: int, rows: int, cta_k: int, stages: int, iters: int) ->
         cos = float(F.cosine_similarity(got, ref, dim=1).min())
         bitwise = bool(torch.equal(got[:1], one))
         times = _kernel_times(call, iters)
-        wall = _wall(call, iters)
+        front, fc1, fc2 = (
+            _spans(times, key) for key in ("LowBatchFront", "RoutedFc1", "RoutedFc2")
+        )
         return (
-            f"{label}  FC2 {_median(times, 'RoutedFc2'):6.2f}"
-            f"  FC1 {_median(times, 'RoutedFc1'):6.2f}"
-            f"  front {_median(times, 'LowBatchFront'):5.2f}"
-            f"  chain {wall:6.1f}  min cos {cos:.6f}"
-            f"  bitwise {'yes' if bitwise else 'NO'}"
+            f"{label}  FC2 {_duration(fc2):6.2f}  FC1 {_duration(fc1):6.2f}"
+            f"  FC1 end->FC2 end {_between(fc1, fc2, 1):6.2f}"
+            f"  front start->FC2 end {_between(front, fc2, 0):6.2f}"
+            f"  min cos {cos:.6f}  bitwise {'yes' if bitwise else 'NO'}"
         )
     finally:
         runner.FC2_CTA_K[columns], runner.FC2_STAGES[columns] = saved
