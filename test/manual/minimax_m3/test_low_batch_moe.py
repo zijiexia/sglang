@@ -98,9 +98,6 @@ class _Layer:
             backend="cute-dsl",
         )
 
-        def const(value: float):
-            return torch.full((EXPERTS,), value, dtype=torch.float32, device=d)
-
         result = trtllm_fp4_block_scale_routed_moe(
             topk_ids=(
                 ids.to(torch.int32).contiguous(),
@@ -109,12 +106,15 @@ class _Layer:
             routing_bias=None,
             hidden_states=quant.reshape(rows, HIDDEN // 2),
             hidden_states_scale=scales.view(torch.float8_e4m3fn).reshape(rows, -1),
+            hidden_states_scale_layout=SfLayout.layout_linear,
             gemm1_weights=self.w13,
             gemm1_weights_scale=self.w13_scale.view(torch.float8_e4m3fn),
             gemm1_bias=None,
-            gemm1_alpha=const(SWIGLU_ALPHA),
-            gemm1_beta=const(1.0),
-            gemm1_clamp_limit=const(SWIGLU_LIMIT),
+            gemm1_alpha=torch.full_like(self.alpha1, SWIGLU_ALPHA),
+            # The stock kernel takes beta and the clamp limit in raw
+            # accumulator units (before the GEMM1 output scale).
+            gemm1_beta=1.0 / self.alpha1,
+            gemm1_clamp_limit=SWIGLU_LIMIT / self.alpha1,
             gemm2_weights=self.w2,
             gemm2_weights_scale=self.w2_scale.view(torch.float8_e4m3fn),
             gemm2_bias=None,
@@ -156,44 +156,45 @@ class TestLowBatchMoe(unittest.TestCase):
         )
 
         self.assertEqual(set(INTERMEDIATE_WIDTHS), {768, 384})
-        for columns in INTERMEDIATE_WIDTHS:
-            for rows in ROWS:
-                with self.subTest(columns=columns, rows=rows):
-                    yield self.layer(columns), rows
+        return [(c, rows) for c in INTERMEDIATE_WIDTHS for rows in ROWS]
 
     def test_routing(self):
-        for layer, rows in self._cases():
-            x, logits = layer.inputs(rows)
-            out, weights, permuted = layer.moe.run(x, logits)
-            torch.cuda.synchronize()
-            self.assertEqual(tuple(weights.shape), (rows, TOP_K))
-            _, ref = layer.routing(logits)
-            torch.testing.assert_close(
-                weights.float().sort(1).values,
-                ref.sort(1).values,
-                atol=2e-2,
-                rtol=0,
-            )
-            flat = permuted.reshape(-1).long()
-            self.assertEqual(flat.unique().numel(), rows * TOP_K)
-            self.assertTrue(bool((flat < out.shape[0]).all()))
-            self.assertTrue(bool(torch.isfinite(out[flat]).all()))
+        for columns, rows in self._cases():
+            with self.subTest(columns=columns, rows=rows):
+                layer = self.layer(columns)
+                x, logits = layer.inputs(rows)
+                out, weights, permuted = layer.moe.run(x, logits)
+                torch.cuda.synchronize()
+                self.assertEqual(tuple(weights.shape), (rows, TOP_K))
+                _, ref = layer.routing(logits)
+                torch.testing.assert_close(
+                    weights.float().sort(1).values,
+                    ref.sort(1).values,
+                    atol=2e-2,
+                    rtol=0,
+                )
+                flat = permuted.reshape(-1).long()
+                self.assertEqual(flat.unique().numel(), rows * TOP_K)
+                self.assertTrue(bool((flat < out.shape[0]).all()))
+                self.assertTrue(bool(torch.isfinite(out[flat]).all()))
 
     def test_against_stock(self):
-        for layer, rows in self._cases():
-            x, logits = layer.inputs(rows)
-            got = _finalize(*layer.moe.run(x, logits))
-            ref = layer.stock(x, *layer.routing(logits))
-            torch.cuda.synchronize()
-            self.assertGreater(float(ref.abs().max()), 0.0)
-            cos = torch.nn.functional.cosine_similarity(
-                got.flatten(), ref.flatten(), dim=0
-            ).item()
-            self.assertGreater(cos, 0.999)
-            # Per row: a row of the wrong tile or expert would not hide in
-            # the batch's cosine.
-            row_cos = torch.nn.functional.cosine_similarity(got, ref, dim=1)
-            self.assertGreater(float(row_cos.min()), 0.995)
+        for columns, rows in self._cases():
+            with self.subTest(columns=columns, rows=rows):
+                layer = self.layer(columns)
+                x, logits = layer.inputs(rows)
+                got = _finalize(*layer.moe.run(x, logits))
+                ref = layer.stock(x, *layer.routing(logits))
+                torch.cuda.synchronize()
+                self.assertGreater(float(ref.abs().max()), 0.0)
+                cos = torch.nn.functional.cosine_similarity(
+                    got.flatten(), ref.flatten(), dim=0
+                ).item()
+                self.assertGreater(cos, 0.999)
+                # Per row: a row of the wrong tile or expert would not hide
+                # in the batch's cosine.
+                row_cos = torch.nn.functional.cosine_similarity(got, ref, dim=1)
+                self.assertGreater(float(row_cos.min()), 0.995)
 
     def test_rows_independent_of_batch(self):
         """A token's finalized output is the same alone as in a 32-row batch
