@@ -20,6 +20,7 @@ from cutlass.cute.runtime import make_fake_stream, make_ptr
 from ._record import (
     EXPERTS,
     HIDDEN,
+    INTERMEDIATE_WIDTHS,
     MAX_ROWS,
     TILE,
     TOP_K,
@@ -32,9 +33,13 @@ from .front_cute import LowBatchFront, h_tile_bytes
 from .gemm_cute import RoutedFc1, RoutedFc2
 
 FC1_CTA_K = 256
-FC2_CTA_K = 256
 FC1_STAGES = 8
-FC2_STAGES = 4
+# FC2's K is the rank's intermediate columns, walked in whole K tiles: 768
+# (TP4) in three of 256; 384 (TP8) in three of 128, with twice the stages at
+# half the stage size.
+FC2_CTA_K = {768: 256, 384: 128}
+FC2_STAGES = {768: 4, 384: 8}
+assert tuple(FC2_CTA_K) == tuple(FC2_STAGES) == INTERMEDIATE_WIDTHS
 # Above this many rows FC2 starts on each token tile as FC1 completes it.
 OVERLAP_ROWS = 8
 
@@ -109,8 +114,8 @@ def _fc2(device_index: int, columns: int, overlap: bool):
                 HIDDEN,
                 columns,
                 2 * columns // 128 if overlap else 0,
-                FC2_CTA_K,
-                FC2_STAGES,
+                FC2_CTA_K[columns],
+                FC2_STAGES[columns],
             ),
             _fake(cutlass.Float4E2M1FN, 32),
             _fake(cutlass.Float8E4M3FN),
