@@ -19,6 +19,7 @@ from sglang.kernels.ops.kvcache.msa_v1_compact_dequant import (
     dequant_nvfp4_page_table,
     gather_dequant_nvfp4_topk_pages_pair,
 )
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,11 @@ except Exception as error:
     _PrefillAttentionQ4Wrapper = None
     MSA_V1_PREFILL_ATTENTION_Q4_AVAILABLE = False
     _PREFILL_ATTENTION_Q4_IMPORT_ERROR = error
+
+# Q heads per KV head the Q8KV4 prefill kernel serves, and the ratio it can
+# serve on a zero-padded query (a TP8 rank of MiniMax-M3.1-Flash).
+_PREFILL_Q4_HEADS_PER_KV = 16
+_PREFILL_Q4_PADDED_HEADS_PER_KV = 8
 
 try:
     from inference.msa_v1.attention.decode.q8kv4 import (
@@ -799,6 +805,10 @@ class MSAV1PrefillPlan:
         self.cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
         self.source_page_table = page_table
         self.prefer_qmul4 = bool(prefer_qmul4)
+        self.pad_q4_heads = (
+            self.prefer_qmul4 and envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS.get()
+        )
+        self._padded_q: torch.Tensor | None = None
         self.seq_lens = seq_lens.to(torch.int32).contiguous()
         self.cu_seqlens_k = torch.cat(
             (
@@ -890,6 +900,43 @@ class MSAV1PrefillPlan:
             dtype=torch.bfloat16,
         ).to(torch.float8_e4m3fn)
 
+    def _pad_q4_query(self, q: torch.Tensor, num_kv_heads: int) -> torch.Tensor:
+        """`q` `[total_q, num_kv_heads * n, 128]` as the `[total_q, num_kv_heads *
+        16, 128]` query the Q8KV4 prefill reads: each KV head's group keeps its
+        n real heads first and zero heads after them.
+
+        Each (token, head) row of the kernel runs its own softmax, P x V and
+        split combine, so the real heads come out as an unpadded call computes
+        them. The buffer serves every layer of this plan; nothing writes its
+        zero heads."""
+        total_q, num_q_heads, head_dim = q.shape
+        heads_per_kv = num_q_heads // num_kv_heads
+        if self._padded_q is None:
+            self._padded_q = torch.zeros(
+                (total_q, num_kv_heads, _PREFILL_Q4_HEADS_PER_KV, head_dim),
+                dtype=q.dtype,
+                device=q.device,
+            )
+        self._padded_q[:, :, :heads_per_kv].copy_(
+            q.reshape(total_q, num_kv_heads, heads_per_kv, head_dim)
+        )
+        return self._padded_q.view(total_q, -1, head_dim)
+
+    @staticmethod
+    def _real_q4_heads(out: torch.Tensor, num_q_heads: int) -> torch.Tensor:
+        """The real heads of the padded Q8KV4 output `[total_q, num_kv_heads *
+        16, 128]`: the first heads of each KV head's group."""
+        total_q, padded_heads, head_dim = out.shape
+        num_kv_heads = padded_heads // _PREFILL_Q4_HEADS_PER_KV
+        heads_per_kv = num_q_heads // num_kv_heads
+        return (
+            out.view(total_q, num_kv_heads, _PREFILL_Q4_HEADS_PER_KV, head_dim)[
+                :, :, :heads_per_kv
+            ]
+            .reshape(total_q, num_q_heads, head_dim)
+            .contiguous()
+        )
+
     def run_attention(
         self,
         q: torch.Tensor,
@@ -926,10 +973,18 @@ class MSAV1PrefillPlan:
             if k_scale is None or v_scale is None or global_scale is None:
                 raise ValueError("MSA-v1 NVFP4 prefill requires K/V and global scales")
             num_kv_heads = k_cache.shape[1]
+            # A TP8 rank holds 8 Q heads per KV head: pad them to the kernel's 16
+            # instead of dequantizing the pages for the Q8K8 kernel.
+            pad_heads = (
+                self.pad_q4_heads
+                and num_q_heads == num_kv_heads * _PREFILL_Q4_PADDED_HEADS_PER_KV
+            )
             if (
                 self.prefer_qmul4
                 and MSA_V1_PREFILL_ATTENTION_Q4_AVAILABLE
-                and num_q_heads == num_kv_heads * 16
+                and (
+                    pad_heads or num_q_heads == num_kv_heads * _PREFILL_Q4_HEADS_PER_KV
+                )
             ):
                 self._validate_global_scale_contract(global_scale)
                 self.attention = _PrefillAttentionQ4Wrapper()
@@ -944,11 +999,18 @@ class MSAV1PrefillPlan:
                     max_seqlen_k=self.max_seqlen_k,
                     sm_scale=sm_scale,
                 )
-                return self.attention.run(
-                    q.contiguous(),
+                if not pad_heads:
+                    return self.attention.run(
+                        q.contiguous(),
+                        (k_cache, v_cache),
+                        kv_cache_sf=(k_scale, v_scale),
+                    )
+                out = self.attention.run(
+                    self._pad_q4_query(q, num_kv_heads),
                     (k_cache, v_cache),
                     kv_cache_sf=(k_scale, v_scale),
                 )
+                return self._real_q4_heads(out, num_q_heads)
             packed_k = k_cache.index_select(0, self.physical_pages)
             packed_v = v_cache.index_select(0, self.physical_pages)
             selected_k_scale = k_scale.index_select(0, self.physical_pages)
