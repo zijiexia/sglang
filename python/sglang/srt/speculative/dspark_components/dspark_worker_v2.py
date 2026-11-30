@@ -967,7 +967,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         """Right after the draft graph's launch; the sources are the tensors the verify
         batch uses, and the side stream waits only for the head (_verify_inputs_ready)."""
         target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
-        if target_runner is None:
+        if target_runner is None or target_runner._early_verify_metadata is None:
+            # This runner never stages early (its backend's prep is not glued): stop
+            # recording the readiness event every step.
+            self._verify_inputs_ready = None
             return
         target_runner.stage_verify_metadata_early(
             seq_lens=batch.seq_lens,
