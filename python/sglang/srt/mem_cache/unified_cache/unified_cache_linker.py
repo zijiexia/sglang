@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -290,6 +291,13 @@ class _ExternalCachePrefetch:
     stop_reason: str = ""
 
 
+class _RejectedPrefetch(NamedTuple):
+    """A prefetch refused before its read was queued, owed another attempt."""
+
+    num_tokens: int
+    retries_left: int
+
+
 class _PendingOffload(NamedTuple):
     lock_node_id: NodeId
     lock_params: DecLockRefParams
@@ -356,6 +364,12 @@ class UnifiedCacheLinkerWrapper:
         # Requests owed one prefetch attempt once no continuation is protected
         # and their reclaimed read, if any, has retired. Ordered set.
         self.deferred_prefetches: dict[CacheRequestHandle, None] = {}
+        # Deferred requests whose last attempt was refused. Each waits for the
+        # KV pool to have room for its read, so a full pool costs no lookups.
+        self.rejected_prefetches: dict[CacheRequestHandle, _RejectedPrefetch] = {}
+        self.rejected_prefetch_retries = max(
+            0, envs.SGLANG_LINKER_PREFETCH_REJECTED_RETRIES.get()
+        )
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -441,12 +455,19 @@ class UnifiedCacheLinkerWrapper:
         for previous in list(self.deferred_prefetches):
             if previous.rid == request.rid and previous != request:
                 del self.deferred_prefetches[previous]
+                self.rejected_prefetches.pop(previous, None)
         if self.cache.disable or request in self.prefetches:
             return
         if self.protected_continuation is not None:
             # Returns before any collective: the gate is rank-identical state.
             self.deferred_prefetches[request] = None
             return
+        rejected = self.rejected_prefetches.pop(request, None)
+        retries_left = (
+            self.rejected_prefetch_retries
+            if rejected is None
+            else rejected.retries_left
+        )
         req.init_next_round_input(self.cache, cow_mamba=False)
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
@@ -513,6 +534,11 @@ class UnifiedCacheLinkerWrapper:
             state.stop_reason = "rejected"
             self._cancel_prefetch(request)
             self.check_prefetch_events()
+            if retries_left > 0:
+                self.rejected_prefetches[request] = _RejectedPrefetch(
+                    pages * page, retries_left - 1
+                )
+                self.deferred_prefetches[request] = None
 
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         state = self.prefetches.get(request)
@@ -590,18 +616,35 @@ class UnifiedCacheLinkerWrapper:
         self.protected_continuation_admitted = False
 
     def issue_deferred_prefetches(self, waiting_queue: Sequence[Req]) -> None:
-        """Give each deferred request still waiting its one prefetch attempt,
-        in queue order, once no continuation is protected."""
+        """Give each deferred request still waiting its prefetch attempt, in
+        queue order, once no continuation is protected. One whose last attempt
+        was refused waits until the KV pool can hold its read."""
         if self.protected_continuation is not None or not self.deferred_prefetches:
             return
+        room = self._kv_room() if self.rejected_prefetches else 0
         for req in waiting_queue:
             request = req.cache_request_handle
             if request in self.deferred_prefetches and request not in self.prefetches:
+                rejected = self.rejected_prefetches.get(request)
+                if rejected is not None:
+                    # Rank-identical: the pool and the tree are the same on
+                    # every rank, so all ranks skip or all enter the collectives.
+                    if room < rejected.num_tokens:
+                        continue
+                    room -= rejected.num_tokens
                 del self.deferred_prefetches[request]
                 self.prefetch(req)
 
+    def _kv_room(self) -> int:
+        """Full-attention KV slots a new read can take: free or evictable."""
+        storage, sub_pool = self.cache.components[
+            ComponentType.FULL
+        ].storage_and_sub_pool()
+        return storage.available_units(sub_pool) + self.cache.full_evictable_size()
+
     def revoke_deferred_prefetch(self, request: CacheRequestHandle) -> None:
         self.deferred_prefetches.pop(request, None)
+        self.rejected_prefetches.pop(request, None)
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
@@ -1036,6 +1079,7 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.clear()
         self._clear_protection()
         self.deferred_prefetches.clear()
+        self.rejected_prefetches.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
@@ -1052,6 +1096,7 @@ class UnifiedCacheLinkerWrapper:
         rid = request.rid
         self.hit_markers.pop(rid, None)
         self.deferred_prefetches.pop(request, None)
+        self.rejected_prefetches.pop(request, None)
         if request == self.protected_continuation:
             self._clear_protection()
         self._cancel_prefetch(request, reason="released")

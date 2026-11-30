@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -771,6 +772,73 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert self._match(cache, req).device_prefix_len == 6
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
+
+    def test_rejected_prefetch_retries_once_the_pool_has_room(self):
+        cache, backend, req, allocator = self._fixture()
+        linker = cache.linker
+        request = req.cache_request_handle
+        occupied = allocator.alloc(28)
+        self._enqueue(cache, req)
+        assert not linker.prefetches and not backend.prefetch.called
+        assert linker.rejected_prefetches[request].num_tokens == 6
+
+        # A full pool costs neither a lookup nor one of the retries.
+        for _ in range(3):
+            linker.issue_deferred_prefetches([req])
+        assert backend.lookup.call_count == 1
+        assert request in linker.deferred_prefetches
+
+        allocator.free(occupied)
+        linker.issue_deferred_prefetches([req])
+        assert backend.lookup.call_count == 2
+        assert not linker.deferred_prefetches and not linker.rejected_prefetches
+        backend.prefetch_futures[-1].set_result(True)
+        cache.check_hicache_events()
+        assert self._match(cache, req).device_prefix_len == 6
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
+
+    def test_rejected_prefetch_retries_are_bounded(self):
+        cache, backend, req, allocator = self._fixture()
+        linker = cache.linker
+        available = allocator.available_size()
+        # The backend refuses although the pool has room: every pass may retry.
+        with patch.object(backend, "prefetch", return_value=None):
+            self._enqueue(cache, req)
+            for _ in range(5):
+                linker.issue_deferred_prefetches([req])
+        assert backend.lookup.call_count == 1 + linker.rejected_prefetch_retries
+        assert not linker.deferred_prefetches and not linker.rejected_prefetches
+        assert not linker.prefetches
+        assert allocator.available_size() == available
+
+    def test_rejected_prefetch_is_dropped_with_its_request(self):
+        for leave in ("admitted", "released", "replaced"):
+            with self.subTest(leave=leave):
+                cache, backend, req, allocator = self._fixture()
+                linker = cache.linker
+                occupied = allocator.alloc(28)
+                self._enqueue(cache, req)
+                assert linker.rejected_prefetches
+                if leave == "admitted":
+                    linker.revoke_deferred_prefetch(req.cache_request_handle)
+                elif leave == "released":
+                    linker.release_request(req.cache_request_handle)
+                else:
+                    backend.restorable = []
+                    self._enqueue(cache, self._request(attempt=1))
+                assert not linker.deferred_prefetches
+                assert not linker.rejected_prefetches
+                allocator.free(occupied)
+
+    def test_rejected_prefetch_retry_can_be_disabled(self):
+        with envs.SGLANG_LINKER_PREFETCH_REJECTED_RETRIES.override(0):
+            cache, backend, req, allocator = self._fixture()
+        occupied = allocator.alloc(28)
+        self._enqueue(cache, req)
+        assert not cache.linker.deferred_prefetches
+        assert not cache.linker.rejected_prefetches
+        allocator.free(occupied)
 
     def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
         cache, backend, req, allocator = self._fixture()
