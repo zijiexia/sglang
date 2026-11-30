@@ -8,6 +8,13 @@ the grouped norm kernel followed by the attention backend's store kernel. The
 cache bytes are those of the two-kernel chain. Decode and target-verify rows
 only; the layer is marked as cached so the backend does not store again.
 
+The kernel is built to overlap its neighbours under PDL: it loads everything
+that does not depend on the projection (norm weights, RoPE entries, positions,
+cache slots) before it waits for the GEMM, and by default
+(``SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE``) triggers the next launch
+at its own start, so an indexer that prepares ahead of its PDL wait can do so
+while this kernel runs.
+
 ``SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE=1`` also runs the two stock
 kernels on eager calls (scratch cache rows) and logs the byte agreement.
 """
@@ -68,8 +75,10 @@ def try_run(attn, fused_out, groups, positions, forward_batch, fp8_q, fp8_idx_q)
     slots = write_loc.reshape(-1)
     if slots.shape[0] != rows:
         return _decline("cache locations do not match the rows")
-    if slots.dtype != torch.int64:
-        slots = slots.to(torch.int64)
+    if slots.dtype != torch.int64 or positions.dtype not in (torch.int64, torch.int32):
+        # A cast here would be the launch right before the kernel, which reads
+        # the slots and positions ahead of its PDL wait.
+        return _decline("cache slots are not int64 or positions not int32 / int64")
     layer_id = attn.attn.layer_id
     k_payload, v_payload, k_scale, v_scale = main.get_raw_kv_buffers(layer_id)
     ik_payload, ik_scale = index.get_raw_k_buffers(
@@ -104,6 +113,7 @@ def try_run(attn, fused_out, groups, positions, forward_batch, fp8_q, fp8_idx_q)
         indices=slots,
         global_scale=main.global_scale,
         page_size=main.page_size,
+        early_release=envs.SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE.get(),
     )
     attn._mark_sparse_kv_cached_by_fusion(forward_batch, layer_id)
     if compare:

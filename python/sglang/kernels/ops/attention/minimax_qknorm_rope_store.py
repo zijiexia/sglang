@@ -76,6 +76,7 @@ def _qknorm_rope_nvfp4_store(
     cnt_idx_q: int,
     off_idx_k: int,
     page_size: int,
+    early_release: bool,
     eps: float,
 ) -> None:
     _jit_module(positions.dtype, 128, 64).run(
@@ -104,6 +105,7 @@ def _qknorm_rope_nvfp4_store(
         cnt_idx_q,
         off_idx_k,
         page_size,
+        early_release,
         eps,
     )
 
@@ -127,6 +129,7 @@ def minimax_qknorm_rope_nvfp4_store(
     indices: torch.Tensor,
     global_scale: torch.Tensor,
     page_size: int,
+    early_release: bool = False,
 ) -> torch.Tensor:
     """Norm + RoPE in place over ``qkv`` and store K, V and index-K.
 
@@ -136,6 +139,11 @@ def minimax_qknorm_rope_nvfp4_store(
     ``float8_e4m3fn``. The caches are the pool's raw main ``[pages, 1, rows, .]``
     and index ``[pages, rows, .]`` payload and block-scale buffers, written at
     the physical slots ``indices`` (int64).
+
+    The kernel reads ``positions`` and ``indices`` ahead of its PDL wait, so
+    they must not be produced by the launch right before this one.
+    ``early_release`` lets the next launch start as soon as this kernel does;
+    that launch must then wait (PDL) before it reads anything written here.
     """
     (
         (w_q, off_q, cnt_q),
@@ -176,6 +184,7 @@ def minimax_qknorm_rope_nvfp4_store(
         cnt_iq,
         off_ik,
         page_size,
+        early_release,
         eps,
     )
     return qkv

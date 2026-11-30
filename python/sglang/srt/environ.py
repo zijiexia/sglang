@@ -2558,6 +2558,9 @@ class Envs:
     # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
     # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
+    # The combined kernel triggers the next launch when it starts, not after its
+    # last store (the next kernel's own PDL wait still covers the cache writes).
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE = EnvBool(True)
     # Debug: also run the two stock kernels on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE = EnvBool(False)
 

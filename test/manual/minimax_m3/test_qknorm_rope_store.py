@@ -106,7 +106,7 @@ class _Case:
         )
         return q8, iq8, pool
 
-    def _combined(self, qkv, positions, slots):
+    def _combined(self, qkv, positions, slots, early_release=False):
         from sglang.kernels.ops.attention.minimax_qknorm_rope_store import (
             minimax_qknorm_rope_nvfp4_store,
         )
@@ -133,6 +133,7 @@ class _Case:
             indices=slots,
             global_scale=self.one,
             page_size=PAGE,
+            early_release=early_release,
         )
         return q8, iq8, pool
 
@@ -149,7 +150,9 @@ class _Case:
                 slots = torch.randperm(PAGES * PAGE, device=dev)[:rows]
                 a, b = qkv.clone(), qkv.clone()
                 q_ref, iq_ref, pool_ref = self._stock(a, positions, slots)
-                q_got, iq_got, pool_got = self._combined(b, positions, slots)
+                q_got, iq_got, pool_got = self._combined(
+                    b, positions, slots, early_release=rows % 2 == 0
+                )
                 torch.cuda.synchronize()
                 self.assertTrue(torch.equal(a, b), "projection rows")
                 for name, x, y in (("q", q_got, q_ref), ("iq", iq_got, iq_ref)):

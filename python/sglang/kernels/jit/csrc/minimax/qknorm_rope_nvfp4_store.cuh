@@ -44,6 +44,9 @@ struct QKNormRopeStoreParams {
   int32_t group_branch[kMaxGroups];  // the stream a norm group stores to, or -1
   uint32_t v_head;                   // the V head's offset in the row
   uint32_t page_size;
+  // Let the next kernel launch as soon as this one starts. Its own PDL wait
+  // still covers every write here, so it may only prepare ahead of that wait.
+  bool early_release;
 };
 
 namespace qknorm_store {
@@ -131,13 +134,31 @@ struct QKNormRopeStoreTrait {
     const auto idx_1 = lane_id + 32;
     const auto idx_2 = lane_id + 64;
     const auto idx_3 = lane_id + 96;
-    // Weights and positions are complete before this launch (model constants and
-    // batch metadata); every other global read stays behind the PDL wait.
+    // Everything that does not depend on the projection is read ahead of the PDL
+    // wait, while the GEMM before this launch is still finishing: the norm
+    // weights and RoPE table (model constants), the position and the cache slot
+    // (batch metadata, complete before the GEMM started). Only the projection
+    // row itself stays behind the wait.
+    if (params.early_release) PDLTriggerSecondary<kUsePDL>();
     const auto w0_bf16 = weight[idx_0];
     const auto w1_bf16 = weight[idx_1];
     const auto w2_bf16 = weight[idx_2];
     const auto w3_bf16 = weight[idx_3];
     const auto rope_idx = static_cast<const PosT*>(np.positions)[token_id];
+    const auto cs = np.cos_sin_cache + rope_idx * kRopeDim;
+    const auto cos = cs[lane_id];
+    const auto sin = cs[lane_id + kRopeDim / 2];
+    uint8_t* payload = nullptr;
+    uint8_t* scale = nullptr;
+    if (branch >= 0) {
+      const int64_t loc = params.indices[token_id];
+      const int64_t page = loc / params.page_size;
+      const int64_t row = loc % params.page_size;
+      payload =
+          params.payload[branch] + page * params.payload_page_stride[branch] + row * params.payload_row_stride[branch];
+      scale = params.scale[branch] + page * params.scale_page_stride[branch] + row * params.scale_row_stride[branch];
+    }
+    const float global_scale = *params.global_scale;
     PDLWaitPrimary<kUsePDL>();
 
     const auto i0_bf16 = input[idx_0];
@@ -158,9 +179,6 @@ struct QKNormRopeStoreTrait {
       const auto n1 = i1 * inv_rms * (1.0f + w1);
       const auto n2 = i2 * inv_rms * (1.0f + w2);
       const auto n3 = i3 * inv_rms * (1.0f + w3);
-      const auto cs = np.cos_sin_cache + rope_idx * kRopeDim;
-      const auto cos = cs[lane_id];
-      const auto sin = cs[lane_id + kRopeDim / 2];
       const auto o0 = n0 * cos - n1 * sin;
       const auto o1 = n1 * cos + n0 * sin;
       const auto [o0_bf16, o1_bf16] = cast<bf16x2_t>(fp32x2_t{o0, o1});
@@ -186,18 +204,8 @@ struct QKNormRopeStoreTrait {
       out[3] = r3;
     }
 
-    if (branch >= 0) {
-      const int64_t loc = params.indices[token_id];
-      const int64_t page = loc / params.page_size;
-      const int64_t row = loc % params.page_size;
-      qknorm_store::store_head(
-          out,
-          lane_id,
-          *params.global_scale,
-          params.payload[branch] + page * params.payload_page_stride[branch] + row * params.payload_row_stride[branch],
-          params.scale[branch] + page * params.scale_page_stride[branch] + row * params.scale_row_stride[branch]);
-    }
-    PDLTriggerSecondary<kUsePDL>();
+    if (branch >= 0) qknorm_store::store_head(out, lane_id, global_scale, payload, scale);
+    if (!params.early_release) PDLTriggerSecondary<kUsePDL>();
   }
 };
 
@@ -215,6 +223,9 @@ __global__ void qknorm_rope_nvfp4_store_kernel(const __grid_constant__ QKNormRop
 /// `[pages, rows, .]` index buffers; `indices` (int64) are the physical slots.
 /// `qkv`, `fp8_q` and `fp8_idx_q` come out as `fused_gemma_qknorm_rope_fp8`
 /// leaves them and the caches as `nvfp4_store_kv_index` then would.
+/// `indices` and `positions` must be complete before the kernel preceding this
+/// launch started (they are read ahead of the PDL wait). `early_release`
+/// triggers the next launch at once instead of after the last store.
 template <typename PosT, int64_t HEAD_DIM, int64_t ROTARY_DIM, bool kUsePDL>
 void qknorm_rope_nvfp4_store(
     tvm::ffi::TensorView qkv,
@@ -242,6 +253,7 @@ void qknorm_rope_nvfp4_store(
     int64_t cnt_idx_q,
     int64_t off_idx_k,
     int64_t page_size,
+    bool early_release,
     double eps) {
   using namespace host;
   auto N = SymbolicSize{"num_tokens"};
@@ -338,6 +350,7 @@ void qknorm_rope_nvfp4_store(
   params.global_scale = static_cast<const float*>(global_scale.data_ptr());
   params.v_head = static_cast<uint32_t>(v_head);
   params.page_size = static_cast<uint32_t>(page_size);
+  params.early_release = early_release;
 
   using Trait = QKNormRopeStoreTrait<PosT, HEAD_DIM, ROTARY_DIM, kUsePDL>;
   const auto needed_threads = static_cast<int64_t>(np.num_tokens) * (total_heads + 1) * device::kWarpThreads;
