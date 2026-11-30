@@ -756,6 +756,7 @@ class MiniMaxM3MoE(nn.Module):
                 and self.shared_experts is not None
                 and get_is_capture_mode()
                 and not is_in_breakable_cuda_graph()
+                and envs.SGLANG_MINIMAX_M3_SHARED_STREAM_OVERLAP.get()
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)

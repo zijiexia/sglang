@@ -44,6 +44,13 @@ def _bf16_norm_gamma(norm: torch.nn.Module) -> Optional[torch.Tensor]:
     return gamma if gamma is not None and gamma.dtype == torch.bfloat16 else None
 
 
+def finalize_two_shot(rows: int) -> Optional[bool]:
+    """The MoE finalize's exchange at ``rows``: None for the op's default, or
+    the SGLANG_MINIMAX_M3_FINALIZE_TWO_SHOT_MIN_ROWS experiment's choice."""
+    min_rows = envs.SGLANG_MINIMAX_M3_FINALIZE_TWO_SHOT_MIN_ROWS.get()
+    return None if min_rows <= 0 else rows >= min_rows
+
+
 class CustomAllReduceFusion:
     """One layer's CustomAllReduceV2 fusion kernels, given to both of its stages. The model
     gates the static configuration by constructing it; per batch it takes
@@ -201,6 +208,7 @@ class CustomAllReduceFusion:
             hidden_dim=self.hidden_size,
             residual_out=torch.empty_like(residual),
             early_release=early_release,
+            two_shot=finalize_two_shot(int(handoff.expert_weights.shape[0])),
         )
 
     def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:
