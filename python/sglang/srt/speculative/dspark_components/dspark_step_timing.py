@@ -5,14 +5,16 @@ SGLANG_DSPARK_STEP_TIMING_EVERY=N logs the medians every N decode steps; 0 (defa
 leaves every call a single attribute test. Marks from the graph runners and the verify
 executor land in the step the worker opened, so nothing is passed around.
 
-The device events are read at the next step's start. That read waits for the previous
-step's last event, which the scheduler's token readback has normally passed already.
+The device events are read at a later step's start, once the step's last event has
+completed (a non-blocking query): with the overlap scheduler the host runs ahead of the
+device, so a step's events are usually still pending when the next step opens.
 """
 
 from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from typing import Optional
 
 import torch
@@ -53,7 +55,8 @@ class DSparkStepTimer:
         self._prev_begin = 0
         self._prev_end = 0
         self._events: dict[str, torch.cuda.Event] = {}
-        self._pending: Optional[dict[str, torch.cuda.Event]] = None
+        # Steps whose events the device has not passed yet, oldest first.
+        self._pending: deque[dict[str, torch.cuda.Event]] = deque(maxlen=64)
         self._prev_step_end: Optional[torch.cuda.Event] = None
         self._steps = 0
 
@@ -119,31 +122,32 @@ class DSparkStepTimer:
         self.device_mark("step_end")
         now = time.perf_counter_ns()
         self._add(self._host, "host_step", (now - self._begin) / 1e3)
+        # Steps the host is ahead of the device when this one's launches are queued.
+        self._add(self._host, "steps_ahead", float(len(self._pending)))
         self._prev_end = now
-        self._pending = self._events
+        self._pending.append(self._events)
         self.active = False
         self._steps += 1
         if self._steps % self.every == 0:
             self._report()
 
     def _collect_device(self) -> None:
-        events, self._pending = self._pending, None
-        if events is None:
-            return
-        if self._prev_step_end is not None and "draft_begin" in events:
-            self._add(
-                self._device,
-                "step_end_to_draft",
-                self._prev_step_end.elapsed_time(events["draft_begin"]) * 1e3,
-            )
-        for name, start, stop in _DEVICE_SEGMENTS:
-            if start in events and stop in events:
+        while self._pending and self._pending[0]["step_end"].query():
+            events = self._pending.popleft()
+            if self._prev_step_end is not None and "draft_begin" in events:
                 self._add(
                     self._device,
-                    name,
-                    events[start].elapsed_time(events[stop]) * 1e3,
+                    "step_end_to_draft",
+                    self._prev_step_end.elapsed_time(events["draft_begin"]) * 1e3,
                 )
-        self._prev_step_end = events.get("step_end")
+            for name, start, stop in _DEVICE_SEGMENTS:
+                if start in events and stop in events:
+                    self._add(
+                        self._device,
+                        name,
+                        events[start].elapsed_time(events[stop]) * 1e3,
+                    )
+            self._prev_step_end = events["step_end"]
 
     def _report(self) -> None:
         def fmt(table: dict, names) -> str:
@@ -153,7 +157,7 @@ class DSparkStepTimer:
                 if table.get(name)
             )
 
-        tail = ("host_step", "between_steps", "result_wait", "period")
+        tail = ("host_step", "between_steps", "result_wait", "period", "steps_ahead")
         segments = [name for name in self._order if name not in tail]
         logger.info(
             "DSpark step timing, %d steps, p50/p90 us | host: %s | %s | device: %s",
