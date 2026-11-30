@@ -374,6 +374,9 @@ class TestLowBatchSparseAttention(unittest.TestCase):
                 data, scale = plain.run(step, q, index_q, kv, index)
                 want = data.view(torch.uint8).clone()
                 want_value = self.layer.dequant_mxfp8(data, scale).clone()
+                # Both kernels write the same device scratch: poison it first.
+                cluster.scratch.act.fill_(0x5A)
+                cluster.scratch.act_scale.fill_(0x5A)
                 data, scale = cluster.run(step, q, index_q, kv, index)
                 self.assertTrue(torch.equal(data.view(torch.uint8), want), what)
                 got = self.layer.dequant_mxfp8(data, scale)
