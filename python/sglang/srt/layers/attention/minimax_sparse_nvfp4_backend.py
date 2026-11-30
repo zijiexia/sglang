@@ -373,6 +373,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
                         self.idx_head_dim**-0.5,
                         self.kv_pool.main_pool.global_scale,
                         heads=self._msa_v1_num_q_heads,
+                        cluster=_low_batch_sparse_attn().cluster_enabled(),
                     )
                 )
             else:
@@ -421,11 +422,13 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
         layer's caches are not in the layout they read."""
         layer_id = layer.layer_id
         k_cache, v_cache = self.kv_pool.layer_router.read(layer_id).kv()
-        if self._low_batch_sparse_unlisted is not None:
-            # The plan's page table and lengths are address-stable per graph
-            # bucket and refreshed before every replay.
+        if layer_id == self.sparse_layer_ids[0]:
+            # Every forward lists its pages at its first sparse layer, so the
+            # listing is in every captured graph (a graph is captured after
+            # warm-up forwards of the same metadata). The plan's page table
+            # and lengths are address-stable per graph bucket and refreshed
+            # before every replay.
             self._low_batch_sparse.prepare(*self._low_batch_sparse_unlisted)
-            self._low_batch_sparse_unlisted = None
         return self._low_batch_sparse.run(
             self.forward_metadata.low_batch_sparse_step,
             q.contiguous(),
