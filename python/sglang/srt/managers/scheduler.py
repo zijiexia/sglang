@@ -403,6 +403,7 @@ from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -5982,7 +5983,7 @@ class Scheduler(
             # before the step is processed.
             copy_done = getattr(result, "copy_done", None)
             if copy_done is not None:
-                copy_done.synchronize()
+                STEP_TIMER.timed_wait("result_wait", copy_done.synchronize)
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)

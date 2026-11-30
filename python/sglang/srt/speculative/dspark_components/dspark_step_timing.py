@@ -103,6 +103,16 @@ class DSparkStepTimer:
         # Recording is host work too: keep it out of the neighbouring segments.
         self._last = time.perf_counter_ns()
 
+    def timed_wait(self, name: str, wait) -> None:
+        """Run ``wait()`` (a blocking sync outside the step, such as the scheduler's
+        wait for the result copy) and file its host time under ``name``."""
+        if not self.every:
+            wait()
+            return
+        start = time.perf_counter_ns()
+        wait()
+        self._add(self._host, name, (time.perf_counter_ns() - start) / 1e3)
+
     def end(self) -> None:
         if not self.active:
             return
@@ -143,7 +153,7 @@ class DSparkStepTimer:
                 if table.get(name)
             )
 
-        tail = ("host_step", "between_steps", "period")
+        tail = ("host_step", "between_steps", "result_wait", "period")
         segments = [name for name in self._order if name not in tail]
         logger.info(
             "DSpark step timing, %d steps, p50/p90 us | host: %s | %s | device: %s",
