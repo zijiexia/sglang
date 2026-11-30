@@ -179,8 +179,11 @@ struct QKNormRopeStoreTrait {
       const auto n1 = i1 * inv_rms * (1.0f + w1);
       const auto n2 = i2 * inv_rms * (1.0f + w2);
       const auto n3 = i3 * inv_rms * (1.0f + w3);
-      const auto o0 = n0 * cos - n1 * sin;
-      const auto o1 = n1 * cos + n0 * sin;
+      // The contraction the norm kernel compiles to, spelled out: left to the
+      // compiler, this kernel's different shape picked another one for o1 and
+      // about one written-back BF16 element in 50,000 came out an ulp apart.
+      const auto o0 = __fmaf_rn(n0, cos, -__fmul_rn(n1, sin));
+      const auto o1 = __fmaf_rn(n1, cos, __fmul_rn(n0, sin));
       const auto [o0_bf16, o1_bf16] = cast<bf16x2_t>(fp32x2_t{o0, o1});
       const auto [o2_bf16, o3_bf16] = cast<bf16x2_t>(fp32x2_t{n2, n3});
       input[idx_0] = o0_bf16;
