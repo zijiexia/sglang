@@ -805,9 +805,6 @@ class MSAV1PrefillPlan:
         self.cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
         self.source_page_table = page_table
         self.prefer_qmul4 = bool(prefer_qmul4)
-        self.pad_q4_heads = (
-            self.prefer_qmul4 and envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS.get()
-        )
         self._padded_q: torch.Tensor | None = None
         self.seq_lens = seq_lens.to(torch.int32).contiguous()
         self.cu_seqlens_k = torch.cat(
@@ -822,6 +819,13 @@ class MSAV1PrefillPlan:
         self.physical_pages = physical_pages
         self.page_table = inverse.view_as(page_table).to(torch.int32).contiguous()
         self.total_q = int(total_q)
+        # The padded Q8KV4 call does twice the Q rows: only small batches gain.
+        self.pad_q4_heads = (
+            self.prefer_qmul4
+            and envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS.get()
+            and self.total_q
+            <= envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS_MAX_TOKENS.get()
+        )
         self.total_k = int(self.seq_lens.sum().item())
         self.total_rows = int(
             torch.div(

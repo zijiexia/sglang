@@ -71,6 +71,14 @@ def _plan(kv_heads, *, qmul4):
     )
 
 
+def _padded_plan(kv_heads, max_tokens=1 << 20):
+    with (
+        envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS.override(True),
+        envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS_MAX_TOKENS.override(max_tokens),
+    ):
+        return _plan(kv_heads, qmul4=True)
+
+
 def _fp8(*shape, seed):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     return (torch.randn(*shape, device="cuda", generator=gen) * 0.3).to(
@@ -105,8 +113,7 @@ def _attend(plan, main, q, topk):
 @pytest.mark.parametrize("kv_heads", [1, 2])
 def test_padded_q4_prefill_matches_fallback_and_unpadded_kernel(kv_heads):
     main, index = _pools(kv_heads)
-    with envs.SGLANG_MINIMAX_M3_PREFILL_PAD_HEADS.override(True):
-        padded_plan = _plan(kv_heads, qmul4=True)
+    padded_plan = _padded_plan(kv_heads)
     fallback_plan = _plan(kv_heads, qmul4=False)
     topk = _topk(fallback_plan, index, kv_heads)
     q = _fp8(padded_plan.total_q, kv_heads * 8, 128, seed=2)
@@ -136,9 +143,14 @@ def test_padded_q4_prefill_matches_fallback_and_unpadded_kernel(kv_heads):
     )
 
 
-def test_prefill_at_8_heads_per_kv_keeps_fallback_without_switch():
+# Off by default, and on only up to the token limit (the batch here is 4619).
+@pytest.mark.parametrize("padded", [None, 4618, 4619])
+def test_prefill_at_8_heads_per_kv_keeps_fallback_outside_switch(padded):
     main, index = _pools(1)
-    plan = _plan(1, qmul4=True)
+    plan = _plan(1, qmul4=True) if padded is None else _padded_plan(1, padded)
+    if padded == 4619:
+        assert plan.pad_q4_heads
+        return
     assert not plan.pad_q4_heads
     _attend(plan, main, _fp8(plan.total_q, 8, 128, seed=2), _topk(plan, index, 1))
     assert isinstance(plan.attention, msa_plan._PrefillAttentionWrapper)
