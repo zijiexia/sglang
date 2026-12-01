@@ -7,6 +7,7 @@ FP8 fallback execution. The existing fmha_sm100 adapter remains in msa.py.
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
 import logging
 import math
 import os
@@ -19,6 +20,7 @@ from sglang.kernels.ops.kvcache.msa_v1_compact_dequant import (
     dequant_nvfp4_page_table,
     gather_dequant_nvfp4_topk_pages_pair,
 )
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +137,51 @@ except Exception as error:
     _PrefillAttentionQ4Wrapper = None
     MSA_V1_PREFILL_ATTENTION_Q4_AVAILABLE = False
     _PREFILL_ATTENTION_Q4_IMPORT_ERROR = error
+
+# The Q8KV4 prefill kernel is built for one ratio of Q heads to KV heads: 16, or 8
+# (a TP8 rank of MiniMax-M3.1-Flash) on an MSA carrying the heads-per-KV patch,
+# docker/patches/minimax-msa/q8kv4-prefill-heads-per-kv.patch.
+_PREFILL_Q4_HEADS_PER_KV = 16
+_PREFILL_Q4_HALF_HEADS_PER_KV = 8
+MSA_V1_PREFILL_ATTENTION_Q4_HALF_HEADS_AVAILABLE = (
+    MSA_V1_PREFILL_ATTENTION_Q4_AVAILABLE
+    and "q_heads_per_kv" in inspect.signature(_PrefillAttentionQ4Wrapper).parameters
+)
+# None until the 8-head kernel's first build, then whether it loaded.
+_prefill_q4_half_heads_loaded: bool | None = None
+
+
+def _prefill_q4_half_heads_ready(device: torch.device) -> bool:
+    """Whether the Q8KV4 prefill kernel for 8 Q heads per KV head can run on
+    `device`; a missing MSA patch or a failed build warns once and leaves the
+    dequantize + Q8K8 path in place."""
+    global _prefill_q4_half_heads_loaded
+    if _prefill_q4_half_heads_loaded is None:
+        reason = "this MSA build has no q_heads_per_kv option"
+        loaded = MSA_V1_PREFILL_ATTENTION_Q4_HALF_HEADS_AVAILABLE
+        if loaded:
+            try:
+                from inference.msa_v1.attention.prefill.q8kv4.jit import load_extension
+
+                load_extension(device, _PREFILL_Q4_HALF_HEADS_PER_KV)
+            except Exception as error:
+                loaded, reason = False, _describe_import_failure(error)
+        if loaded:
+            logger.info(
+                "MSA-v1 NVFP4 prefill: Q8KV4 kernel built for %d Q heads per KV head",
+                _PREFILL_Q4_HALF_HEADS_PER_KV,
+            )
+        else:
+            logger.warning(
+                "SGLANG_MINIMAX_M3_PREFILL_Q8KV4_HALF_HEADS is set but the Q8KV4 "
+                "prefill kernel for %d Q heads per KV head is unavailable (%s); "
+                "prefill keeps the dequantize + Q8K8 path.",
+                _PREFILL_Q4_HALF_HEADS_PER_KV,
+                reason,
+            )
+        _prefill_q4_half_heads_loaded = loaded
+    return _prefill_q4_half_heads_loaded
+
 
 try:
     from inference.msa_v1.attention.decode.q8kv4 import (
@@ -799,6 +846,9 @@ class MSAV1PrefillPlan:
         self.cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
         self.source_page_table = page_table
         self.prefer_qmul4 = bool(prefer_qmul4)
+        self.q4_half_heads = (
+            self.prefer_qmul4 and envs.SGLANG_MINIMAX_M3_PREFILL_Q8KV4_HALF_HEADS.get()
+        )
         self.seq_lens = seq_lens.to(torch.int32).contiguous()
         self.cu_seqlens_k = torch.cat(
             (
@@ -926,13 +976,26 @@ class MSAV1PrefillPlan:
             if k_scale is None or v_scale is None or global_scale is None:
                 raise ValueError("MSA-v1 NVFP4 prefill requires K/V and global scales")
             num_kv_heads = k_cache.shape[1]
+            # A TP8 rank holds 8 Q heads per KV head: the kernel built for that
+            # ratio reads the packed cache, as the 16-head one does at TP4.
+            half_heads = (
+                self.q4_half_heads
+                and num_q_heads == num_kv_heads * _PREFILL_Q4_HALF_HEADS_PER_KV
+                and _prefill_q4_half_heads_ready(q.device)
+            )
             if (
                 self.prefer_qmul4
                 and MSA_V1_PREFILL_ATTENTION_Q4_AVAILABLE
-                and num_q_heads == num_kv_heads * 16
+                and (
+                    half_heads or num_q_heads == num_kv_heads * _PREFILL_Q4_HEADS_PER_KV
+                )
             ):
                 self._validate_global_scale_contract(global_scale)
-                self.attention = _PrefillAttentionQ4Wrapper()
+                self.attention = (
+                    _PrefillAttentionQ4Wrapper(_PREFILL_Q4_HALF_HEADS_PER_KV)
+                    if half_heads
+                    else _PrefillAttentionQ4Wrapper()
+                )
                 self.attention.plan(
                     topk_indices,
                     self.cu_seqlens_q,
