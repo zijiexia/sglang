@@ -11,8 +11,13 @@ import torch
 
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVReceiver,
+    PrefillServerInfo,
+    check_deferred_allocation_state_types,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
@@ -22,7 +27,10 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -79,7 +87,7 @@ class TestAllocationConfiguration(CustomTestCase):
             },
             {
                 "disaggregation_mode": "decode",
-                "disaggregation_decode_enable_radix_cache": True,
+                "enable_hierarchical_cache": True,
             },
         ]
         for changed in combinations:
@@ -92,6 +100,40 @@ class TestAllocationConfiguration(CustomTestCase):
                 values.update(changed)
                 with self.assertRaisesRegex(ValueError, "prefill_complete"):
                     handle_pd_disaggregation(ServerArgs(**values))
+
+    def test_decode_radix_cache_is_accepted(self):
+        handle_pd_disaggregation(
+            ServerArgs(
+                model_path="dummy",
+                disaggregation_mode="decode",
+                disaggregation_decode_allocation_policy="prefill_complete",
+                disaggregation_decode_enable_radix_cache=True,
+            )
+        )
+
+    def test_only_states_addressed_by_kv_rows_are_accepted(self):
+        for accepted in (
+            [],
+            [StateType.DSA],
+            [StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV],
+            [StateType.MINIMAX_DENSE_KV],
+        ):
+            with self.subTest(accepted=accepted):
+                check_deferred_allocation_state_types(accepted)
+        for rejected in (
+            StateType.DSA_TAIL,
+            StateType.MAMBA,
+            StateType.SWA,
+            StateType.SWA_RING,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+            StateType.DSV4_REQUEST_STATE,
+        ):
+            with self.subTest(rejected=rejected):
+                with self.assertRaisesRegex(ValueError, rejected.value):
+                    check_deferred_allocation_state_types(
+                        [StateType.MINIMAX_INDEX_K, rejected]
+                    )
 
 
 class TestAllocationIntegration(CustomTestCase):
@@ -651,6 +693,59 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
         self.assertFalse(req.pending_bootstrap)
+
+    def test_parked_prefill_sends_only_past_the_prefix_decode_kept(self):
+        """Decode reserves after prefill finished; the prefix its radix cache
+        still holds arrives with the destination metadata, and only then does
+        prefill learn where its one send starts."""
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        req = FakeReq(
+            rid="parked",
+            disagg_kv_sender=sender,
+            pending_bootstrap=True,
+            prefill_attempt_count=1,
+            skip_radix_cache_insert=False,
+            origin_input_ids=list(range(385)),
+            metadata_buffer_index=0,
+            start_send_idx=0,
+            disagg_decode_prefix_len=0,
+            time_stats=Mock(),
+        )
+        scheduler = self.inflight_scheduler([req])
+        scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
+        scheduler.waiting_queue = []
+        queue = SimpleNamespace(
+            scheduler=SimpleNamespace(
+                token_to_kv_pool_allocator=SimpleNamespace(page_size=128)
+            ),
+            ensure_metadata_buffer=lambda r: True,
+        )
+        queue._num_pages_to_send = MethodType(
+            PrefillBootstrapQueue._num_pages_to_send, queue
+        )
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            finalize_bootstrap=MethodType(
+                PrefillBootstrapQueue.finalize_bootstrap, queue
+            )
+        )
+        # Nothing is known about the decode prefix before its metadata.
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        scheduler.send_kv_chunk.assert_not_called()
+        self.assertEqual(req.start_send_idx, 0)
+
+        self.prefill.req_to_decode_prefix_len[1] = 256
+        self.prefill.update_status(1, KVPoll.WaitingForInput)
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        self.assertEqual(req.start_send_idx, 256)
+        self.assertEqual(req.disagg_decode_prefix_len, 256)
+        # 129 tokens past the prefix: two pages.
+        self.assertEqual(sender.num_kv_indices, 2)
+        self.assertNotIn(1, self.prefill.req_to_decode_prefix_len)
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]
