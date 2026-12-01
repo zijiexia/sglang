@@ -1014,6 +1014,9 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
+    # Extra attempts for an external-linker prefetch refused for lack of KV
+    # slots, each issued once the pool has room for the read. 0 disables.
+    SGLANG_LINKER_PREFETCH_REJECTED_RETRIES = EnvInt(2)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")
