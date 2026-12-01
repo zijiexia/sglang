@@ -2,8 +2,9 @@
 """Binds :class:`LowBatchRoutedMoe` to a ``MiniMaxM3MoE`` layer.
 
 ``SGLANG_MINIMAX_M3_LOW_BATCH_MOE=1`` routes the 1-32 row deferred-finalize
-calls of a TP4 MiniMax-M3.1-Flash layer through the low-batch front + FC1 +
-FC2 kernels; any other layer or call keeps the FlashInfer TRT-LLM-gen path.
+calls of a TP4 or TP8 MiniMax-M3.1-Flash layer (768 or 384 intermediate
+columns per rank) through the low-batch front + FC1 + FC2 kernels; any other
+layer or call keeps the FlashInfer TRT-LLM-gen path.
 ``SGLANG_MINIMAX_M3_LOW_BATCH_MOE_COMPARE=1`` also runs the stock path on
 eager (non-captured) calls and logs the finalized-output error.
 """
@@ -31,7 +32,7 @@ def enabled() -> bool:
 
 
 def _unsupported_reason(moe) -> Optional[str]:
-    from ._record import EXPERTS, HIDDEN, INTERMEDIATE_PER_RANK, TOP_K
+    from ._record import EXPERTS, HIDDEN, INTERMEDIATE_WIDTHS, TOP_K
 
     config, experts = moe.config, moe.experts
     if (
@@ -48,8 +49,8 @@ def _unsupported_reason(moe) -> Optional[str]:
         return "experts are sharded (EP)"
     w13, w2 = experts.w13_weight, experts.w2_weight
     columns = w2.shape[-1] * 2
-    if columns != INTERMEDIATE_PER_RANK:
-        return f"{columns} intermediate columns per rank (TP4 only)"
+    if columns not in INTERMEDIATE_WIDTHS:
+        return f"{columns} intermediate columns per rank (TP4 and TP8 only)"
     if tuple(w13.shape) != (EXPERTS, 2 * columns, HIDDEN // 2) or w13.data_ptr() % 32:
         return f"w13 layout {tuple(w13.shape)}"
     if tuple(w2.shape) != (EXPERTS, HIDDEN, columns // 2) or w2.data_ptr() % 32:

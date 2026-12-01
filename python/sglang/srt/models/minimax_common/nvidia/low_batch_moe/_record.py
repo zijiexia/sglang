@@ -7,7 +7,8 @@
 HIDDEN = 6144
 EXPERTS = 128
 TOP_K = 4
-INTERMEDIATE_PER_RANK = 768  # TP4
+# Intermediate columns per rank the kernels are built for: TP4 and TP8.
+INTERMEDIATE_WIDTHS = (768, 384)
 TILE = 8
 MAX_ROWS = 32
 WIDTHS = (8, 16, 32)
