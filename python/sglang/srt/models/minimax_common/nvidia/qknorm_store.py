@@ -190,6 +190,15 @@ def _log_compare(
     if _compare_calls > 800 and _compare_calls % 200:
         return
     rows = before.shape[0]
+    if torch.unique(slots).numel() != rows:
+        # A dummy forward (server start, graph capture) gives several rows one
+        # slot: the cache keeps the last writer and cannot be compared by row.
+        logger.info(
+            "m3_qknorm_store compare layer=%s rows=%d skipped: rows share cache slots",
+            attn.attn.layer_id,
+            rows,
+        )
+        return
     ref_q, ref_iq, ref = reference(
         attn, before, groups, positions, main.global_scale, main.page_size
     )
