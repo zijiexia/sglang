@@ -23,9 +23,9 @@ DEVICE = torch.device("cuda")
 LAYERS, HEADS, HEAD_DIM, POOL, MAX_POS = 3, 2, 128, 64, 4096
 KV = HEADS * HEAD_DIM
 EPS = 1e-6
-# Fused FP8 K against the per-layer FP8 K. Provisional: loose until the distance the
-# test prints has been measured on a GPU, then set just above it.
-K_DIFFER_FRACTION_BOUND = 0.25
+# Fused FP8 K against the per-layer FP8 K. Measured on GB300: 1.04% of elements
+# differ, the worst by 1.6 FP8 steps; the bounds sit just above that.
+K_DIFFER_FRACTION_BOUND = 0.02
 K_WORST_STEPS_BOUND = 2.0
 
 
