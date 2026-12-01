@@ -133,6 +133,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -2164,9 +2165,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             shared_read_ends = self._resolve_shared_read_ends(
                 self.attn_backend, forward_batch.forward_mode
             )
+        # Named per worker: the draft and the target verify graphs of one DSpark step.
+        timed = "draft" if self.model_runner.is_draft_worker else "target"
+        STEP_TIMER.mark(timed + "_pre_load")
         with self.model_context(), timer_ctx, self.backend.replay_session():
             if not self.backend.prepare_replay(forward_batch):
                 self.load_batch(forward_batch, pp_proxy_tensors)
+            STEP_TIMER.mark(timed + "_load_batch")
+            if timed == "target":
+                STEP_TIMER.device_mark("target_begin")
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
                 logger.info(
                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d "
@@ -2187,6 +2194,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)
+            STEP_TIMER.mark(timed + "_replay")
+            if timed == "target":
+                STEP_TIMER.device_mark("target_end")
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)
