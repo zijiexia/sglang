@@ -93,6 +93,11 @@ struct MoeFinalizeAllReduceParams {
   const bf16_t* add_residual = nullptr;
   bf16_t* residual_out = nullptr;
   float norm_weight_offset = 0.0f;  // 1.0 for Gemma RMSNorm
+  // kNorm only: launch the dependents once the cross-rank sum is in registers,
+  // before the residual add, the norm and the kQuant quantization, so the next
+  // kernel's start-up overlaps this epilogue. Caller's promise that every PDL dependent waits
+  // (griddepcontrol.wait) before it reads anything this kernel writes.
+  bool early_release = false;
 };
 
 template <uint32_t kHiddenDim, uint32_t kWorldSize, typename WeightT>
@@ -479,6 +484,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
     }
     barrier_cluster_wait();
   } else {
+    if (params.early_release) PDLTriggerSecondary<kUsePDL>();
     __shared__ float smem_sq[kClusterSize][kNumWarps];
     if constexpr (kMhc) {
       ptx::st_global_16B(red[0], params.out, vid[0]);
@@ -538,10 +544,10 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
         out[j] = cast<bf16x2_t>(fp32x2_t{acc[v][j].x * factor * (wa + off), acc[v][j].y * factor * (wb + off)});
       }
       ptx::st_global_16B(out, kMhc ? params.normalized : params.out, vid[v]);
-      if constexpr (kQuant) mhc_quant_vec<kHiddenDim>(params, out, row_idx, hvec);
+      if constexpr (kQuant) mhc_quant_vec<kHiddenDim>(params, out, row_idx, hvec + v * kBlockSize);
     }
   }
-  PDLTriggerSecondary<kUsePDL>();
+  if (!(kNorm && params.early_release)) PDLTriggerSecondary<kUsePDL>();
 
   // re-establish the empty markers for the next same-phase round
   StageVec zero_vec;
@@ -669,6 +675,7 @@ struct MoeFinalizeAllReduceKernel {
   /// run() with the norm epilogue preceded by a residual add:
   /// residual_out = bf16(allreduce(...) + add_residual), out = RMSNorm(fp32 sum).
   /// `residual_out` may alias `add_residual`; `weight_offset` is 1.0 for Gemma RMSNorm.
+  /// `early_release`: see MoeFinalizeAllReduceParams.
   static void run_residual_norm(
       CommunicatorRef ref,
       TensorView out,
@@ -682,7 +689,8 @@ struct MoeFinalizeAllReduceKernel {
       TensorView residual_out,
       double weight_offset,
       bool two_shot,
-      int64_t vecs_per_thread) {
+      int64_t vecs_per_thread,
+      bool early_release) {
     static_assert(!kMhc && kTopK != 0);
     run_impl(
         ref,
@@ -706,7 +714,59 @@ struct MoeFinalizeAllReduceKernel {
         residual_out,
         weight_offset,
         two_shot,
-        vecs_per_thread);
+        vecs_per_thread,
+        std::nullopt,
+        early_release);
+  }
+
+  /// run_residual_norm() whose epilogue also writes the normed row as MXFP8:
+  /// `quantized` ([T, kHiddenDim] e4m3) and `scales` (UE8M0, one 128-row tile in
+  /// the 128x4 swizzle) are the BF16 `out` quantized as a standalone
+  /// mxfp8_quantize would, for the GEMM that reads the norm. T <= 128.
+  /// `early_release`: see MoeFinalizeAllReduceParams; the quantized row is written
+  /// after the release too.
+  static void run_residual_norm_quant(
+      CommunicatorRef ref,
+      TensorView out,
+      TensorView gemm2_out,
+      TensorView permuted_idx,
+      TensorView expert_weights,
+      std::optional<TensorView> shared_output,
+      TensorView norm_weight,
+      double eps,
+      TensorView add_residual,
+      TensorView residual_out,
+      double weight_offset,
+      bool two_shot,
+      TensorView quantized,
+      TensorView scales,
+      bool early_release) {
+    static_assert(!kMhc && kQuant && kTopK != 0);
+    run_impl(
+        ref,
+        out,
+        gemm2_out,
+        permuted_idx,
+        expert_weights,
+        shared_output,
+        norm_weight,
+        eps,
+        false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        quantized,
+        scales,
+        add_residual,
+        residual_out,
+        weight_offset,
+        two_shot,
+        1,
+        std::nullopt,
+        early_release);
   }
 
   /// kTopK == 0: out = allreduce(input) [-> residual add] [-> RMSNorm], no finalize.
@@ -872,7 +932,8 @@ struct MoeFinalizeAllReduceKernel {
       double weight_offset = 0.0,
       bool two_shot = false,
       int64_t vecs_per_thread = 1,
-      std::optional<TensorView> shared_gate = std::nullopt) {
+      std::optional<TensorView> shared_gate = std::nullopt,
+      bool early_release = false) {
     using namespace host;
     const auto& comm = *ref.get();
     const auto& push = comm.get_push_obj();
@@ -995,6 +1056,7 @@ struct MoeFinalizeAllReduceKernel {
             add_residual.has_value() ? static_cast<const bf16_t*>(add_residual.value().data_ptr()) : nullptr,
         .residual_out = add_residual.has_value() ? static_cast<bf16_t*>(residual_out.value().data_ptr()) : nullptr,
         .norm_weight_offset = static_cast<float>(weight_offset),
+        .early_release = early_release,
     };
 
     const auto has_shared = shared_output.has_value();

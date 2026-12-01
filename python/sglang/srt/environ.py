@@ -2526,6 +2526,16 @@ class Envs:
     SGLANG_MINIMAX_M3_LOW_BATCH_MOE = EnvBool(False)
     # Debug: also run the stock routed MoE on eager low-batch calls and log the output error.
     SGLANG_MINIMAX_M3_LOW_BATCH_MOE_COMPARE = EnvBool(False)
+    # The fused MoE finalize + all-reduce + norm at a layer boundary (with or without
+    # SGLANG_MINIMAX_M3_NORM_MXFP8) releases its PDL dependents before its norm epilogue,
+    # so the next launch (the QKV GEMM, or its input quantize) starts up while the norm runs.
+    SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE = EnvBool(False)
+    # Experiment knobs for the TP8 decode timeline (defaults keep today's behavior).
+    # Rows from which the layer-boundary MoE finalize takes the two-shot exchange
+    # (0: the per-world-size default, 8 rows at 8 ranks).
+    SGLANG_MINIMAX_M3_FINALIZE_TWO_SHOT_MIN_ROWS = EnvInt(0)
+    # 0 runs the shared expert on the routed experts' stream instead of beside them.
+    SGLANG_MINIMAX_M3_SHARED_STREAM_OVERLAP = EnvBool(True)
     # MiniMax-M3.1-Flash TP4 SM100: fused attention front at 1-16 decode rows (the
     # previous MoE's finalize + all-reduce + norm, QKV, head norms, RoPE and NVFP4
     # K/V + index-K stores in one launch).
@@ -2557,6 +2567,22 @@ class Envs:
     SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR = EnvStr("")
     # Debug: also run the push-plane kernel on eager calls and log the error.
     SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows: the attention-input boundary kernel (MoE
+    # finalize + all-reduce + residual add + norm) also writes the norm as the
+    # MXFP8 input of the fused QKV + index GEMM, which then skips its own
+    # mxfp8_quantize launch. Same bytes as the standalone quantize.
+    SGLANG_MINIMAX_M3_NORM_MXFP8 = EnvBool(False)
+    # Debug: also quantize the norm with mxfp8_quantize on eager calls and log
+    # the byte agreement.
+    SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
+    # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
+    # The combined kernel triggers the next launch when it starts, not after its
+    # last store (the next kernel's own PDL wait still covers the cache writes).
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE = EnvBool(True)
+    # Debug: also run the two stock kernels on eager calls and log the byte agreement.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

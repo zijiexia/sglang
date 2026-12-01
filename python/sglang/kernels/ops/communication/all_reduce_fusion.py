@@ -254,6 +254,7 @@ def _moe_finalize_all_reduce_residual_norm_op(
     weight_offset: float,
     two_shot: bool,
     vecs_per_thread: int,
+    early_release: bool,
 ) -> None:
     _jit_module(
         world_size, hidden_dim, top_k, cluster_size, expert_weights.dtype
@@ -271,6 +272,7 @@ def _moe_finalize_all_reduce_residual_norm_op(
         weight_offset,
         two_shot,
         vecs_per_thread,
+        early_release,
     )
 
 
@@ -347,8 +349,17 @@ def moe_finalize_all_reduce_residual_norm(
     cluster_size: Optional[int] = None,
     two_shot: Optional[bool] = None,
     vecs_per_thread: Optional[int] = None,
+    early_release: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`moe_finalize_all_reduce` whose norm epilogue first adds ``residual``.
+
+    :param early_release: launch the kernel's PDL dependents once the cross-rank
+                          sum is done, before the residual add and the norm, so
+                          the next kernel's start-up overlaps them. Valid only
+                          when every kernel launched after this one on the stream
+                          waits (``griddepcontrol.wait``) before it reads
+                          ``normed`` or ``residual_out``. The outputs are the
+                          same bits either way.
 
     :returns: ``(normed, residual_out)``; ``residual_out`` defaults to ``residual``
               (updated in place, like ``fused_add_rmsnorm``).
@@ -386,8 +397,154 @@ def moe_finalize_all_reduce_residual_norm(
         1.0 if gemma else 0.0,
         two_shot,
         vecs_per_thread,
+        early_release,
     )
     return out, residual_out
+
+
+MXFP8_NORM_MAX_ROWS = 128  # the epilogue's scales address one 128-row tile
+
+
+@cache_once
+def _jit_norm_mxfp8_module(
+    world_size: int,
+    hidden_dim: int,
+    top_k: int,
+    cluster_size: int,
+    weight_dtype: torch.dtype,
+) -> Module:
+    require_cluster_launch_arch()
+    assert cluster_size in valid_cluster_sizes(hidden_dim)
+    args = make_cpp_args(
+        world_size,
+        hidden_dim,
+        top_k,
+        cluster_size,
+        is_arch_support_pdl(),
+        weight_dtype,
+        False,  # kMhc
+        True,  # kQuant
+    )
+    return load_jit(
+        "moe_finalize_all_reduce_residual_norm_mxfp8",
+        *args,
+        cuda_files=["distributed/all_reduce_fusion.cuh"],
+        cuda_wrappers=[
+            ("run", f"MoeFinalizeAllReduceKernel<{args}>::run_residual_norm_quant")
+        ],
+    )
+
+
+@register_custom_op(mutates_args=["out", "residual_out", "quantized", "scales"])
+def _moe_finalize_all_reduce_residual_norm_mxfp8_op(
+    world_size: int,
+    hidden_dim: int,
+    top_k: int,
+    cluster_size: int,
+    out: torch.Tensor,
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    residual: torch.Tensor,
+    residual_out: torch.Tensor,
+    weight_offset: float,
+    two_shot: bool,
+    early_release: bool,
+) -> None:
+    _jit_norm_mxfp8_module(
+        world_size, hidden_dim, top_k, cluster_size, expert_weights.dtype
+    ).run(
+        _COMMS.get(world_size),
+        out,
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        shared_output,
+        norm_weight,
+        norm_eps,
+        residual,
+        residual_out,
+        weight_offset,
+        two_shot,
+        quantized,
+        scales,
+        early_release,
+    )
+
+
+def moe_finalize_all_reduce_residual_norm_mxfp8(
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    top_k: int,
+    shared_output: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    world_size: int,
+    hidden_dim: int,
+    gemma: bool = False,
+    residual_out: Optional[torch.Tensor] = None,
+    two_shot: Optional[bool] = None,
+    early_release: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`moe_finalize_all_reduce_residual_norm` that also writes the normed
+    row as the MXFP8 input of the GEMM reading it, so that GEMM needs no
+    ``mxfp8_quantize`` launch.
+
+    The quantization reads the BF16-rounded norm, so ``(quantized, scales)`` is
+    what ``mxfp8_quantize(normed, is_sf_swizzled_layout=True)`` returns: E4M3
+    values and UE8M0 scales in the 128x4 swizzle, rows padded to 128 (padding
+    scales zeroed). 1-128 rows, one vector per thread.
+
+    ``early_release`` is :func:`moe_finalize_all_reduce_residual_norm`'s, and
+    covers ``quantized`` and ``scales`` too.
+
+    :returns: ``(normed, residual_out, quantized, scales)``.
+    """
+    num_tokens = expert_weights.shape[0]
+    assert 0 < num_tokens <= MXFP8_NORM_MAX_ROWS, num_tokens
+    assert hidden_dim % 128 == 0, hidden_dim
+    out = torch.empty(
+        num_tokens, hidden_dim, dtype=torch.bfloat16, device=gemm2_out.device
+    )
+    quantized = torch.empty_like(out, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(
+        (hidden_dim // 32) * 128, dtype=torch.uint8, device=gemm2_out.device
+    )
+    residual_out = residual if residual_out is None else residual_out
+    # The same launch geometry as the plain op at these row counts.
+    two_shot, vecs_per_thread, cluster_size = _norm_launch(
+        world_size, num_tokens, hidden_dim, True, two_shot, None, None
+    )
+    assert vecs_per_thread == 1, (num_tokens, vecs_per_thread)
+    _moe_finalize_all_reduce_residual_norm_mxfp8_op(
+        world_size,
+        hidden_dim,
+        top_k,
+        cluster_size,
+        out,
+        quantized,
+        scales,
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        shared_output,
+        norm_weight,
+        float(norm_eps),
+        residual,
+        residual_out,
+        1.0 if gemma else 0.0,
+        two_shot,
+        early_release,
+    )
+    return out, residual_out, quantized, scales
 
 
 def all_reduce_residual_norm(

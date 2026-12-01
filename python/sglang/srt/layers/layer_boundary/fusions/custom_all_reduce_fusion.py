@@ -18,6 +18,7 @@ from sglang.kernels.ops.communication.all_reduce_fusion import (
     all_reduce_residual_norm,
     moe_finalize_all_reduce_residual_norm,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary import (
     FfnInputFusion,
     SumGroup,
@@ -41,6 +42,13 @@ from sglang.srt.runtime_context import get_exec, get_parallel
 def _bf16_norm_gamma(norm: torch.nn.Module) -> Optional[torch.Tensor]:
     gamma = fused_norm_gamma(norm)
     return gamma if gamma is not None and gamma.dtype == torch.bfloat16 else None
+
+
+def finalize_two_shot(rows: int) -> Optional[bool]:
+    """The MoE finalize's exchange at ``rows``: None for the op's default, or
+    the SGLANG_MINIMAX_M3_FINALIZE_TWO_SHOT_MIN_ROWS experiment's choice."""
+    min_rows = envs.SGLANG_MINIMAX_M3_FINALIZE_TWO_SHOT_MIN_ROWS.get()
+    return None if min_rows <= 0 else rows >= min_rows
 
 
 class CustomAllReduceFusion:
@@ -121,7 +129,16 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
-        return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
+        # Only at a layer boundary: the next launch is the attention input's
+        # MXFP8 quantize or its QKV GEMM, and both wait for this kernel before
+        # they read its output.
+        return self._run_finalize(
+            owed,
+            residual,
+            gamma,
+            plan.norm.variance_epsilon,
+            early_release=envs.SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE.get(),
+        )
 
     def _attn_front(self, plan, owed, residual, forward_batch, post_residual_addition):
         if (
@@ -177,7 +194,7 @@ class CustomAllReduceFusion:
             residual_out=torch.empty_like(residual),
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps):
+    def _run_finalize(self, handoff, residual, gamma, eps, early_release=False):
         return moe_finalize_all_reduce_residual_norm(
             handoff.routed_output,
             handoff.permuted_indices.reshape(-1),
@@ -190,6 +207,8 @@ class CustomAllReduceFusion:
             world_size=get_parallel().tp_size,
             hidden_dim=self.hidden_size,
             residual_out=torch.empty_like(residual),
+            early_release=early_release,
+            two_shot=finalize_two_shot(int(handoff.expert_weights.shape[0])),
         )
 
     def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:

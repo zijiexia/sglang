@@ -756,6 +756,7 @@ class MiniMaxM3MoE(nn.Module):
                 and self.shared_experts is not None
                 and get_is_capture_mode()
                 and not is_in_breakable_cuda_graph()
+                and envs.SGLANG_MINIMAX_M3_SHARED_STREAM_OVERLAP.get()
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
@@ -1718,6 +1719,10 @@ class MiniMaxM3Attention(nn.Module):
             return None, forward_batch, inner_state
         fused_out = None
         if self._fused_qkv_index is not None:
+            if getattr(hidden_states, "is_norm_mxfp8_output", False):
+                # The boundary kernel already wrote the norm as this GEMM's
+                # MXFP8 input (SGLANG_MINIMAX_M3_NORM_MXFP8).
+                hidden_states = hidden_states.linear_input()
             fused_out = self.fused_qkv_index_proj(hidden_states)
             qkv = fused_out[:, : self._fused_main_size]
 
@@ -1745,17 +1750,33 @@ class MiniMaxM3Attention(nn.Module):
                         (num_tokens, self.num_idx_heads, self.idx_head_dim),
                         dtype=torch.float8_e4m3fn,
                     )
-                    minimax_qknorm_rope_grouped_fp8(
-                        fused_out,
-                        groups,
-                        self.rotary_emb.cos_sin_cache,
-                        positions,
-                        self.q_norm.variance_epsilon,
-                        fp8_a=fp8_q,
-                        group_a=_QKNORM_GROUP_MAIN_Q,
-                        fp8_b=fp8_idx_q,
-                        group_b=_QKNORM_GROUP_INDEX_Q,
-                    )
+                    from sglang.srt.models.minimax_common.nvidia import qknorm_store
+
+                    # One launch also stores K, V and index-K
+                    # (SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE); else the stock norm.
+                    if not (
+                        qknorm_store.enabled()
+                        and qknorm_store.try_run(
+                            self,
+                            fused_out,
+                            groups,
+                            positions,
+                            forward_batch,
+                            fp8_q,
+                            fp8_idx_q,
+                        )
+                    ):
+                        minimax_qknorm_rope_grouped_fp8(
+                            fused_out,
+                            groups,
+                            self.rotary_emb.cos_sin_cache,
+                            positions,
+                            self.q_norm.variance_epsilon,
+                            fp8_a=fp8_q,
+                            group_a=_QKNORM_GROUP_MAIN_Q,
+                            fp8_b=fp8_idx_q,
+                            group_b=_QKNORM_GROUP_INDEX_Q,
+                        )
                 else:
                     from sglang.kernels.ops.attention.minimax_qknorm_rope import (
                         minimax_qknorm_rope_grouped,
@@ -2055,6 +2076,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 )
 
                 options["fusions"].attn_front = partial(low_batch_front.try_run, self)
+            if (
+                envs.SGLANG_MINIMAX_M3_NORM_MXFP8.get()
+                and self.self_attn.is_sparse_attention_layer
+            ):
+                from sglang.srt.models.minimax_common.nvidia import norm_mxfp8
+
+                options["fusions"].attn_front = norm_mxfp8.attn_front(
+                    self, options["fusions"], options["fusions"].attn_front
+                )
         attn, ffn = self.stage_facts(config, layer_id)
         if self._norm_quant is not None:
             ffn = dataclasses.replace(ffn, read=self._norm_quant.ffn_read())
