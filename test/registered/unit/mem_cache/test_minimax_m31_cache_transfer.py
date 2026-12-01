@@ -285,10 +285,11 @@ def test_final_chunk_skips_decode_hit_but_sends_aux_on_full_hit(length, prefix):
     scheduler.disagg_metadata_buffers.set_buf.assert_called_once()
 
 
-@pytest.mark.parametrize("length", [256, 385])
-def test_parked_prefill_sends_everything_in_one_final_chunk(length):
+@pytest.mark.parametrize("length,prefix", [(256, 0), (385, 0), (385, 128), (385, 256)])
+def test_parked_prefill_sends_everything_in_one_final_chunk(length, prefix):
     """Under deferred decode allocation nothing is sent before prefill ends, so
-    the one final chunk carries every main page and both auxiliary states."""
+    the one final chunk carries every page decode lacks: main and index pages
+    past the prefix its radix cache kept, and the dense state of every page."""
     sender = Mock(supports_host_tensor_indices=False)
     sender.should_send_kv_chunk.return_value = True
     sender.get_max_transfer_tokens.return_value = None
@@ -319,8 +320,8 @@ def test_parked_prefill_sends_everything_in_one_final_chunk(length):
         skip_radix_cache_insert=False,
         origin_input_ids=list(range(length)),
         rid="parked",
-        start_send_idx=0,
-        disagg_decode_prefix_len=0,
+        start_send_idx=prefix,
+        disagg_decode_prefix_len=prefix,
         extend_end=length,
         disagg_kv_sender=sender,
     )
@@ -328,8 +329,8 @@ def test_parked_prefill_sends_everything_in_one_final_chunk(length):
     sender.send.assert_called_once()
     main_pages, state_pages = sender.send.call_args.args
     pages = [2, 4, 1, 3][: (length + 127) // 128]
-    np.testing.assert_array_equal(main_pages, pages)
-    np.testing.assert_array_equal(state_pages[0], pages)
+    np.testing.assert_array_equal(main_pages, pages[prefix // 128 :])
+    np.testing.assert_array_equal(state_pages[0], pages[prefix // 128 :])
     np.testing.assert_array_equal(state_pages[1], pages)
     assert req.start_send_idx == length
     scheduler.disagg_metadata_buffers.set_buf.assert_called_once()

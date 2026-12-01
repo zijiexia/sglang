@@ -64,9 +64,14 @@ then starts afresh for admission and again when destination indices are sent
 for transfer.
 
 The option does not support staging buffers, runtime PD role switching,
-encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
+encoder disaggregation, decoupled speculation, HiSparse, decode
 HiCache, or auxiliary state pools other than DSA and MiniMax sparse. Prefill HiCache is limited to L2 with
 `write_back` and no storage backend. Unsupported configurations fail validation.
+
+A decode radix cache (`--disaggregation-decode-enable-radix-cache`) works with this
+policy. Decode matches its cached prefix when it reserves slots, after prefill has
+finished, and prefill then sends only the suffix. A prefix evicted while the request
+waited for prefill is transferred again.
 
 All communicating workers must use the same revision and enable the same policy. This
 version of the decode worker rejects policy or peer-layout mismatches before
