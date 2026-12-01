@@ -1298,6 +1298,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 accept.out_tokens,
                 accept.commit_lens,
             )
+        STEP_TIMER.mark("tail_penalties")
         engram_in_graph = (
             folded_accept and not run_compact and epilogue.folds_engram_commit
         ) or (
@@ -1310,6 +1311,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 req_pool_indices=batch.req_pool_indices,
                 commit_lens=accept.commit_lens,
             )
+        STEP_TIMER.mark("tail_engram")
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
             next_token_logits=logits_output.next_token_logits,
@@ -1331,6 +1333,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 chain_stride=self.verify_num_draft_tokens,
             )
 
+        STEP_TIMER.mark("tail_mask_logprob")
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
         )
@@ -1342,6 +1345,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else:
                 on_publish(accept.new_seq_lens)
 
+        STEP_TIMER.mark("tail_publish")
         self._commit_target_mamba_states_after_verify(
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
@@ -1349,6 +1353,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             commit_lens=accept.commit_lens,
         )
 
+        STEP_TIMER.mark("tail_mamba")
         folded_commit = graph_accept and (
             epilogue.folds_commit if run_compact else epilogue.folds_static_commit
         )
@@ -1366,6 +1371,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs=bs,
                     run_compact=run_compact,
                 )
+        STEP_TIMER.mark("tail_commit_hidden")
         logits_output.hidden_states = None
 
         self._observers.observe_verify_step(
@@ -1392,6 +1398,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
         )
 
+        STEP_TIMER.mark("tail_observe")
         next_draft_input = make_next_draft_input(
             bonus_tokens=accept.bonus,
             new_seq_lens=accept.new_seq_lens,
