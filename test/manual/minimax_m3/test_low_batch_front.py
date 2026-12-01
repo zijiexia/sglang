@@ -7,7 +7,9 @@ dequantized weight, SGLang's grouped head norms + RoPE with FP8 Q
 (``minimax_qknorm_rope_grouped_fp8``) and its NVFP4 store
 (``nvfp4_store_kv_index``) into a pool laid out as SGLang's MiniMax-M3.1
 NVFP4 page rows. Checks the residual, Q / index-Q and the dequantized K, V
-and index-K pages at every row count the front serves. A second reference
+and index-K pages at every row count the front serves, for the TP4 rank
+geometry (16 query heads, 20 head clusters: buckets 8 and 16) and the TP8 one
+(8 query heads, 12 head clusters: bucket 8 only). A second reference
 runs the stock norms, RoPE and store on the front's own projection rows
 (``qkv_out``): its FP8 Q / index-Q and NVFP4 K, V and index-K bytes must
 then equal the stock kernels' exactly.
@@ -19,8 +21,7 @@ import unittest
 
 import torch
 
-H, D, NQ, NIQ, PAGE, ROT, TOPK = 6144, 128, 16, 1, 128, 64, 4
-HEADS = NQ + 2 + NIQ + 1
+H, D, NIQ, PAGE, ROT, TOPK = 6144, 128, 1, 128, 64, 4
 MAX_POS, PAGES = 4096, 64
 EPS = 1e-6
 
@@ -72,8 +73,25 @@ class _Pool:
         }
 
 
-@unittest.skipUnless(_sm100(), "needs an SM100 GPU")
-class TestLowBatchFront(unittest.TestCase):
+class TestServableBuckets(unittest.TestCase):
+    def test_buckets(self):
+        from sglang.srt.models.minimax_common.nvidia.low_batch_front.layer import (
+            servable_buckets,
+        )
+
+        self.assertEqual(servable_buckets(20), (8, 16))  # TP4
+        self.assertEqual(servable_buckets(16), (8, 16))
+        self.assertEqual(servable_buckets(12), (8,))  # TP8
+        self.assertEqual(servable_buckets(8), (8,))
+        self.assertEqual(servable_buckets(7), ())
+
+
+class _FrontCase:
+    """The checks for one rank geometry: ``NQ`` query heads per rank."""
+
+    NQ = 16
+    ROWS = (1, 3, 4, 8, 9, 12, 16)
+
     @classmethod
     def setUpClass(cls):
         from flashinfer import block_scale_interleave
@@ -87,10 +105,16 @@ class TestLowBatchFront(unittest.TestCase):
         from sglang.srt.models.minimax_common.nvidia.low_batch_front.front import (
             QkvFrontStage,
         )
+        from sglang.srt.models.minimax_common.nvidia.low_batch_front.layer import (
+            servable_buckets,
+        )
 
         torch.manual_seed(0)
         dev = "cuda"
-        n = HEADS * D
+        NQ = cls.NQ
+        cls.HEADS = NQ + 2 + NIQ + 1
+        cls.buckets = servable_buckets(cls.HEADS)
+        n = cls.HEADS * D
         # MXFP8 weight: e4m3 values of magnitude ~1, UE8M0 scales 2^-6 .. 2^-4.
         cls.w = (torch.randn(n, H, device=dev) * 0.5).to(torch.float8_e4m3fn)
         cls.w_sf = torch.randint(121, 124, (n, H // 32), dtype=torch.uint8, device=dev)
@@ -103,7 +127,7 @@ class TestLowBatchFront(unittest.TestCase):
         inv = 1.0 / (10000 ** (torch.arange(0, ROT, 2, device=dev).float() / ROT))
         ang = torch.arange(MAX_POS, device=dev).float()[:, None] * inv[None, :]
         cls.cos_sin = torch.cat((ang.cos(), ang.sin()), dim=-1)  # fp32 [pos, ROT]
-        transport = make_transport(
+        cls.transport = transport = make_transport(
             "loopback", rank=0, world=1, capacity=4 * exchange_words(1, 16) * 2 + 512
         )
         cls.stages = {
@@ -121,7 +145,7 @@ class TestLowBatchFront(unittest.TestCase):
                 head_eps=EPS,
                 with_step_meta=False,
             )
-            for b in (8, 16)
+            for b in cls.buckets
         }
         for st in cls.stages.values():
             st.precompile()
@@ -137,6 +161,7 @@ class TestLowBatchFront(unittest.TestCase):
             nvfp4_store_kv_index,
         )
 
+        NQ = self.NQ
         part = (fc2[perm.long()].float() * scales.float()[:, None]).view(
             rows, TOPK, H
         ).sum(1) + x2.float()
@@ -194,7 +219,9 @@ class TestLowBatchFront(unittest.TestCase):
         )
 
         dev = "cuda"
-        for step, rows in enumerate((1, 3, 4, 8, 9, 12, 16)):
+        NQ, HEADS = self.NQ, self.HEADS
+        self.assertEqual(max(self.ROWS), max(self.buckets))
+        for step, rows in enumerate(self.ROWS):
             with self.subTest(rows=rows):
                 residual = torch.randn(rows, H, device=dev).bfloat16()
                 fc2 = (torch.randn(rows * TOPK + 5, H, device=dev) * 0.5).bfloat16()
@@ -286,7 +313,46 @@ class TestLowBatchFront(unittest.TestCase):
                     )
                     msg.append(f"epi {name} same={same:.4f}")
                     self.assertEqual(same, 1.0, f"epilogue {name} bytes")
-                print(" ".join(msg))
+                print(f"nq={NQ} " + " ".join(msg))
+
+    def test_bucket_above_heads_is_refused(self):
+        """A bucket with more rows than head clusters would hang the kernel:
+        the stage refuses it at construction."""
+        from sglang.srt.models.minimax_common.nvidia.low_batch_front._exchange import (
+            BUCKETS,
+        )
+
+        st = next(iter(self.stages.values()))
+        for b in BUCKETS:
+            if b in self.buckets:
+                continue
+            with self.assertRaisesRegex(ValueError, "head clusters"):
+                type(st)(
+                    transport=self.transport,
+                    nq=self.NQ,
+                    nkv=1,
+                    niq=NIQ,
+                    rot=ROT,
+                    block_size=PAGE,
+                    kv_cache_dtype="nvfp4",
+                    indexer_kv_dtype="nvfp4",
+                    max_rows=b,
+                    eps=EPS,
+                    head_eps=EPS,
+                    with_step_meta=False,
+                )
+
+
+@unittest.skipUnless(_sm100(), "needs an SM100 GPU")
+class TestLowBatchFrontTP4(_FrontCase, unittest.TestCase):
+    NQ = 16
+    ROWS = (1, 3, 4, 8, 9, 12, 16)
+
+
+@unittest.skipUnless(_sm100(), "needs an SM100 GPU")
+class TestLowBatchFrontTP8(_FrontCase, unittest.TestCase):
+    NQ = 8
+    ROWS = (1, 3, 4, 7, 8)
 
 
 if __name__ == "__main__":
