@@ -242,6 +242,7 @@ class TargetVerifyExecutor:
             rejection_noise=self._rejection_noise,
             return_target_probs=reuse_target_probs,
         )
+        STEP_TIMER.mark("accept_core")
         target_probs = None
         if reuse_target_probs:
             correct_len, bonus, cap_trim_lens, target_probs = accepted
@@ -1243,9 +1244,11 @@ def build_accept_outs(
                 .to(bonus.dtype)
                 .view_as(bonus)
             )
+    STEP_TIMER.mark("accept_sim_bonus")
     tp_sync.sync(sync_site, correct_len)
     tp_sync.sync(sync_site, bonus)
     tp_sync.sync(sync_site, cap_trim_lens)
+    STEP_TIMER.mark("accept_tp_sync")
 
     finalized = FinalizeAcceptLens.execute(
         correct_len=correct_len,
