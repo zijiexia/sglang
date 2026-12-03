@@ -393,6 +393,8 @@ class UnifiedCacheLinkerWrapper:
         )
         self.held_prefetches: dict[CacheRequestHandle, _HeldPrefetch] = {}
         self.held_prefetch_tokens = 0
+        # Where each published prefetch ended, until its request is admitted.
+        self.published_prefetch_ends: dict[CacheRequestHandle, int] = {}
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -481,7 +483,7 @@ class UnifiedCacheLinkerWrapper:
                 self.rejected_prefetches.pop(previous, None)
         for previous in list(self.held_prefetches):
             if previous.rid == request.rid and previous != request:
-                self._release_hold(previous)
+                self._release_hold(previous, "replaced")
         if self.cache.disable or request in self.prefetches:
             return
         if self.protected_continuation is not None:
@@ -678,7 +680,7 @@ class UnifiedCacheLinkerWrapper:
         self.deferred_prefetches.pop(request, None)
         if self.rejected_prefetches.pop(request, None) is not None:
             self._count_retry("revoked")
-        self._release_hold(request)
+        self._release_hold(request, "admitted")
 
     def _count_retry(self, outcome: str) -> None:
         if self.metrics is not None:
@@ -698,33 +700,52 @@ class UnifiedCacheLinkerWrapper:
             + self.cache.full_protected_size()
         )
         if self.held_prefetch_tokens + num_tokens > self.prefetch_hold_ratio * capacity:
+            self._count_hold("capped")
             return
         lock = self.cache.inc_lock_ref(node_id).to_dec_params()
         self.held_prefetches[request] = _HeldPrefetch(node_id, lock, num_tokens)
         self.held_prefetch_tokens += num_tokens
 
-    def _release_hold(self, request: CacheRequestHandle) -> None:
+    def _release_hold(self, request: CacheRequestHandle, outcome: str) -> None:
         held = self.held_prefetches.pop(request, None)
         if held is not None:
             self.held_prefetch_tokens -= held.num_tokens
             self.cache.dec_lock_ref(held.node_id, held.lock)
+            self._count_hold(outcome)
 
-    def yield_holds(self, keep: Optional[CacheRequestHandle] = None) -> None:
-        """Admission lacked KV for a request: every other request's held
-        prefetch becomes evictable again, so a hold never starves the queue."""
-        for request in list(self.held_prefetches):
-            if request != keep:
-                self._release_hold(request)
+    def _count_hold(self, outcome: str) -> None:
+        if self.metrics is not None:
+            self.metrics.increment_linker_prefetch_holds(outcome)
+
+    def yield_holds(
+        self,
+        keep: Optional[CacheRequestHandle] = None,
+        need_tokens: Optional[int] = None,
+    ) -> None:
+        """Admission lacked KV for a request: give back held prefetches so a
+        hold never starves the queue.
+
+        With ``need_tokens`` the latest holds go first and the rest stay once
+        the pool has that much room; at least one always goes, so each refused
+        pass makes progress. Without it every other hold goes.
+        """
+        released = 0
+        for request in reversed(list(self.held_prefetches)):
+            if request == keep:
+                continue
+            if need_tokens is not None and released and self._kv_room() >= need_tokens:
+                break
+            self._release_hold(request, "yielded")
+            released += 1
 
     def record_admitted_prefix(
-        self, *, storage_hit_start: Optional[int], storage_hit_len: int, prefix_len: int
+        self, request: CacheRequestHandle, prefix_len: int
     ) -> None:
-        """Count published prefetch tokens the admitted request no longer matched."""
-        if self.metrics is None or storage_hit_start is None or storage_hit_len <= 0:
-            return
-        lost = storage_hit_start + storage_hit_len - max(prefix_len, storage_hit_start)
-        if lost > 0:
-            self.metrics.increment_linker_prefetch_lost_tokens(lost)
+        """Count published prefetch tokens the request no longer matched at its
+        first admission. Later chunks of the same request are not counted."""
+        end = self.published_prefetch_ends.pop(request, None)
+        if end is not None and self.metrics is not None and end > prefix_len:
+            self.metrics.increment_linker_prefetch_lost_tokens(end - prefix_len)
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
@@ -817,6 +838,7 @@ class UnifiedCacheLinkerWrapper:
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
             if state.is_retry:
                 self._count_retry("published")
+            self.published_prefetch_ends[request] = end
             if inserted.last_device_node is not None:
                 self._hold_prefetch(request, inserted.last_device_node, len(full))
             if self.metrics is not None:
@@ -1194,6 +1216,7 @@ class UnifiedCacheLinkerWrapper:
         self.deferred_prefetches.clear()
         self.rejected_prefetches.clear()
         self.yield_holds()
+        self.published_prefetch_ends.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
@@ -1211,7 +1234,8 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         self.deferred_prefetches.pop(request, None)
         self.rejected_prefetches.pop(request, None)
-        self._release_hold(request)
+        self._release_hold(request, "released")
+        self.published_prefetch_ends.pop(request, None)
         if request == self.protected_continuation:
             self._clear_protection()
         self._cancel_prefetch(request, reason="released")

@@ -4951,7 +4951,8 @@ class Scheduler(
                         self.prefill_admission_no_token = True
                         if self.enable_unified_cache_external_linker:
                             self.tree_cache.linker.yield_holds(
-                                keep=req.cache_request_handle
+                                keep=req.cache_request_handle,
+                                need_tokens=req.extend_input_len,
                             )
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would
@@ -5000,9 +5001,7 @@ class Scheduler(
                     req.cache_request_handle
                 )
                 self.tree_cache.linker.record_admitted_prefix(
-                    storage_hit_start=req.storage_hit_start,
-                    storage_hit_len=req.storage_hit_length,
-                    prefix_len=req.prefix_len,
+                    req.cache_request_handle, req.prefix_len
                 )
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]

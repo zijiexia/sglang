@@ -943,19 +943,41 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         cache.check_hicache_events()
         assert value(retries, outcome="published") == 1
 
+        # Counted once, at the request's first admission.
         lost = metrics.linker_prefetch_lost_tokens
-        for start, length, prefix, expected in (
-            (0, 6, 6, 0),
-            (0, 6, 2, 4),
-            (2, 4, 0, 4),
-            (None, 6, 0, 0),
-            (0, 0, 0, 0),
-        ):
-            before = value(lost)
-            linker.record_admitted_prefix(
-                storage_hit_start=start, storage_hit_len=length, prefix_len=prefix
-            )
-            assert value(lost) - before == expected
+        request = third.cache_request_handle
+        assert linker.published_prefetch_ends[request] == 6
+        linker.record_admitted_prefix(request, 2)
+        assert value(lost) == 4
+        linker.record_admitted_prefix(request, 0)
+        assert value(lost) == 4
+        linker.record_admitted_prefix(CacheRequestHandle("unknown", 0), 0)
+        assert value(lost) == 4
+
+    def test_refused_admission_takes_the_latest_holds_only_as_needed(self):
+        metrics = _RecordingRadixCacheMetrics()
+        with envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.override(1.0):
+            cache, backend, first, allocator = self._fixture(metrics=metrics)
+        linker, holds = cache.linker, metrics.linker_prefetch_holds
+        second, third = self._request("second", start=11), self._request("third", 21)
+        for req in (first, second, third):
+            self._publish(cache, backend, req)
+        handles = [r.cache_request_handle for r in (first, second, third)]
+        assert list(linker.held_prefetches) == handles
+        assert linker.held_prefetch_tokens == 18 and linker._kv_room() == 14
+
+        # Room is already enough: one hold still goes, the latest.
+        linker.yield_holds(keep=CacheRequestHandle("head", 0), need_tokens=8)
+        assert list(linker.held_prefetches) == handles[:2]
+        # The refused request keeps its own hold; the other one is needed.
+        linker.yield_holds(keep=handles[0], need_tokens=26)
+        assert list(linker.held_prefetches) == handles[:1]
+        assert metrics.value(holds, outcome="yielded") == 2
+        linker.revoke_deferred_prefetch(handles[0])
+        assert metrics.value(holds, outcome="admitted") == 1
+        assert not linker.held_prefetches and linker.held_prefetch_tokens == 0
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
 
     def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
         cache, backend, req, allocator = self._fixture()

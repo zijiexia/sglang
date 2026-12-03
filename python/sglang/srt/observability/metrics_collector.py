@@ -2844,6 +2844,16 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         )
         for outcome in ("published", "exhausted", "revoked"):
             self.linker_prefetch_retries.labels(**labels, outcome=outcome)
+        self.linker_prefetch_holds = Counter(
+            name="sglang:linker_prefetch_holds_total",
+            documentation="Published prefetches by how their hold ended: admitted "
+            "(the owner was admitted), yielded (given back to a request admission "
+            "refused), capped (not held, the hold budget was full), replaced (a "
+            "new attempt of the same request), released (the owner left).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("admitted", "yielded", "capped", "replaced", "released"):
+            self.linker_prefetch_holds.labels(**labels, outcome=outcome)
         self.linker_prefetch_lost_tokens = Counter(
             name="sglang:linker_prefetch_lost_tokens_total",
             documentation="Published prefetch tokens their request no longer "
@@ -2905,6 +2915,9 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_linker_prefetch_retries(self, outcome: str) -> None:
         self.linker_prefetch_retries.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_holds(self, outcome: str) -> None:
+        self.linker_prefetch_holds.labels(**self.labels, outcome=outcome).inc()
 
     def increment_linker_prefetch_lost_tokens(self, num_tokens: int) -> None:
         self.linker_prefetch_lost_tokens.labels(**self.labels).inc(num_tokens)
