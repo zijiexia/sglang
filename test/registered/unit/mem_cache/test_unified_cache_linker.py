@@ -692,6 +692,32 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
+    def test_lookup_renews_the_device_prefix_only_when_enabled(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                cache, backend, req, allocator = self._fixture()
+                backend.renew_prefix_on_lookup = enabled
+                backend.renew = MagicMock()
+                cache.insert(
+                    InsertParams(
+                        key=RadixKey(req.origin_input_ids[:2]),
+                        value=allocator.alloc(2),
+                        inserted_len=2,
+                    )
+                )
+                self._enqueue(cache, req)
+                backend.lookup.assert_called_once()
+                if not enabled:
+                    backend.renew.assert_not_called()
+                    continue
+                (transfers,) = backend.renew.call_args.args
+                kv = next(t for t in transfers if t.name == PoolName.KV)
+                held = cache.tree_core.get_hash_values(req.last_node)
+                assert len(held) == 1 and list(kv.keys) == held
+                looked_up = backend.lookup.call_args.args[1]
+                tail = next(t for t in looked_up if t.name == PoolName.KV)
+                assert not set(kv.keys) & set(tail.keys)
+
     def test_out_of_order_completions_isolate_rids_and_reused_attempts(self):
         cache, backend, old, allocator = self._fixture()
         prefix = allocator.alloc(2)

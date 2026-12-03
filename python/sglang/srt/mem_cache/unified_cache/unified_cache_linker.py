@@ -218,6 +218,11 @@ class UnifiedCacheLinker(ABC):
         Local to this rank; the tree intersects the sets across ranks.
         """
 
+    renew_prefix_on_lookup = False
+
+    def renew(self, transfers: list[PoolTransfer]) -> None:
+        """Renew the store leases of pages this rank already holds on device."""
+
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         """Queue a load into the given device indices.
@@ -502,6 +507,7 @@ class UnifiedCacheLinkerWrapper:
             restorable, num_pages=len(hashes), device_hit_pages=0
         )
         self._record_lookup(len(hashes) * page, pages * page)
+        self._renew_device_prefix(req, start // page)
         if not pages:
             return
         end = start + pages * page
@@ -739,6 +745,35 @@ class UnifiedCacheLinkerWrapper:
                 self.metrics.increment_linker_load_tokens(len(full), "prefetch")
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+
+    def _renew_device_prefix(self, req: Req, device_pages: int) -> None:
+        """Renew the store leases of the prefix the device holds for ``req``.
+
+        Lookups probe only what the device lacks, so without this the head of a
+        chain keeps the oldest lease in the store and is evicted before its
+        tail, which then cannot be restored.
+        """
+        if not device_pages or not self.cache_linker.renew_prefix_on_lookup:
+            return
+        cache = self.cache
+        hashes = (
+            cache.get_prefix_hash_values(req.last_node)
+            + cache.tree_core.get_hash_values(req.last_node)
+        )[:device_pages]
+        if len(hashes) < device_pages:
+            return
+        transfers = [
+            c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
+            for c in self._components
+        ]
+        if any(t is None for t in transfers):
+            return
+        try:
+            self.cache_linker.renew(transfers)
+        except Exception:
+            logger.warning("External linker prefix renewal failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("renew")
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
