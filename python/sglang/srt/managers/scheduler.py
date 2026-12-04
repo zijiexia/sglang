@@ -4950,9 +4950,8 @@ class Scheduler(
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
                         if self.enable_unified_cache_external_linker:
-                            self.tree_cache.linker.yield_holds(
-                                keep=req.cache_request_handle,
-                                need_tokens=req.extend_input_len,
+                            self.tree_cache.linker.yield_holds_for(
+                                req, self.chunked_prefill_size
                             )
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would

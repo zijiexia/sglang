@@ -738,6 +738,14 @@ class UnifiedCacheLinkerWrapper:
             self._release_hold(request, "yielded")
             released += 1
 
+    def yield_holds_for(self, req: Req, chunk_size: Optional[int] = None) -> None:
+        """Admission lacked KV for ``req``: give back other requests' holds
+        until the pool has room for what it computes next, one chunk at most."""
+        need = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if chunk_size is not None and chunk_size > 0:
+            need = min(need, chunk_size)
+        self.yield_holds(keep=req.cache_request_handle, need_tokens=max(need, 0))
+
     def record_admitted_prefix(
         self, request: CacheRequestHandle, prefix_len: int
     ) -> None:

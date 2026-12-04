@@ -973,6 +973,20 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         linker.yield_holds(keep=handles[0], need_tokens=26)
         assert list(linker.held_prefetches) == handles[:1]
         assert metrics.value(holds, outcome="yielded") == 2
+        # The scheduler passes the refused request itself: what it still has
+        # to compute, capped at one chunk, is the room to make.
+        head = self._request("head", start=31)
+        head.init_next_round_input(cache)
+        assert len(head.full_untruncated_fill_ids) - head.prefix_len == 7
+        with patch.object(linker, "yield_holds") as yielded:
+            linker.yield_holds_for(head, 4)
+            linker.yield_holds_for(head, None)
+            linker.yield_holds_for(head, -1)
+        assert [call.kwargs for call in yielded.call_args_list] == [
+            {"keep": head.cache_request_handle, "need_tokens": 4},
+            {"keep": head.cache_request_handle, "need_tokens": 7},
+            {"keep": head.cache_request_handle, "need_tokens": 7},
+        ]
         linker.revoke_deferred_prefetch(handles[0])
         assert metrics.value(holds, outcome="admitted") == 1
         assert not linker.held_prefetches and linker.held_prefetch_tokens == 0
