@@ -692,6 +692,32 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
+    def test_lookup_renews_the_device_prefix_only_when_enabled(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                cache, backend, req, allocator = self._fixture()
+                backend.renew_prefix_on_lookup = enabled
+                backend.renew = MagicMock()
+                cache.insert(
+                    InsertParams(
+                        key=RadixKey(req.origin_input_ids[:2]),
+                        value=allocator.alloc(2),
+                        inserted_len=2,
+                    )
+                )
+                self._enqueue(cache, req)
+                backend.lookup.assert_called_once()
+                if not enabled:
+                    backend.renew.assert_not_called()
+                    continue
+                (transfers,) = backend.renew.call_args.args
+                kv = next(t for t in transfers if t.name == PoolName.KV)
+                held = cache.tree_core.get_hash_values(req.last_node)
+                assert len(held) == 1 and list(kv.keys) == held
+                looked_up = backend.lookup.call_args.args[1]
+                tail = next(t for t in looked_up if t.name == PoolName.KV)
+                assert not set(kv.keys) & set(tail.keys)
+
     def test_out_of_order_completions_isolate_rids_and_reused_attempts(self):
         cache, backend, old, allocator = self._fixture()
         prefix = allocator.alloc(2)
@@ -839,6 +865,133 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert not cache.linker.deferred_prefetches
         assert not cache.linker.rejected_prefetches
         allocator.free(occupied)
+
+    def _publish(self, cache, backend, req):
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.check_hicache_events()
+
+    def test_published_prefetch_is_evictable_unless_held(self):
+        for ratio, survives in ((0.0, False), (0.5, True), (0.1, False)):
+            with self.subTest(ratio=ratio):
+                with envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.override(ratio):
+                    cache, backend, req, allocator = self._fixture()
+                self._publish(cache, backend, req)
+                assert bool(cache.linker.held_prefetches) is survives
+                cache.evict(EvictParams(num_tokens=32))
+                kept = 6 if survives else 0
+                assert self._match(cache, req).device_prefix_len == kept
+                assert cache.linker.held_prefetch_tokens == kept
+                self._assert_balanced(cache, allocator)
+
+    def test_hold_ends_when_its_request_is_admitted_or_leaves(self):
+        for leave in ("admitted", "released", "replaced", "yielded", "reset"):
+            with self.subTest(leave=leave):
+                with envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.override(0.5):
+                    cache, backend, req, allocator = self._fixture()
+                linker = cache.linker
+                self._publish(cache, backend, req)
+                request = req.cache_request_handle
+                # A refusal of this very request keeps its own hold.
+                linker.yield_holds(keep=request)
+                assert request in linker.held_prefetches
+                if leave == "admitted":
+                    linker.revoke_deferred_prefetch(request)
+                elif leave == "released":
+                    linker.release_request(request)
+                elif leave == "replaced":
+                    backend.restorable = []
+                    self._enqueue(cache, self._request(attempt=1))
+                elif leave == "yielded":
+                    linker.yield_holds(keep=CacheRequestHandle("other", 0))
+                else:
+                    linker.reset()
+                assert not linker.held_prefetches
+                assert linker.held_prefetch_tokens == 0
+                if leave != "reset":
+                    cache.evict(EvictParams(num_tokens=32))
+                    assert self._match(cache, req).device_prefix_len == 0
+                    self._assert_balanced(cache, allocator)
+                    cache.sanity_check()
+
+    def test_retry_outcomes_and_lost_tokens_are_counted(self):
+        metrics = _RecordingRadixCacheMetrics()
+        cache, backend, req, allocator = self._fixture(metrics=metrics)
+        linker, value = cache.linker, metrics.value
+        retries = metrics.linker_prefetch_retries
+
+        # Refused until the budget is gone.
+        with patch.object(backend, "prefetch", return_value=None):
+            self._enqueue(cache, req)
+            for _ in range(linker.rejected_prefetch_retries):
+                linker.issue_deferred_prefetches([req])
+        assert value(retries, outcome="exhausted") == 1
+
+        # Refused once, then admitted before another attempt.
+        other = self._request(rid="other")
+        occupied = allocator.alloc(allocator.available_size() - 4)
+        self._enqueue(cache, other)
+        linker.revoke_deferred_prefetch(other.cache_request_handle)
+        assert value(retries, outcome="revoked") == 1
+
+        # Refused once, then published.
+        third = self._request(rid="third")
+        self._enqueue(cache, third)
+        allocator.free(occupied)
+        linker.issue_deferred_prefetches([third])
+        backend.prefetch_futures[-1].set_result(True)
+        cache.check_hicache_events()
+        assert value(retries, outcome="published") == 1
+
+        # Counted once, at the request's first admission.
+        lost = metrics.linker_prefetch_lost_tokens
+        request = third.cache_request_handle
+        assert linker.published_prefetch_ends[request] == 6
+        linker.record_admitted_prefix(request, 2)
+        assert value(lost) == 4
+        linker.record_admitted_prefix(request, 0)
+        assert value(lost) == 4
+        linker.record_admitted_prefix(CacheRequestHandle("unknown", 0), 0)
+        assert value(lost) == 4
+
+    def test_refused_admission_takes_the_latest_holds_only_as_needed(self):
+        metrics = _RecordingRadixCacheMetrics()
+        with envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.override(1.0):
+            cache, backend, first, allocator = self._fixture(metrics=metrics)
+        linker, holds = cache.linker, metrics.linker_prefetch_holds
+        second, third = self._request("second", start=11), self._request("third", 21)
+        for req in (first, second, third):
+            self._publish(cache, backend, req)
+        handles = [r.cache_request_handle for r in (first, second, third)]
+        assert list(linker.held_prefetches) == handles
+        assert linker.held_prefetch_tokens == 18 and linker._kv_room() == 14
+
+        # Room is already enough: one hold still goes, the latest.
+        linker.yield_holds(keep=CacheRequestHandle("head", 0), need_tokens=8)
+        assert list(linker.held_prefetches) == handles[:2]
+        # The refused request keeps its own hold; the other one is needed.
+        linker.yield_holds(keep=handles[0], need_tokens=26)
+        assert list(linker.held_prefetches) == handles[:1]
+        assert metrics.value(holds, outcome="yielded") == 2
+        # The scheduler passes the refused request itself: what it still has
+        # to compute, capped at one chunk, is the room to make.
+        head = self._request("head", start=31)
+        head.init_next_round_input(cache)
+        assert len(head.full_untruncated_fill_ids) - head.prefix_len == 7
+        with patch.object(linker, "yield_holds") as yielded:
+            linker.yield_holds_for(head, 4)
+            linker.yield_holds_for(head, None)
+            linker.yield_holds_for(head, -1)
+        assert [call.kwargs for call in yielded.call_args_list] == [
+            {"keep": head.cache_request_handle, "need_tokens": 4},
+            {"keep": head.cache_request_handle, "need_tokens": 7},
+            {"keep": head.cache_request_handle, "need_tokens": 7},
+        ]
+        linker.revoke_deferred_prefetch(handles[0])
+        assert metrics.value(holds, outcome="admitted") == 1
+        assert not linker.held_prefetches and linker.held_prefetch_tokens == 0
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
 
     def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
         cache, backend, req, allocator = self._fixture()
