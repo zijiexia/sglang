@@ -1008,12 +1008,13 @@ class TestLinkerDevicePrefetch(CustomTestCase):
 
     # ---- reserve mode: a read is issued only into room it keeps ----
 
-    def _reserve_fixture(self, ratio=0.5, wait_s=30.0, chunk=None):
+    def _reserve_fixture(self, ratio=0.5, wait_s=30.0, chunk=None, grace_s=0.0):
         """Pool of 32 tokens; each request restores 6 and computes 1 more."""
         metrics = _RecordingRadixCacheMetrics()
         with (
             envs.SGLANG_LINKER_PREFETCH_RESERVE_RATIO.override(ratio),
             envs.SGLANG_LINKER_PREFETCH_RESERVE_WAIT_S.override(wait_s),
+            envs.SGLANG_LINKER_PREFETCH_RESERVE_YIELD_GRACE_S.override(grace_s),
         ):
             cache, backend, first, allocator = self._fixture(metrics=metrics)
         cache.linker.running_chunk_tokens = chunk
@@ -1309,6 +1310,97 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 allocator.free(running)
                 self._assert_balanced(cache, allocator)
 
+    def test_reserve_refusal_pauses_reads_and_spares_holds_within_grace(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture(
+            ratio=1.0, grace_s=3.0
+        )
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        linker.reserve_expiry_period = 1
+        first, second, _, _ = reqs
+        self._enqueue(cache, first)
+        self._land(cache, backend)
+        held = first.cache_request_handle
+        assert held in linker.held_prefetches
+
+        # Admission refuses a queued request: the hold stays, new reads pause.
+        head = self._request("head", start=41)
+        head.init_next_round_input(cache)
+        linker.yield_holds_for(head, 4)
+        assert held in linker.held_prefetches
+        assert value(events, outcome="yield_paused") == 1
+        self._enqueue(cache, second)
+        waiting = second.cache_request_handle
+        assert waiting in linker.reserve_waiting
+        assert not cache.check_prefetch_progress(waiting)
+        for _ in range(3):
+            linker.yield_holds_for(head, 4)
+            linker.issue_deferred_prefetches([second])
+        assert waiting in linker.reserve_waiting
+        assert len(backend.prefetch_futures) == 1
+        assert value(events, outcome="yield_paused") == 1
+        assert value(events, outcome="yielded") == 0
+
+        # The held prefix is used and the refused request gets in: reads resume.
+        assert self._admit(cache, first) == 6
+        linker.revoke_deferred_prefetch(head.cache_request_handle)
+        assert linker.refused_request is None
+        linker.issue_deferred_prefetches([second])
+        assert waiting in linker.prefetches
+        self._land(cache, backend)
+        assert self._admit(cache, second) == 6
+        assert value(events, outcome="yielded") == 0
+        assert value(events, outcome="yield_grace_expired") == 0
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
+
+    def test_reserve_refusal_gets_holds_once_its_grace_runs_out(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture(
+            ratio=1.0, grace_s=3.0
+        )
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        linker.reserve_expiry_period = 1
+        first, second, third, _ = reqs
+        self._enqueue(cache, first)
+        self._land(cache, backend)
+        held = first.cache_request_handle
+        head = self._request("head", start=41)
+        head.init_next_round_input(cache)
+        linker.yield_holds_for(head, 4)
+        linker.issue_deferred_prefetches([])
+        assert held in linker.held_prefetches and linker._reserve_paused()
+
+        # Still refused when the grace ends: holds go to it as without a grace,
+        # and reads are issued again while it stays queued.
+        linker.refused_since -= 10.0
+        linker.issue_deferred_prefetches([])
+        assert value(events, outcome="yield_grace_expired") == 1
+        assert not linker._reserve_paused()
+        linker.yield_holds_for(head, 4)
+        assert held not in linker.held_prefetches
+        assert value(events, outcome="yielded") == 1
+        assert value(events, outcome="yield_admission") == 1
+        self._enqueue(cache, second)
+        assert second.cache_request_handle in linker.prefetches
+        linker.issue_deferred_prefetches([])
+        assert value(events, outcome="yield_grace_expired") == 1
+
+        # Once that request leaves, the next refusal starts a grace of its own.
+        linker.release_request(head.cache_request_handle)
+        assert linker.refused_request is None
+        self._land(cache, backend)
+        other = self._request("other", start=51)
+        other.init_next_round_input(cache)
+        linker.yield_holds_for(other, 4)
+        assert second.cache_request_handle in linker.held_prefetches
+        assert value(events, outcome="yield_paused") == 2
+        self._enqueue(cache, third)
+        assert third.cache_request_handle in linker.reserve_waiting
+        linker.reset()
+        assert linker.refused_request is None and not linker.reserve_waiting
+        self._assert_balanced(cache, allocator)
+
     def test_reserve_running_request_takes_latest_reservations_as_needed(self):
         cache, backend, reqs, allocator, metrics = self._reserve_fixture(ratio=1.0)
         linker, value = cache.linker, metrics.value
@@ -1331,6 +1423,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         linker.yield_holds_for(head, scheduler.chunked_prefill_size)
         assert list(linker.held_prefetches) == handles[:2]
         assert value(events, outcome="yielded") == 1
+        assert value(events, outcome="yield_admission") == 1
+        assert value(events, outcome="yield_paused") == 0
         taken = allocator.alloc(4)
         assert taken is None
         cache.evict(EvictParams(num_tokens=6))
@@ -1344,6 +1438,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         )
         assert list(linker.held_prefetches) == handles[:1]
         assert not linker.prefetches[handles[3]].discard
+        assert value(events, outcome="yield_continuation") == 1
         assert linker.protected_continuation == chunked
         # Nothing reads ahead of a protected continuation.
         fifth = self._request("fifth", start=51)

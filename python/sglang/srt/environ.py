@@ -1034,6 +1034,11 @@ class Envs:
     # Longest a restored prefix stays held for a request that is not admitted;
     # after it the prefix is plain cache and its share of the budget is free.
     SGLANG_LINKER_PREFETCH_RESERVE_HOLD_S = EnvFloat(10.0)
+    # Reserve mode: when admission refuses a queued request for memory, no new
+    # read is issued for this long while the published prefixes are used by
+    # their requests; only after it are prefixes given back. 0 gives them back
+    # at once.
+    SGLANG_LINKER_PREFETCH_RESERVE_YIELD_GRACE_S = EnvFloat(0.0)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

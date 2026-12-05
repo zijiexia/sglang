@@ -2874,7 +2874,11 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "restorable), fallback_expired (waited too long, admitted without "
             "a prefetch), fallback_overbudget (waited too long, read issued "
             "past the budget because the pool had room), hold_expired (held "
-            "too long without its owner being admitted, made plain cache).",
+            "too long without its owner being admitted, made plain cache), "
+            "yield_admission / yield_continuation (a pass in which prefixes "
+            "were given back to a refused queued request / to a parked chunk), "
+            "yield_paused (a refused queued request paused new reads instead), "
+            "yield_grace_expired (that pause ran out before it was admitted).",
             labelnames=list(labels.keys()) + ["outcome"],
         )
         for outcome in (
@@ -2888,6 +2892,10 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "fallback_expired",
             "fallback_overbudget",
             "hold_expired",
+            "yield_admission",
+            "yield_continuation",
+            "yield_paused",
+            "yield_grace_expired",
         ):
             self.linker_prefetch_reservations.labels(**labels, outcome=outcome)
         self.linker_prefetch_reserved_tokens = Gauge(
