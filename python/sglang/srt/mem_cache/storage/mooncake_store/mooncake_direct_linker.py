@@ -314,7 +314,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return True
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
-        if self.load_mode != "prefetch" or not self.load_thread.is_alive():
+        # "owned" reads the same way, into slots its request keeps.
+        if (
+            self.load_mode not in ("prefetch", "owned")
+            or not self.load_thread.is_alive()
+        ):
             return None
         expanded = self.pool_group.resolve_transfers(
             transfers, allow_partial=True, allow_missing_kv=True

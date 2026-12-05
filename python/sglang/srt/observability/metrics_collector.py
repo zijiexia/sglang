@@ -2868,6 +2868,19 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             multiprocess_mode="mostrecent",
         )
 
+        self.linker_owned_state = Gauge(
+            name="sglang:linker_owned_state",
+            documentation="Linker load_mode owned (proof of concept): gauges "
+            "(ledger_tokens, loading, ready, owned_tokens, waiting_*) and "
+            "cumulative counters of the request-owned load path, by key.",
+            labelnames=list(labels.keys()) + ["key"],
+            multiprocess_mode="mostrecent",
+        )
+
+    def set_linker_owned_state(self, state: dict) -> None:
+        for key, value in state.items():
+            self.linker_owned_state.labels(**self.labels, key=key).set(value)
+
     def increment_linker_lookup_tokens(
         self, lookup_tokens: int, hit_tokens: int
     ) -> None:

@@ -4381,6 +4381,33 @@ class Scheduler(
                 and should_retry_storage_prefetch
             ):
                 self.tree_cache.linker.issue_deferred_prefetches(self.waiting_queue)
+            if self.enable_unified_cache_external_linker:
+                self._admit_owned_loads()
+
+    def _owned_loads(self):
+        """The request-owned load state of linker load_mode "owned", else None."""
+        if not self.enable_unified_cache_external_linker:
+            return None
+        return self.tree_cache.linker.owned
+
+    def _admit_owned_loads(self) -> None:
+        """Load admission of linker load_mode "owned": once per scheduling
+        pass, after finished reads were polled and before prefill admission."""
+        owned = self._owned_loads()
+        if owned is None:
+            return
+        reqs = list(self.waiting_queue)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # Read while the request bootstraps, as prefetch does on enqueue.
+            reqs.extend(self.disagg_prefill_bootstrap_queue.queue)
+        # What the request between two chunks still allocates is not free room.
+        chunked = self.chunked_req
+        running_need = (
+            max(0, len(chunked.full_untruncated_fill_ids) - chunked.prefix_len)
+            if chunked is not None
+            else 0
+        )
+        owned.admit_loads(reqs, running_need)
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
@@ -4831,12 +4858,23 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        owned = self._owned_loads()
+        # Why this pass took no more, when a request it could consider stayed.
+        owned_stop: Optional[str] = None
+        owned_skips = 0
+        if owned is not None:
+            # Tails of loads in flight are reserved against everyone else, and
+            # requests whose load has landed go first.
+            adder.memory_budget.total_offset += owned.ledger_tokens()
+            candidates = owned.ready_first(candidates)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                if chunk_parked:
+                    owned_stop = owned_stop or "chunk_parked"
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
@@ -4872,6 +4910,7 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    owned_stop = owned_stop or "batch_full"
                     break
 
             if (
@@ -4905,7 +4944,25 @@ class Scheduler(
             # queued drops the copy its match staged.
             defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            owned_tail = None
+            if owned is not None:
+                if not owned.plain_prefix_kept(req):
+                    # Its device prefix was evicted while it queued: back to
+                    # load admission, which reads what the store has.
+                    if defer_cow_slot:
+                        self._drop_unadmitted_match(req)
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
+                # A landed load becomes the request's prefix; its tail leaves
+                # the reservation it is about to be priced against.
+                owned_tail = owned.adopt(req)
+                if owned_tail is not None:
+                    adder.memory_budget.total_offset -= owned_tail
             if adder.should_defer(req):
+                if owned_tail is not None:
+                    owned.unadopt(req)
+                    adder.memory_budget.total_offset += owned_tail
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 break
@@ -4934,6 +4991,32 @@ class Scheduler(
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
+
+            if owned is not None:
+                if adder.can_run_list and req is adder.can_run_list[-1]:
+                    owned.commit(req)
+                else:
+                    if owned_tail is not None:
+                        owned.unadopt(req)
+                        adder.memory_budget.total_offset += owned_tail
+                    owned_stop = owned_stop or (
+                        "adder_memory"
+                        if res == AddReqResult.NO_TOKEN
+                        else "adder_other"
+                    )
+                    if (
+                        res in (AddReqResult.NO_TOKEN, AddReqResult.OTHER)
+                        and owned_skips < owned.scan
+                        and adder.budget_state() == AddReqResult.CONTINUE
+                    ):
+                        # Budget is left and only this request was refused:
+                        # look further down the queue instead of ending the
+                        # pass part empty.
+                        owned_skips += 1
+                        self._drop_unadmitted_match(req)
+                        if bounded_active:
+                            self.policy.mark_admission_skipped(req)
+                        continue
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -5015,6 +5098,16 @@ class Scheduler(
         self._maybe_log_schedule_decision(
             can_run_list=can_run_list, running_batch=running_batch, adder=adder
         )
+        if owned is not None:
+            reason = None
+            if len(self.waiting_queue) > 0:
+                reason = owned_stop or owned.waiting_reason(self.waiting_queue)
+            elif (
+                self.disaggregation_mode == DisaggregationMode.PREFILL
+                and self.disagg_prefill_bootstrap_queue.queue
+            ):
+                reason = "bootstrap_pending"
+            owned.note_pass(adder.log_input_tokens, reason)
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
@@ -6164,7 +6257,7 @@ class Scheduler(
                 or self.deferred_responses.has_pending()
                 or (
                     self.enable_unified_cache_external_linker
-                    and self.tree_cache.linker.prefetches
+                    and self.tree_cache.linker.reads_in_flight()
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -6289,7 +6382,7 @@ class Scheduler(
                 idle &= not self.tree_cache.has_pending_cache_operations()
 
             if self.enable_unified_cache_external_linker:
-                idle &= not self.tree_cache.linker.prefetches
+                idle &= not self.tree_cache.linker.reads_in_flight()
 
         return idle
 

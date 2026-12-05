@@ -1017,6 +1017,21 @@ class Envs:
     # Extra attempts for an external-linker prefetch refused for lack of KV
     # slots, each issued once the pool has room for the read. 0 disables.
     SGLANG_LINKER_PREFETCH_REJECTED_RETRIES = EnvInt(2)
+    # External-linker load_mode "owned" (request-owned read-back, proof of
+    # concept). Reads issued but not landed at once per rank; 0 lifts the cap.
+    SGLANG_LINKER_OWNED_MAX_LOADING = EnvInt(2)
+    # Requests a pass may refuse (load gate, then prefill admission) before it
+    # stops looking further down the queue.
+    SGLANG_LINKER_OWNED_SCAN = EnvInt(16)
+    # Synchronous store lookups load admission runs per pass.
+    SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS = EnvInt(32)
+    # A request the load gate has refused this long computes instead.
+    SGLANG_LINKER_OWNED_GATE_WAIT_S = EnvFloat(30.0)
+    # A read not landed this long after it was issued is cancelled.
+    SGLANG_LINKER_OWNED_READ_TIMEOUT_S = EnvFloat(60.0)
+    # A pass below this many new tokens is counted as underfilled, by reason.
+    SGLANG_LINKER_OWNED_FULL_PASS_TOKENS = EnvInt(8000)
+    SGLANG_LINKER_OWNED_LOG_INTERVAL_S = EnvFloat(10.0)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

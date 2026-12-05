@@ -81,7 +81,7 @@ def create_unified_cache_linker(
         linker_cls = UMBPDirectLinker
     else:
         raise ValueError(f"Unknown unified cache external linker backend: {backend!r}")
-    if backend != "dynamic" and load_mode == "prefetch":
+    if backend != "dynamic" and load_mode in ("prefetch", "owned"):
         # Built-ins may need the mode while constructing their load workers.
         extra_config["load_mode"] = load_mode
     linker = linker_cls(

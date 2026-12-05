@@ -1,0 +1,829 @@
+"""Linker load_mode "owned": request-owned read-back before admission.
+
+Real cache, allocator, linker wrapper, ``Req`` and ``PrefillAdder``; only the
+transport is a stand-in whose reads complete when the test says so. The
+scheduler's own hooks (`_prefetch_kvcache`, `_admit_owned_loads`) run as they
+are; its admission loop is mirrored by `_admission_pass`.
+"""
+
+import ctypes
+import threading
+from array import array
+from concurrent.futures import Future
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import test_unified_cache_linker as linker_tests
+import torch
+
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
+from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
+    CacheRequestOutcome,
+    EvictParams,
+    InsertParams,
+    MatchPrefixParams,
+)
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.static_kv_storage import acquire_rows
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
+from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.kits.unified_radix_cache import fixtures as shared_cache_suite
+from sglang.test.kits.unified_radix_cache.config import CacheConfig
+from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+
+PAGE = 2
+KV = 64
+# Prompt lengths: every page but the last partial one is in the store.
+SMALL = 7  # 3 stored pages: store part 6, tail 1 + 1 + 2 pages = 6
+BIG = 21  # 10 stored pages: store part 20, tail 6
+
+
+class TestLinkerOwnedLoad(CustomTestCase):
+    def _fixture(self, *, swa=False, metrics=None, **env):
+        cfg = CacheConfig(
+            page_size=PAGE,
+            components=(ComponentType.FULL,) + ((ComponentType.SWA,) if swa else ()),
+            sliding_window_size=2 if swa else None,
+            kv_size=KV,
+            num_layers=2,
+            full_attention_layer_ids=(0,),
+        )
+        with patch.object(shared_cache_suite, "get_device", return_value="cpu"):
+            cache, allocator, req_pool = build_fixture(cfg, tree_core_backend="python")
+        cache.metrics_collector = metrics
+        backend = linker_tests._FakeLinker()
+        if swa:
+            backend.pools[PoolName.SWA] = object()
+        backend.load_mode = "owned"
+        backend.futures = []
+
+        def submit(transfers):
+            future = Future()
+            backend.futures.append(future)
+            return future
+
+        backend.prefetch = MagicMock(side_effect=submit)
+        # Every page asked for is in the store.
+        backend.lookup = MagicMock(
+            side_effect=lambda rid, transfers: list(
+                range(1, len(transfers[0].keys) + 1)
+            )
+        )
+        overrides = {"SGLANG_LINKER_OWNED_MAX_LOADING": 0, **env}
+        for name, value in overrides.items():
+            override = getattr(envs, name).override(value)
+            override.__enter__()
+            self.addCleanup(override.__exit__, None, None, None)
+        with get_context().override_server_args(
+            unified_cache_external_linker_config={"load_mode": "owned"}
+        ):
+            cache.init_cache_linker(backend)
+        self.addCleanup(cache.linker.close)
+        self.addCleanup(
+            lambda: [f.set_result(False) for f in backend.futures if not f.done()]
+        )
+        self.req_pool = req_pool
+        self._offloads_done = 0
+        return cache, backend, allocator
+
+    def _request(self, rid, tokens=SMALL, start=1, attempt=0):
+        req = Req(
+            rid=rid,
+            origin_input_text=None,
+            origin_input_ids=array("q", range(start, start + tokens)),
+            sampling_params=SamplingParams(max_new_tokens=1),
+        )
+        req.cache_request_handle = CacheRequestHandle(rid, attempt)
+        return req
+
+    def _scheduler(self, cache, waiting=(), bootstrap=None, chunked=None):
+        return SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            enable_hicache_storage=False,
+            enable_lmcache=False,
+            tree_cache=cache,
+            waiting_queue=list(waiting),
+            disaggregation_mode=(
+                DisaggregationMode.NULL
+                if bootstrap is None
+                else DisaggregationMode.PREFILL
+            ),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(queue=list(bootstrap or ())),
+            chunked_req=chunked,
+            _owned_loads=lambda: cache.linker.owned,
+        )
+
+    def _enqueue(self, cache, *reqs):
+        for req in reqs:
+            Scheduler._prefetch_kvcache(self._scheduler(cache), req)
+
+    def _load_admission(self, cache, reqs, **kwargs):
+        cache.check_hicache_events()
+        Scheduler._admit_owned_loads(self._scheduler(cache, reqs, **kwargs))
+
+    def _adder(self, cache, allocator, chunk=None):
+        return PrefillAdder(
+            page_size=PAGE,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=1000,
+            rem_chunk_tokens=chunk,
+        )
+
+    def _admission_pass(self, cache, allocator, queue, chunk=None):
+        """The owned-mode steps of Scheduler._get_new_batch_prefill_raw."""
+        owned = cache.linker.owned
+        adder = self._adder(cache, allocator, chunk)
+        adder.memory_budget.total_offset += owned.ledger_tokens()
+        skips = 0
+        results = {}
+        for req in owned.ready_first(queue):
+            if not cache.check_prefetch_progress(req.cache_request_handle):
+                continue
+            req.init_next_round_input(cache)
+            if not owned.plain_prefix_kept(req):
+                continue
+            tail = owned.adopt(req)
+            if tail is not None:
+                adder.memory_budget.total_offset -= tail
+            res = adder.add_one_req(req, False, None)
+            results[req.rid] = res
+            if adder.can_run_list and req is adder.can_run_list[-1]:
+                owned.commit(req)
+            else:
+                if tail is not None:
+                    owned.unadopt(req)
+                    adder.memory_budget.total_offset += tail
+                if skips < owned.scan and adder.budget_state() == AddReqResult.CONTINUE:
+                    skips += 1
+                    continue
+            if res != AddReqResult.CONTINUE:
+                break
+        return adder, results
+
+    def _run_and_publish(self, cache, req):
+        """What the batch does with an admitted request: build its prefix row,
+        run, release the load references, insert prefix + loaded span."""
+        acquire_rows(self.req_pool, self.req_pool.state, [req])
+        prefix = cache.prefix_device_indices(req)
+        self.req_pool.write((req.kv.req_pool_idx, slice(0, len(prefix))), prefix)
+        tokens = req.origin_input_ids[: len(prefix)]
+        req.origin_input_ids, req.output_ids = array("q", tokens), array("q")
+        req.full_untruncated_fill_ids = array("q", tokens)
+        req.extend_end = len(prefix)
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = len(prefix)
+        req.extra_key = None
+        assert cache.finish_external_linker_loads([req]) == []
+        cache.checkpoint(req, up_to=req.extend_end)
+        cache.unlock(req.lock)
+        req.lock = None
+        return prefix
+
+    def _free(self, allocator):
+        return getattr(allocator, "full_attn_allocator", allocator).available_size()
+
+    def _assert_balanced(self, cache, allocator, held=0):
+        assert (
+            self._free(allocator)
+            + cache.full_evictable_size()
+            + cache.full_protected_size()
+            + held
+            == KV
+        )
+
+    def _device_prefix(self, cache, req, tokens=None):
+        key = req.origin_input_ids if tokens is None else req.origin_input_ids[:tokens]
+        return cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(key))
+        ).device_prefix_len
+
+    def _publish_prefix(self, cache, backend, allocator, req, *lengths):
+        """Other requests computed and inserted the head of ``req``'s prompt,
+        one tree node per length; their store writes have completed."""
+        for tokens in lengths:
+            key = RadixKey(req.origin_input_ids[:tokens])
+            match = cache.match_prefix(MatchPrefixParams(key=key))
+            have = match.device_prefix_len
+            full = getattr(allocator, "full_attn_allocator", allocator)
+            value = torch.cat(
+                [
+                    cache.path_device_indices(match.last_device_node),
+                    full.alloc(tokens - have),
+                ]
+            )
+            evicted = {}
+            if ComponentType.SWA in cache.components:
+                window = allocator.swa_attn_allocator.alloc(2)
+                cache.kv_storage().bind_window(
+                    cache.window_sub_pool_of_slot(ComponentType.SWA), value[-2:], window
+                )
+                evicted[ComponentType.SWA] = tokens - 2
+            cache.insert(
+                InsertParams(
+                    key=key,
+                    value=value,
+                    prev_prefix_len=have,
+                    component_evicted_seqlens=evicted,
+                )
+            )
+            backend.completed_offloads.extend(
+                [True] * (len(backend.queued_offloads) - self._offloads_done)
+            )
+            self._offloads_done = len(backend.queued_offloads)
+            cache.check_hicache_events()
+
+    # ---- the property ----
+
+    def test_loaded_kv_is_request_owned_until_its_forward(self):
+        metrics = linker_tests._RecordingRadixCacheMetrics()
+        cache, backend, allocator = self._fixture(metrics=metrics)
+        owned = cache.linker.owned
+        req = self._request("a")
+        handle = req.cache_request_handle
+        self._enqueue(cache, req)
+        # Nothing is read or taken at arrival.
+        assert not backend.prefetch.called and self._free(allocator) == KV
+        assert not cache.check_prefetch_progress(handle)
+
+        self._load_admission(cache, [req])
+        (transfers,) = backend.prefetch.call_args.args
+        slots = transfers[0].device_indices
+        assert len(slots) == 6 and self._free(allocator) == KV - 6
+        assert owned.ledger_tokens() == 6 and owned.num_loading() == 1
+        assert cache.linker.reads_in_flight()
+        # Not in the tree, not admissible, counted as protected.
+        assert self._device_prefix(cache, req) == 0
+        assert not cache.check_prefetch_progress(handle)
+        assert cache.full_protected_size() == 6
+        self._assert_balanced(cache, allocator)
+
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        assert owned.is_ready(handle) and cache.check_prefetch_progress(handle)
+        # Landed KV is still outside the tree: eviction cannot reach it.
+        cache.evict(EvictParams(num_tokens=KV))
+        assert self._free(allocator) == KV - 6
+        assert self._device_prefix(cache, req) == 0
+        assert owned.ledger_tokens() == 6
+
+        adder, results = self._admission_pass(cache, allocator, [req])
+        assert adder.can_run_list == [req]
+        assert req.prefix_len == 6 and req.kv.cache_protected_len == 0
+        assert (req.storage_hit_length, req.storage_hit_start) == (6, 0)
+        assert torch.equal(cache.prefix_device_indices(req), slots)
+        assert adder.log_input_tokens == 1 and adder.log_storage_hit_tokens == 6
+        # The request owns the slots now; the load and its reservation are gone.
+        assert not owned.loads and owned.ledger_tokens() == 0
+        assert cache.full_protected_size() == 0
+
+        self._run_and_publish(cache, req)
+        assert not cache.linker.private_load_indices
+        assert self._device_prefix(cache, req) == 6
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(self._request("a").origin_input_ids))
+        )
+        assert torch.equal(cache.path_device_indices(match.last_device_node), slots)
+        self._assert_balanced(cache, allocator)
+        assert owned.counters["loaded_tokens"] == owned.counters["adopted_tokens"] == 6
+        assert owned.counters["lost_tokens"] == 0
+        assert metrics.value(metrics.linker_load_tokens, mode="owned") == 6
+        assert not cache.linker.reads_in_flight()
+        cache.sanity_check()
+
+    def test_swa_window_slots_follow_the_loaded_span(self):
+        cache, backend, allocator = self._fixture(swa=True)
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        by_pool = {t.name: t for t in backend.prefetch.call_args.args[0]}
+        assert len(by_pool[PoolName.SWA].device_indices) == 2
+        assert allocator.swa_attn_allocator.available_size() == KV - 2
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        req.init_next_round_input(cache)
+        assert cache.linker.owned.adopt(req) == 6
+        full = by_pool[PoolName.KV].device_indices
+        assert torch.equal(
+            allocator.translate_loc_from_full_to_swa(full[-2:]),
+            by_pool[PoolName.SWA].device_indices,
+        )
+        window = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        assert req.kv.get_evicted_seqlen(window) == 4
+        cache.linker.owned.unadopt(req)
+        cache.linker.release_request(req.cache_request_handle)
+        assert allocator.swa_attn_allocator.available_size() == KV
+        assert allocator.full_attn_allocator.available_size() == KV
+
+    # ---- the gate ----
+
+    def test_gate_reserves_tails_and_scans_past_a_refused_request(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        a, b, c = (self._request(r, BIG, start=100 * i) for i, r in enumerate("abc", 1))
+        d = self._request("d", SMALL, start=400)
+        self._enqueue(cache, a, b, c, d)
+        self._load_admission(cache, [d, c, b, a])  # queue order is not arrival order
+        # a: 26 of 64. b: 26 of 44 - 6. c: 26 > 24 - 12, refused. d: 12 fits.
+        assert [h.rid for h in owned.loads] == ["a", "b", "d"]
+        assert owned.waiting[c.cache_request_handle][0] == "gate"
+        assert owned.ledger_tokens() == 18 and self._free(allocator) == KV - 46
+        assert owned.counters["gate_refused_requests"] == 1
+        assert owned.counters["loads_admitted"] == 3
+        # The refused request is looked up once, not on every pass.
+        lookups = backend.lookup.call_count
+        self._load_admission(cache, [a, b, c, d])
+        assert backend.lookup.call_count == lookups == 4
+        assert owned.counters["gate_refusals"] == 2
+        # Room comes back only when a holder has run, never by taking from one.
+        for future in backend.futures:
+            future.set_result(True)
+        cache.check_hicache_events()
+        adder, _ = self._admission_pass(cache, allocator, [c, d, b, a])
+        assert [r.rid for r in adder.can_run_list] == ["a", "b", "d"]
+        for req in (a, b, d):
+            cache.unlock(req.lock)
+            cache.linker.private_load_indices.pop(req.rid)
+        assert owned.ledger_tokens() == 0 and not owned.loads
+
+    def test_gate_counts_what_the_chunked_request_still_needs(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._enqueue(cache, req)
+        chunked = SimpleNamespace(
+            full_untruncated_fill_ids=array("q", range(KV - 11 + 10)), prefix_len=10
+        )
+        # 64 free - 53 the chunked request still allocates = 11 < 12.
+        self._load_admission(cache, [req], chunked=chunked)
+        assert not owned.loads and owned.waiting[req.cache_request_handle][0] == "gate"
+        chunked.prefix_len = 11
+        self._load_admission(cache, [req], chunked=chunked)
+        assert list(owned.loads) == [req.cache_request_handle]
+
+    def test_scan_stops_after_the_configured_refusals_and_load_cap_holds(self):
+        cache, backend, allocator = self._fixture(SGLANG_LINKER_OWNED_SCAN=1)
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 20)
+        big = self._request("big", BIG)
+        small = self._request("small", SMALL, start=400)
+        self._enqueue(cache, big, small)
+        self._load_admission(cache, [big, small])
+        assert not owned.loads
+        assert owned.waiting[big.cache_request_handle][0] == "gate"
+        assert owned.waiting[small.cache_request_handle][0] == "scan_closed"
+        assert owned.waiting_reason([big, small]) == "load_gate"
+        allocator.free(held)
+
+        cache, backend, allocator = self._fixture(SGLANG_LINKER_OWNED_MAX_LOADING=1)
+        owned = cache.linker.owned
+        a, b = self._request("a"), self._request("b", start=400)
+        self._enqueue(cache, a, b)
+        self._load_admission(cache, [a, b])
+        assert [h.rid for h in owned.loads] == ["a"]
+        assert owned.waiting[b.cache_request_handle] == ("load_cap", None)
+        assert owned.waiting_reason([a, b]) == "loading"
+        assert owned.waiting_reason([b]) == "load_cap"
+        backend.futures[0].set_result(True)
+        self._load_admission(cache, [a, b])
+        # A landed load does not count against the cap.
+        assert [h.rid for h in owned.loads] == ["a", "b"]
+
+    def test_request_that_never_fits_computes(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        giant = self._request("giant", KV + 3)
+        self._enqueue(cache, giant)
+        self._load_admission(cache, [giant])
+        assert not owned.loads and not backend.prefetch.called
+        assert owned.counters["plain_oversize"] == 1
+        assert cache.check_prefetch_progress(giant.cache_request_handle)
+
+    def test_gate_wait_timeout_falls_back_to_compute(self):
+        cache, backend, allocator = self._fixture(SGLANG_LINKER_OWNED_GATE_WAIT_S=0.0)
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 10)
+        req = self._request("a")
+        handle = req.cache_request_handle
+        self._enqueue(cache, req)
+        ops = []
+        cache._all_reduce_attn_groups = lambda value, op: ops.append(op)
+        self._load_admission(cache, [req])
+        assert owned.waiting[handle][0] == "gate"
+        assert not cache.check_prefetch_progress(handle)
+        self._load_admission(cache, [req])
+        # The clock is agreed across ranks before anyone acts on it.
+        assert torch.distributed.ReduceOp.MAX in ops
+        assert owned.counters["plain_gate_timeout"] == 1
+        assert cache.check_prefetch_progress(handle) and not backend.prefetch.called
+        allocator.free(held)
+
+    # ---- failure, timeout, abort ----
+
+    def test_failed_read_frees_slots_ledger_and_lock_and_the_request_computes(self):
+        for outcome in ("local-failure", "peer-failure", "peer-pending"):
+            with self.subTest(outcome=outcome):
+                cache, backend, allocator = self._fixture()
+                owned = cache.linker.owned
+                req = self._request("a")
+                handle = req.cache_request_handle
+                self._publish_prefix(cache, backend, allocator, req, 2)
+                self._enqueue(cache, req)
+                self._load_admission(cache, [req])
+                assert self._free(allocator) == KV - 2 - 4
+                backend.futures[0].set_result(outcome != "local-failure")
+
+                def reduce(verdict, op, outcome=outcome):
+                    if op != torch.distributed.ReduceOp.MIN or verdict.dim() != 2:
+                        return
+                    if outcome == "peer-failure":
+                        verdict[..., 1] = 0
+                    elif outcome == "peer-pending":
+                        verdict[..., 0] = 0
+
+                cache._all_reduce_attn_groups = reduce
+                cache.check_hicache_events()
+                if outcome == "peer-pending":
+                    # A peer still writes: this rank keeps slots and prefix lock.
+                    assert self._free(allocator) == KV - 6
+                    assert not cache.check_prefetch_progress(handle)
+                    cache.evict(EvictParams(num_tokens=KV))
+                    assert self._device_prefix(cache, req) == 2
+                    cache._all_reduce_attn_groups = lambda value, op: None
+                    cache.check_hicache_events()
+                    assert owned.is_ready(handle)
+                    cache.linker.release_request(handle)
+                else:
+                    assert not owned.loads and owned.ledger_tokens() == 0
+                    assert owned.counters["dropped_read_failed"] == 1
+                    assert cache.check_prefetch_progress(handle)
+                    adder, _ = self._admission_pass(cache, allocator, [req])
+                    assert adder.can_run_list == [req] and req.prefix_len == 2
+                    assert adder.log_input_tokens == 5
+                    cache.unlock(req.lock)
+                # The prefix lock is gone with the load.
+                assert self._free(allocator) == KV - 2
+                cache.evict(EvictParams(num_tokens=KV))
+                assert self._free(allocator) == KV
+                self._assert_balanced(cache, allocator)
+                cache.sanity_check()
+
+    def test_abort_frees_only_after_the_writer_stopped(self):
+        for stage in ("queued", "running", "ready"):
+            with self.subTest(stage=stage):
+                cache, backend, allocator = self._fixture()
+                owned = cache.linker.owned
+                req = self._request("a")
+                handle = req.cache_request_handle
+                self._enqueue(cache, req)
+                self._load_admission(cache, [req])
+                future = backend.futures[0]
+                if stage == "running":
+                    assert future.set_running_or_notify_cancel()
+                elif stage == "ready":
+                    future.set_result(True)
+                    cache.check_hicache_events()
+                cache.finish(handle, CacheRequestOutcome.ABORT)
+                # The reservation goes at once.
+                assert owned.ledger_tokens() == 0
+                if stage == "ready":
+                    assert self._free(allocator) == KV and not owned.loads
+                    assert owned.counters["released_ready_tokens"] == 6
+                else:
+                    # Slots stay until the reduce says every rank stopped writing.
+                    assert self._free(allocator) == KV - 6
+                    assert cache.linker.reads_in_flight()
+                    if stage == "running":
+                        cache.check_hicache_events()
+                        assert self._free(allocator) == KV - 6
+                        future.set_result(True)
+                    else:
+                        assert future.cancelled()
+                    cache.check_hicache_events()
+                assert self._free(allocator) == KV and not owned.loads
+                assert not cache.linker.reads_in_flight()
+                assert not owned.arrival and not owned.plain and not owned.waiting
+                assert owned.counters["lost_tokens"] == 0
+                self._assert_balanced(cache, allocator)
+                cache.sanity_check()
+
+    def test_read_timeout_cancels_and_frees_when_the_read_ends(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_READ_TIMEOUT_S=0.0
+        )
+        owned = cache.linker.owned
+        req = self._request("a")
+        handle = req.cache_request_handle
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        assert backend.futures[0].set_running_or_notify_cancel()
+        cache.check_hicache_events()
+        load = owned.loads[handle]
+        assert load.discard and load.stop_reason == "read_timeout"
+        assert self._free(allocator) == KV - 6 and owned.ledger_tokens() == 0
+        # A late success is not used: the timeout verdict was agreed first.
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        assert not owned.loads and self._free(allocator) == KV
+        assert owned.counters["dropped_read_timeout"] == 1
+        assert cache.check_prefetch_progress(handle)
+        # It is not sent back to load admission.
+        self._load_admission(cache, [req])
+        assert backend.prefetch.call_count == 1
+
+    def test_refused_submission_frees_and_computes(self):
+        cache, backend, allocator = self._fixture()
+        backend.prefetch = MagicMock(return_value=None)
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        owned = cache.linker.owned
+        assert not owned.loads and self._free(allocator) == KV
+        assert owned.counters["dropped_submit_refused"] == 1
+        assert cache.check_prefetch_progress(req.cache_request_handle)
+        self._assert_balanced(cache, allocator)
+
+    def test_reset_frees_every_load(self):
+        cache, backend, allocator = self._fixture()
+        a, b = self._request("a"), self._request("b", start=400)
+        self._enqueue(cache, a, b)
+        self._load_admission(cache, [a, b])
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        backend.futures[1].set_result(False)
+        cache.linker.reset()
+        owned = cache.linker.owned
+        assert not owned.loads and not owned.arrival and owned.ledger_tokens() == 0
+        assert self._free(allocator) == KV
+        self._assert_balanced(cache, allocator)
+
+    # ---- the device/store split ----
+
+    def test_split_is_taken_at_load_admission_and_the_prefix_is_locked(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        other = self._request("o")
+        self._publish_prefix(cache, backend, allocator, req, 2, 4)
+        self._enqueue(cache, req)
+        # Evicted between arrival and load admission: the read covers it.
+        cache.evict(EvictParams(num_tokens=2))
+        assert self._device_prefix(cache, req) == 2
+        self._load_admission(cache, [req])
+        load = owned.loads[req.cache_request_handle]
+        assert (load.start, load.end) == (2, 6)
+        assert len(backend.lookup.call_args.args[1][0].keys) == 2
+        # From here the device prefix cannot go.
+        cache.evict(EvictParams(num_tokens=KV))
+        assert self._device_prefix(cache, req) == 2
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        adder, _ = self._admission_pass(cache, allocator, [req])
+        assert adder.can_run_list == [req]
+        assert (req.prefix_len, req.kv.cache_protected_len) == (6, 2)
+        assert (req.storage_hit_length, req.storage_hit_start) == (4, 2)
+        assert adder.log_device_hit_tokens == 2 and adder.log_storage_hit_tokens == 4
+        prefix = self._run_and_publish(cache, req)
+        assert self._device_prefix(cache, other) == 6
+        assert len(prefix) == 6
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
+
+    def test_device_prefix_that_grew_during_the_read_trims_the_load(self):
+        for grown, swa in ((2, False), (4, True), (6, False)):
+            with self.subTest(grown=grown, swa=swa):
+                cache, backend, allocator = self._fixture(swa=swa)
+                owned = cache.linker.owned
+                req = self._request("a")
+                handle = req.cache_request_handle
+                self._enqueue(cache, req)
+                self._load_admission(cache, [req])
+                slots = backend.prefetch.call_args.args[0][0].device_indices
+                backend.futures[0].set_result(True)
+                # Another request publishes the head of the same prompt.
+                self._publish_prefix(cache, backend, allocator, req, grown)
+                cache.check_hicache_events()
+                req.init_next_round_input(cache)
+                assert req.prefix_len == grown
+                tail = owned.adopt(req)
+                if grown == 6:
+                    # Nothing left to take: dropped, nothing to compute either.
+                    assert tail is None and not owned.loads
+                    assert owned.counters["superseded_tokens"] == 6
+                    assert cache.check_prefetch_progress(handle)
+                    assert self._free(allocator) == KV - 6
+                else:
+                    assert tail == 6 and req.prefix_len == 6
+                    assert owned.counters["superseded_tokens"] == grown
+                    kept = cache.linker.private_load_indices[req.rid]
+                    assert torch.equal(kept, slots[grown:])
+                    assert torch.equal(
+                        cache.prefix_device_indices(req)[grown:], slots[grown:]
+                    )
+                    assert self._free(allocator) == KV - grown - (6 - grown)
+                    if swa:
+                        assert allocator.swa_attn_allocator.available_size() == KV - 4
+                    owned.unadopt(req)
+                    cache.linker.release_request(handle)
+                assert owned.counters["lost_tokens"] == 0
+                self._assert_balanced(cache, allocator)
+
+    def test_plain_request_that_loses_its_prefix_goes_back_to_load_admission(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        handle = req.cache_request_handle
+        self._publish_prefix(cache, backend, allocator, req, 2, 4, 6)
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        # Whole prompt on the device: no lookup, no read.
+        assert owned.plain[handle] == 6 and not backend.lookup.called
+        assert cache.check_prefetch_progress(handle)
+        cache.evict(EvictParams(num_tokens=4))
+        adder, results = self._admission_pass(cache, allocator, [req])
+        assert not adder.can_run_list and not results
+        assert not cache.check_prefetch_progress(handle)
+        assert owned.counters["plain_prefix_shrunk_tokens"] == 4
+        self._load_admission(cache, [req])
+        load = owned.loads[handle]
+        assert (load.start, load.end) == (2, 6)
+
+    def test_lookup_is_repeated_only_when_the_prefix_shrank_below_it(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 10)
+        req = self._request("a")
+        self._publish_prefix(cache, backend, allocator, req, 2)
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        self._load_admission(cache, [req])
+        assert backend.lookup.call_count == 1
+        assert owned.lookups[req.cache_request_handle].start == 2
+        # The device prefix grows: the memo is reused, the split moves.
+        self._publish_prefix(cache, backend, allocator, req, 4)
+        allocator.free(held)
+        self._load_admission(cache, [req])
+        assert backend.lookup.call_count == 1
+        load = owned.loads[req.cache_request_handle]
+        assert (load.start, load.end) == (4, 6)
+        assert len(backend.prefetch.call_args.args[0][0].keys) == 1
+
+    def test_lookups_per_pass_are_bounded(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS=1
+        )
+        owned = cache.linker.owned
+        a, b = self._request("a"), self._request("b", start=400)
+        self._enqueue(cache, a, b)
+        self._load_admission(cache, [a, b])
+        assert [h.rid for h in owned.loads] == ["a"]
+        assert not cache.check_prefetch_progress(b.cache_request_handle)
+        assert owned.waiting_reason([b]) == "lookup_pending"
+        self._load_admission(cache, [a, b])
+        assert [h.rid for h in owned.loads] == ["a", "b"]
+
+    # ---- prefill admission ----
+
+    def test_holders_go_first_and_others_are_priced_against_the_ledger(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        holder = self._request("holder")
+        plain = self._request("plain", 15, start=400)
+        backend.lookup.side_effect = lambda rid, transfers: (
+            [] if rid == "plain" else list(range(1, len(transfers[0].keys) + 1))
+        )
+        self._enqueue(cache, plain, holder)
+        self._load_admission(cache, [plain, holder])
+        assert owned.plain[plain.cache_request_handle] == 0
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        assert owned.ready_first([plain, holder]) == [holder, plain]
+        # 20 free: the plain request (15 + 1 + pages) fits only by taking the
+        # holder's reserved tail, so it is refused; the holder is not.
+        held = allocator.alloc(KV - 6 - 20)
+        adder, results = self._admission_pass(cache, allocator, [plain, holder])
+        assert adder.can_run_list == [holder]
+        assert results["plain"] == AddReqResult.NO_TOKEN
+        assert owned.counters["loads_adopted"] == 1
+        cache.unlock(holder.lock)
+        allocator.free(held)
+
+    def test_ready_request_refused_for_compute_budget_keeps_its_load(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        handle = req.cache_request_handle
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        req.init_next_round_input(cache)
+        assert owned.adopt(req) == 6 and req.prefix_len == 6
+        owned.unadopt(req)
+        assert req.prefix_len == 0 and not cache.linker.private_load_indices
+        assert owned.is_ready(handle) and owned.ledger_tokens() == 6
+        assert self._free(allocator) == KV - 6
+        assert owned.counters["ready_not_admitted"] == 1
+        adder, _ = self._admission_pass(cache, allocator, [req])
+        assert adder.can_run_list == [req]
+        cache.unlock(req.lock)
+
+    def test_requeued_attempt_is_evaluated_afresh(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        retry = self._request("a", attempt=1)
+        self._enqueue(cache, retry)
+        # The old attempt's read is discarded, the new one waits its turn.
+        assert owned.loads[req.cache_request_handle].discard
+        assert backend.futures[0].cancelled()
+        cache.check_hicache_events()
+        assert not owned.loads and self._free(allocator) == KV
+        self._load_admission(cache, [retry])
+        assert list(owned.loads) == [retry.cache_request_handle]
+
+    # ---- scheduler hooks and counters ----
+
+    def test_load_admission_reads_ahead_for_bootstrapping_requests(self):
+        cache, backend, allocator = self._fixture()
+        waiting, booting = self._request("w"), self._request("b", start=400)
+        self._enqueue(cache, waiting, booting)
+        self._load_admission(cache, [waiting], bootstrap=[booting])
+        assert [h.rid for h in cache.linker.owned.loads] == ["w", "b"]
+
+    def test_pass_fill_counters_and_state_line(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        owned.note_pass(8192, "loading")
+        owned.note_pass(3000, "loading")
+        owned.note_pass(100, None)
+        owned.note_pass(7999, "adder_memory")
+        counters = owned.counters
+        assert counters["passes"] == 4 and counters["passes_full"] == 1
+        assert counters["pass_tokens"] == 8192 + 3000 + 100 + 7999
+        assert counters["underfill_loading"] == 1
+        assert counters["underfill_queue_empty"] == 1
+        assert counters["underfill_adder_memory"] == 1
+        assert counters["pass_tokens_ge_8000"] == 1
+        assert counters["pass_tokens_ge_2000"] == 1
+        state = owned.state()
+        assert state["ledger_tokens"] == 0 and state["loading"] == 0
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.owned_load", "INFO"
+        ) as logs:
+            owned.log_interval_s = 0.0
+            cache.check_hicache_events()
+        assert "Linker owned state:" in logs.output[0]
+
+
+def test_owned_is_a_valid_load_mode_and_prefetch_layer_wise_are_untouched():
+    assert parse_linker_load_options({"load_mode": "owned"})[0] == "owned"
+    for mode in ("prefetch", "layer_wise"):
+        assert parse_linker_load_options({"load_mode": mode})[0] == mode
+    try:
+        parse_linker_load_options({"load_mode": "held"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown load mode was accepted")
+
+
+class TestMooncakeOwnedRead(CustomTestCase):
+    """The Mooncake linker reads an owned load on its load thread, outside any
+    forward, like a prefetch; layer_wise still refuses the call."""
+
+    def test_owned_read_lands_on_the_load_thread(self):
+        def read(keys, pointers, sizes):
+            assert threading.current_thread() is linker.load_thread
+            for layer, (pointer, size) in enumerate(zip(pointers[0], sizes[0])):
+                ctypes.memset(pointer, layer + 1, size)
+            return [sum(sizes[0])]
+
+        helper = linker_tests.TestMooncakePrefetch
+        linker, buffers = helper._linker(self, read)
+        linker.load_mode = "owned"
+        assert helper._prefetch(self, linker).result(timeout=5)
+        assert buffers[1][4:6].tolist() == [[2, 2], [2, 2]]
+        linker.load_mode = "layer_wise"
+        assert helper._prefetch(self, linker) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

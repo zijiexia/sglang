@@ -1600,7 +1600,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def claim_kv_row(self, req: Req) -> bool:
         if (
             self.linker is not None
-            and self.linker.load_mode == "prefetch"
+            and self.linker.load_mode in ("prefetch", "owned")
             and req.finished()
         ):
             self.linker.release_request(req.cache_request_handle)
@@ -3137,6 +3137,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         if self.linker is not None and self.linker.load_mode == "prefetch":
             return self.linker.check_prefetch_progress(request)
+        if self.linker is not None and self.linker.owned is not None:
+            return self.linker.owned.admissible(request)
         if self._is_pp_ticketed(request):
             return self._check_pp_prefetch_progress(request)
 

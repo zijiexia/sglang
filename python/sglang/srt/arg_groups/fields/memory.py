@@ -284,7 +284,7 @@ class Memory(msgspec.Struct):
         Arg(
             help=(
                 "JSON configuration for the selected linker backend. Common "
-                "options include load_mode (layer_wise or prefetch) and "
+                "options include load_mode (layer_wise, prefetch or owned) and "
                 "prefetch_policy (best_effort, wait_complete, or timeout). "
                 "Defaults are layer_wise and timeout. Built-in "
                 "backends accept storage options directly. The dynamic backend "
