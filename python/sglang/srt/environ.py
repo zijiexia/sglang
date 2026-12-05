@@ -1027,11 +1027,13 @@ class Envs:
     # it instead of reading KV that would be evicted. 0 disables; when set it
     # replaces the hold ratio.
     SGLANG_LINKER_PREFETCH_RESERVE_RATIO = EnvFloat(0.0)
-    # Longest a queued request waits for reserved room, and longest a restored
-    # prefix stays held for a request that is not admitted. After it the
-    # request gets one read past the budget if the pool has room, else it is
-    # admitted without a prefetch; the held prefix becomes plain cache.
+    # Longest a queued request waits for reserved room. After it the request
+    # gets one read past the budget if the pool has room, else it is admitted
+    # without a prefetch.
     SGLANG_LINKER_PREFETCH_RESERVE_WAIT_S = EnvFloat(30.0)
+    # Longest a restored prefix stays held for a request that is not admitted;
+    # after it the prefix is plain cache and its share of the budget is free.
+    SGLANG_LINKER_PREFETCH_RESERVE_HOLD_S = EnvFloat(10.0)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

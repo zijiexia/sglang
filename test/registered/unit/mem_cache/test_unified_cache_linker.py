@@ -1243,28 +1243,44 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         allocator.free(running)
         # A hold whose owner is not admitted in time becomes plain cache: it
         # frees its share of the budget and is still there while not evicted.
+        # A request whose wait ends in the same pass is served from that room
+        # like any other, not sent to compute.
+        fourth = reqs[3]
+        self._enqueue(cache, fourth)
+        late = fourth.cache_request_handle
+        assert late in linker.reserve_waiting and linker.reserved_tokens() == 12
         held = first.cache_request_handle
         assert held in linker.held_prefetches
-        linker.hold_since[held] -= 10.0
+        assert linker.prefetch_reserve_hold_s == 10.0
+        linker.hold_since[held] -= 9.0
+        linker.issue_deferred_prefetches([])
+        assert held in linker.held_prefetches
+        linker.hold_since[held] -= 2.0
+        linker.reserve_waiting[late].since -= 10.0
         linker.issue_deferred_prefetches([])
         assert held not in linker.held_prefetches and not linker.hold_since
         assert value(events, outcome="hold_expired") == 1
         assert value(metrics.linker_prefetch_holds, outcome="expired") == 1
-        assert linker.reserved_tokens() == 6
+        assert late in linker.prefetches and late not in linker.reserve_expired
+        assert value(events, outcome="fallback_expired") == 1
+        assert value(events, outcome="fallback_overbudget") == 0
+        assert linker.reserved_tokens() == 12
         assert self._admit(cache, first) == 6
+        self._land(cache, backend)
+        assert self._admit(cache, fourth) == 6
         # The expiry check runs once per reserve_expiry_period passes.
         linker.reserve_expiry_period = 4
         linker.reserve_expiry_tick = 0
-        fourth = reqs[3]
-        occupied = allocator.alloc(allocator.available_size())
-        self._enqueue(cache, fourth)
-        linker.reserve_waiting[fourth.cache_request_handle].since -= 10.0
+        fifth = self._request("fifth", start=51)
+        self._enqueue(cache, fifth)
+        self._land(cache, backend)
+        linker.hold_since[fifth.cache_request_handle] -= 100.0
         for _ in range(3):
             linker.issue_deferred_prefetches([])
-        assert fourth.cache_request_handle in linker.reserve_waiting
+        assert fifth.cache_request_handle in linker.held_prefetches
         linker.issue_deferred_prefetches([])
-        assert fourth.cache_request_handle not in linker.reserve_waiting
-        allocator.free(occupied)
+        assert fifth.cache_request_handle not in linker.held_prefetches
+        self._assert_balanced(cache, allocator)
 
     def test_reserved_prefix_is_not_evicted_for_another_prefetch(self):
         for ratio, survives in ((0.5, True), (0.0, False)):
