@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """A MiniMax-M3 decode layer's attention front as one GEMM launch.
 
-``SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE=1``: when the layer's input norm already
+``SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE=exact|f32``: when the layer's input norm already
 wrote the MXFP8 rows (``SGLANG_MINIMAX_M3_DEP_NORM_MXFP8`` or
 ``SGLANG_MINIMAX_M3_NORM_MXFP8``), the fused QKV + index projection runs as a
 GEMM whose epilogue norms and rotates the heads, writes the FP8 queries and
 stores K, V and index-K into the NVFP4 cache. It replaces the plain GEMM, the
 grouped head norm + RoPE kernel and the cache store (or their merge,
 ``SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE``, which stays the path of the batches
-this declines) and leaves their bytes. Decode and target-verify, 1-128 rows.
+this declines). Decode and target-verify, 1-128 rows.
+
+``exact`` leaves the bytes of that chain: the epilogue first rounds the
+projection to BF16, as the plain GEMM stores it. ``f32`` norms and quantizes
+the f32 accumulator directly: the same formats and quantizers, inputs that
+skip that rounding, so a small share of the stored codes differ by one step.
+It is the faster one.
 
 ``SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE=1`` also runs the unfused chain
 on eager calls (scratch cache rows) and logs the byte agreement.
@@ -29,8 +35,20 @@ _compare_calls = 0
 _state: dict = {}  # per attention module: what does not change between batches
 
 
+def fused_mode():
+    """None (off), "exact" or "f32"."""
+    value = (envs.SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE.get() or "off").strip().lower()
+    if value in ("off", "0", "false", ""):
+        return None
+    if value in ("exact", "f32"):
+        return value
+    raise ValueError(
+        f"SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE={value!r}: expected off, exact or f32"
+    )
+
+
 def enabled() -> bool:
-    return envs.SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE.get()
+    return fused_mode() is not None
 
 
 def _decline(why: str):
@@ -77,7 +95,7 @@ def _setup(attn, pool):
     if any(n.weight.dtype != torch.bfloat16 for n in norms):
         return "head norm weights are not BF16"
     try:
-        kernel.precompile(nq, nkv, niq)
+        kernel.precompile(nq, nkv, niq, f32=fused_mode() == "f32")
     except Exception as e:  # noqa: BLE001 - any build failure declines
         return f"kernel build failed: {e!r}"
     return dict(
@@ -153,6 +171,7 @@ def try_run(attn, x, positions, forward_batch):
         fp8_idx_q=fp8_idx_q,
         indices=slots,
         global_scale=state["global_scale"],
+        f32=fused_mode() == "f32",
         **geometry,
         **state["caches"],
     )
@@ -206,7 +225,8 @@ def _log_compare(attn, x, positions, fp8_q, fp8_idx_q, slots, state) -> None:
             g, w = got[page, row], want[0, :rows]
         parts.append(f"{name}={same(g, w):.6f}")
     logger.info(
-        "m3_qkv_fused compare layer=%s rows=%d bytes same: %s",
+        "m3_qkv_fused compare mode=%s layer=%s rows=%d bytes same: %s",
+        fused_mode(),
         layer_id,
         rows,
         " ".join(parts),

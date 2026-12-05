@@ -359,9 +359,109 @@ def _put_nvfp4(v0, v1, v2, v3, lane, global_scale, OUT, r):
             OUT[_PAYLOAD + block, r] = byte.to(Uint8)
 
 
+# ---------------------------------------------------------------------------
+# The f32 epilogue: a drain thread finishes its own row from the f32
+# accumulator, without the BF16 round trip of the projection. Not the bytes of
+# the unfused chain (the inputs of the norm and of the quantizers are more
+# precise), same output formats. Kept short on purpose: this code runs once per
+# thread and cold.
+# ---------------------------------------------------------------------------
+
+
+@dsl_user_op
+def _amax(acc, x, *, loc=None, ip=None) -> Float32:
+    text = "{ .reg .f32 a; abs.f32 a, $2; max.f32 $0, $1, a; }"
+    return _f32_asm(text, acc, x, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _e2m1x8(vals: cute.Tensor, offset: int, *, loc=None, ip=None) -> Uint32:
+    """Eight scaled values as four payload bytes; the first of each pair is the
+    low nibble."""
+    out = llvm.inline_asm(
+        T.i32(),
+        [vals[offset + i].ir_value(loc=loc, ip=ip) for i in range(8)],
+        "{\n\t"
+        ".reg .b8 x0, x1, x2, x3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 x0, $2, $1;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 x1, $4, $3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 x2, $6, $5;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 x3, $8, $7;\n\t"
+        "mov.b32 $0, {x0, x1, x2, x3};\n\t"
+        "}\n",
+        "=r,f,f,f,f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+    )
+    return Uint32(out)
+
+
+def _norm_rope_f32(v, W1, cs, eps):
+    """Gemma RMSNorm and NeoX RoPE (elements 0-63) of the f32 head row ``v`` in
+    place. ``W1``: the head type's 1 + weight as f32 in shared memory; ``cs``:
+    the row's cos x 32 | sin x 32."""
+    ss = [Float32(0.0)] * 4
+    for i in range(HEAD_DIM):
+        ss[i % 4] = ss[i % 4] + v[i] * v[i]
+    t = ((ss[0] + ss[1]) + (ss[2] + ss[3])) * Float32(1.0 / HEAD_DIM) + eps
+    inv_rms = _rsqrt(t)
+    for i in range(HEAD_DIM):
+        v[i] = v[i] * inv_rms * W1[i]
+    for i in range(32):
+        x, y = v[i], v[i + 32]
+        v[i] = x * cs[i] - y * cs[i + 32]
+        v[i + 32] = y * cs[i] + x * cs[i + 32]
+
+
+@cute.jit
+def _emit_e4m3(v, dst, live):
+    """The f32 head row as E4M3, 64 bytes at a time."""
+    halves = cute.make_tensor(v.iterator, cute.make_layout((64, 2)))
+    for h in cutlass.range_constexpr(2):
+        q = halves[None, h].load().to(cutlass.Float8E4M3FN).bitcast(Uint32)
+        if live:
+            cute.arch.store(
+                cute.recast_ptr(dst + 64 * h, dtype=Uint32), q, **_NO_L1_ALLOC
+            )
+
+
+def _nvfp4_row(v, global_scale):
+    """``nvfp4_store_kv_index``'s quantizer on the f32 head row ``v``, scaled
+    in place: the 16 payload words and 8 block scales."""
+    words = cute.make_rmem_tensor(16, Uint32)
+    scales = cute.make_rmem_tensor(8, Uint8)
+    rcp_gs = _rcp(global_scale)
+    rcp_6 = _rcp(Float32(6.0))
+    for b in range(8):
+        amax = Float32(0.0)
+        for i in range(16 * b, 16 * b + 16):
+            amax = _amax(amax, v[i])
+        byte, sf = _e4m3(_mul(rcp_gs, _mul(amax, rcp_6)))
+        scales[b] = byte.to(Uint8)
+        # a block whose scale underflows to zero stores zeros
+        osc = _mask_f32(_rcp(_mul(sf, global_scale)), cutlass.min(byte & 127, 1))
+        for i in range(16 * b, 16 * b + 16):
+            v[i] = v[i] * osc
+        words[2 * b] = _e2m1x8(v, 16 * b)
+        words[2 * b + 1] = _e2m1x8(v, 16 * b + 8)
+    return words, scales
+
+
+@cute.jit
+def _emit_nvfp4(v, global_scale, payload, scale, live):
+    words, scales = _nvfp4_row(v, global_scale)
+    halves = cute.make_tensor(words.iterator, cute.make_layout((8, 2)))
+    if live:
+        dst = cute.recast_ptr(payload, dtype=Uint32)
+        cute.arch.store(dst, halves[None, 0].load(), **_NO_L1_ALLOC)
+        cute.arch.store(dst + 8, halves[None, 1].load(), **_NO_L1_ALLOC)
+        cute.arch.store(scale, scales.load(), **_NO_L1_ALLOC)
+
+
 class QkvFusedEpilogueKernel:
     """``nq`` / ``nkv`` / ``niq`` query, KV and index-query heads on this rank
-    (one index-K head). ``raw``: also write the BF16 projection (tests)."""
+    (one index-K head). ``f32``: the epilogue works on the f32 accumulator
+    (see the module docstring). ``raw``: also write the BF16 projection (tests)."""
 
     def __init__(
         self,
@@ -371,8 +471,10 @@ class QkvFusedEpilogueKernel:
         small_m: bool = False,
         use_pdl: bool = True,
         raw: bool = False,
+        f32: bool = False,
     ) -> None:
         self.nq, self.nkv, self.niq = nq, nkv, niq
+        self.f32 = f32
         self.k_start = nq
         self.v_start = nq + nkv
         self.iq_start = nq + 2 * nkv
@@ -391,7 +493,7 @@ class QkvFusedEpilogueKernel:
         smem_bytes = cutlass.memory.SmemAllocator.capacity_in_bytes()
         if small_m:
             # less the spare A stage, the norm weights, barriers and alignment
-            smem_bytes -= (BM - self.a_rows) * BK + 2048
+            smem_bytes -= (BM - self.a_rows) * BK + 2048 + (2048 if f32 else 0)
         self.num_stages = smem_bytes // self.stage_size
 
     @cute.jit
@@ -536,6 +638,13 @@ class QkvFusedEpilogueKernel:
         sW = smem.allocate_tensor(
             BFloat16, cute.make_layout((8, 16, 4)), byte_alignment=16
         )
+        # f32 epilogue: 1 + weight as f32 (a tensor in either mode: the DSL
+        # does not carry None through its runtime branches)
+        sW1 = sW
+        if cutlass.const_expr(self.f32):
+            sW1 = smem.allocate_tensor(
+                Float32, cute.make_layout((HEAD_DIM, 4)), byte_alignment=16
+            )
         tma_full = smem.allocate_array(Int64, num_stages)
         tma_empty = smem.allocate_array(Int64, num_stages)
         tmem_full = smem.allocate_array(Int64, 1)
@@ -570,6 +679,10 @@ class QkvFusedEpilogueKernel:
                         cute.zipped_divide(Wt, (8,))[None, t % 16],
                         sW[None, t % 16, i],
                     )
+                    if cutlass.const_expr(self.f32):
+                        for e in cutlass.range_constexpr(8):
+                            at = 8 * (t % 16) + e
+                            sW1[at, i] = Wt[at].to(Float32) + Float32(1.0)
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
@@ -707,127 +820,179 @@ class QkvFusedEpilogueKernel:
             acc.store(_tcgen05.ld(warp_id * 32, 0, "32x32b", HEAD_DIM))
             _tcgen05.wait_ld()
             _tcgen05.fence_before_thread_sync()
-            v = cute.make_tensor(acc.iterator, cute.make_layout(HEAD_DIM))
-            rows32 = cute.make_tensor(
-                cute.recast_ptr(sA.iterator, dtype=Uint32),
-                cute.make_layout((HEAD_DIM // 2, BM)),
-            )
-            for j in cutlass.range_constexpr(HEAD_DIM // 2):
-                rows32[j, tid] = _pack(v[2 * j], v[2 * j + 1])
-            CS = cute.make_tensor(
-                cute.recast_ptr(sA.iterator, dtype=Float32) + BM * HEAD_DIM // 2,
-                cute.make_layout((64, BM)),
-            )
-            for i in cutlass.range_constexpr(64):
-                CS[i, tid] = cs[i]
-            if cutlass.const_expr(self.raw):
-                halves = cute.make_tensor(acc.iterator, cute.make_layout((64, 2)))
-                for h in cutlass.range_constexpr(2):
-                    x = halves[None, h].load().to(BFloat16)
-                    if tid < M:
-                        dst = RAW[tid, None].iterator + (HEAD_DIM * head + 64 * h)
-                        cute.arch.store(dst, x, **_NO_L1_ALLOC)
-            cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
-
-            # Rows: warp w takes rows w, w + 4, ... below M.
-            R = cute.make_tensor(
-                cute.recast_ptr(sA.iterator, dtype=Uint16),
-                cute.make_layout((HEAD_DIM, BM)),
-            )
-            W16 = cute.recast_tensor(
-                cute.make_tensor(sW.iterator, cute.make_layout((HEAD_DIM, 4))), Uint16
-            )
-            # a row's output overwrites the row: a warp has read it by then
-            OUT = cute.make_tensor(
-                cute.recast_ptr(sA.iterator, dtype=Uint8),
-                cute.make_layout((2 * HEAD_DIM, BM)),
-            )
-            lane = tid % 32
-            global_scale = GS[0]
-            num_rows = (M - warp_id + 3) // 4
-
-            if head < self.k_start or (head >= self.iq_start and head < self.ik_start):
-                # Q and index-Q: norm, RoPE, E4M3
-                wt = 0
-                if head >= self.iq_start:
-                    wt = 2
-                w0, w1, w2, w3 = _load4(W16, wt, lane)
-                for it in cutlass.range(num_rows, unroll=1):
-                    r = warp_id + 4 * it
-                    o0, o1, o2, o3 = _norm_rope4(
-                        _load4(R, r, lane),
-                        (w0, w1, w2, w3),
-                        CS[lane, r],
-                        CS[lane + 32, r],
-                        eps,
-                    )
-                    _put_fp8((o0, o1, o2, o3), OUT, r, lane)
-            elif head < self.v_start or head >= self.ik_start:
-                # K and index-K: norm, RoPE, NVFP4 into the head's cache row
-                wt = 1
-                if head >= self.ik_start:
-                    wt = 3
-                w0, w1, w2, w3 = _load4(W16, wt, lane)
-                for it in cutlass.range(num_rows, unroll=1):
-                    r = warp_id + 4 * it
-                    o0, o1, o2, o3 = _norm_rope4(
-                        _load4(R, r, lane),
-                        (w0, w1, w2, w3),
-                        CS[lane, r],
-                        CS[lane + 32, r],
-                        eps,
-                    )
-                    _put_nvfp4(o0, o1, o2, o3, lane, global_scale, OUT, r)
+            if cutlass.const_expr(self.f32):
+                # f32 epilogue: this thread finishes its row from the accumulator
+                v = cute.make_tensor(acc.iterator, cute.make_layout(HEAD_DIM))
+                live = tid < M
+                page = own_slot // PAGE_SIZE
+                row = own_slot % PAGE_SIZE
+                global_scale = GS[0]
+                if cutlass.const_expr(self.raw):
+                    halves = cute.make_tensor(acc.iterator, cute.make_layout((64, 2)))
+                    for h in cutlass.range_constexpr(2):
+                        x = halves[None, h].load().to(BFloat16)
+                        if live:
+                            dst = RAW[own, None].iterator + (HEAD_DIM * head + 64 * h)
+                            cute.arch.store(dst, x, **_NO_L1_ALLOC)
+                if head < self.k_start:
+                    _norm_rope_f32(v, sW1[None, 0], cs, eps)
+                    _emit_e4m3(v, QFP8[own, None].iterator + HEAD_DIM * head, live)
+                elif head < self.v_start:
+                    _norm_rope_f32(v, sW1[None, 1], cs, eps)
+                    at = (head - self.k_start) * PAGE_SIZE + row
+                    _emit_nvfp4(
+                        v, global_scale,
+                        KP[page, None].iterator + at * _PAYLOAD,
+                        KS[page, None].iterator + at * _SCALE,
+                        live,
+                    )  # fmt: skip
+                elif head < self.iq_start:
+                    at = (head - self.v_start) * PAGE_SIZE + row
+                    _emit_nvfp4(
+                        v, global_scale,
+                        VP[page, None].iterator + at * _PAYLOAD,
+                        VS[page, None].iterator + at * _SCALE,
+                        live,
+                    )  # fmt: skip
+                elif head < self.ik_start:
+                    _norm_rope_f32(v, sW1[None, 2], cs, eps)
+                    dst = IQFP8[own, None].iterator + HEAD_DIM * (head - self.iq_start)
+                    _emit_e4m3(v, dst, live)
+                else:
+                    _norm_rope_f32(v, sW1[None, 3], cs, eps)
+                    _emit_nvfp4(
+                        v, global_scale,
+                        IKP[page, None].iterator + row * _PAYLOAD,
+                        IKS[page, None].iterator + row * _SCALE,
+                        live,
+                    )  # fmt: skip
             else:
-                # V: NVFP4 of the projection as it is
-                for it in cutlass.range(num_rows, unroll=1):
-                    r = warp_id + 4 * it
-                    x0, x1, x2, x3 = _load4(R, r, lane)
-                    _put_nvfp4(x0, x1, x2, x3, lane, global_scale, OUT, r)
+                v = cute.make_tensor(acc.iterator, cute.make_layout(HEAD_DIM))
+                rows32 = cute.make_tensor(
+                    cute.recast_ptr(sA.iterator, dtype=Uint32),
+                    cute.make_layout((HEAD_DIM // 2, BM)),
+                )
+                for j in cutlass.range_constexpr(HEAD_DIM // 2):
+                    rows32[j, tid] = _pack(v[2 * j], v[2 * j + 1])
+                CS = cute.make_tensor(
+                    cute.recast_ptr(sA.iterator, dtype=Float32) + BM * HEAD_DIM // 2,
+                    cute.make_layout((64, BM)),
+                )
+                for i in cutlass.range_constexpr(64):
+                    CS[i, tid] = cs[i]
+                if cutlass.const_expr(self.raw):
+                    halves = cute.make_tensor(acc.iterator, cute.make_layout((64, 2)))
+                    for h in cutlass.range_constexpr(2):
+                        x = halves[None, h].load().to(BFloat16)
+                        if tid < M:
+                            dst = RAW[tid, None].iterator + (HEAD_DIM * head + 64 * h)
+                            cute.arch.store(dst, x, **_NO_L1_ALLOC)
+                cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
 
-            # Thread t writes row t's finished output with whole-line stores.
-            cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
-            OUT32 = cute.make_tensor(
-                cute.recast_ptr(sA.iterator, dtype=Uint32),
-                cute.make_layout((16, 4, BM)),
-            )
-            OUT_SF = cute.make_tensor(
-                cute.recast_ptr(sA.iterator, dtype=Uint8) + _PAYLOAD,
-                cute.make_layout((_SCALE, BM), stride=(1, 2 * HEAD_DIM)),
-            )
-            page = own_slot // PAGE_SIZE
-            row = own_slot % PAGE_SIZE
-            if tid < M:
+                # Rows: warp w takes rows w, w + 4, ... below M.
+                R = cute.make_tensor(
+                    cute.recast_ptr(sA.iterator, dtype=Uint16),
+                    cute.make_layout((HEAD_DIM, BM)),
+                )
+                W16 = cute.recast_tensor(
+                    cute.make_tensor(sW.iterator, cute.make_layout((HEAD_DIM, 4))),
+                    Uint16,
+                )
+                # a row's output overwrites the row: a warp has read it by then
+                OUT = cute.make_tensor(
+                    cute.recast_ptr(sA.iterator, dtype=Uint8),
+                    cute.make_layout((2 * HEAD_DIM, BM)),
+                )
+                lane = tid % 32
+                global_scale = GS[0]
+                num_rows = (M - warp_id + 3) // 4
+
                 if head < self.k_start or (
                     head >= self.iq_start and head < self.ik_start
                 ):
-                    dst = QFP8[tid, None].iterator + HEAD_DIM * head
+                    # Q and index-Q: norm, RoPE, E4M3
+                    wt = 0
                     if head >= self.iq_start:
-                        dst = IQFP8[tid, None].iterator + HEAD_DIM * (
-                            head - self.iq_start
+                        wt = 2
+                    w0, w1, w2, w3 = _load4(W16, wt, lane)
+                    for it in cutlass.range(num_rows, unroll=1):
+                        r = warp_id + 4 * it
+                        o0, o1, o2, o3 = _norm_rope4(
+                            _load4(R, r, lane),
+                            (w0, w1, w2, w3),
+                            CS[lane, r],
+                            CS[lane + 32, r],
+                            eps,
                         )
-                    dst32 = cute.recast_ptr(dst, dtype=Uint32)
-                    cute.arch.store(dst32, OUT32[None, 0, tid].load(), **_NO_L1_ALLOC)
-                    cute.arch.store(
-                        dst32 + 16, OUT32[None, 1, tid].load(), **_NO_L1_ALLOC
-                    )
+                        _put_fp8((o0, o1, o2, o3), OUT, r, lane)
+                elif head < self.v_start or head >= self.ik_start:
+                    # K and index-K: norm, RoPE, NVFP4 into the head's cache row
+                    wt = 1
+                    if head >= self.ik_start:
+                        wt = 3
+                    w0, w1, w2, w3 = _load4(W16, wt, lane)
+                    for it in cutlass.range(num_rows, unroll=1):
+                        r = warp_id + 4 * it
+                        o0, o1, o2, o3 = _norm_rope4(
+                            _load4(R, r, lane),
+                            (w0, w1, w2, w3),
+                            CS[lane, r],
+                            CS[lane + 32, r],
+                            eps,
+                        )
+                        _put_nvfp4(o0, o1, o2, o3, lane, global_scale, OUT, r)
                 else:
-                    payload = IKP[page, None].iterator + row * _PAYLOAD
-                    scale = IKS[page, None].iterator + row * _SCALE
-                    if head < self.v_start:
-                        at = (head - self.k_start) * PAGE_SIZE + row
-                        payload = KP[page, None].iterator + at * _PAYLOAD
-                        scale = KS[page, None].iterator + at * _SCALE
-                    elif head < self.iq_start:
-                        at = (head - self.v_start) * PAGE_SIZE + row
-                        payload = VP[page, None].iterator + at * _PAYLOAD
-                        scale = VS[page, None].iterator + at * _SCALE
-                    cute.arch.store(
-                        cute.recast_ptr(payload, dtype=Uint32),
-                        OUT32[None, 0, tid].load(),
-                        **_NO_L1_ALLOC,
-                    )
-                    cute.arch.store(scale, OUT_SF[None, tid].load(), **_NO_L1_ALLOC)
+                    # V: NVFP4 of the projection as it is
+                    for it in cutlass.range(num_rows, unroll=1):
+                        r = warp_id + 4 * it
+                        x0, x1, x2, x3 = _load4(R, r, lane)
+                        _put_nvfp4(x0, x1, x2, x3, lane, global_scale, OUT, r)
+
+                # Thread t writes row t's finished output with whole-line stores.
+                cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
+                OUT32 = cute.make_tensor(
+                    cute.recast_ptr(sA.iterator, dtype=Uint32),
+                    cute.make_layout((16, 4, BM)),
+                )
+                OUT_SF = cute.make_tensor(
+                    cute.recast_ptr(sA.iterator, dtype=Uint8) + _PAYLOAD,
+                    cute.make_layout((_SCALE, BM), stride=(1, 2 * HEAD_DIM)),
+                )
+                page = own_slot // PAGE_SIZE
+                row = own_slot % PAGE_SIZE
+                if tid < M:
+                    if head < self.k_start or (
+                        head >= self.iq_start and head < self.ik_start
+                    ):
+                        dst = QFP8[tid, None].iterator + HEAD_DIM * head
+                        if head >= self.iq_start:
+                            dst = IQFP8[tid, None].iterator + HEAD_DIM * (
+                                head - self.iq_start
+                            )
+                        dst32 = cute.recast_ptr(dst, dtype=Uint32)
+                        cute.arch.store(
+                            dst32, OUT32[None, 0, tid].load(), **_NO_L1_ALLOC
+                        )
+                        cute.arch.store(
+                            dst32 + 16, OUT32[None, 1, tid].load(), **_NO_L1_ALLOC
+                        )
+                    else:
+                        payload = IKP[page, None].iterator + row * _PAYLOAD
+                        scale = IKS[page, None].iterator + row * _SCALE
+                        if head < self.v_start:
+                            at = (head - self.k_start) * PAGE_SIZE + row
+                            payload = KP[page, None].iterator + at * _PAYLOAD
+                            scale = KS[page, None].iterator + at * _SCALE
+                        elif head < self.iq_start:
+                            at = (head - self.v_start) * PAGE_SIZE + row
+                            payload = VP[page, None].iterator + at * _PAYLOAD
+                            scale = VS[page, None].iterator + at * _SCALE
+                        cute.arch.store(
+                            cute.recast_ptr(payload, dtype=Uint32),
+                            OUT32[None, 0, tid].load(),
+                            **_NO_L1_ALLOC,
+                        )
+                        cute.arch.store(scale, OUT_SF[None, tid].load(), **_NO_L1_ALLOC)
 
             cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
             if warp_id == 0:
@@ -839,8 +1004,10 @@ def _fake(dtype, shape, stride, align=16):
 
 
 @functools.cache
-def _compiled(nq: int, nkv: int, niq: int, small_m: bool, use_pdl: bool, raw: bool):
-    kernel = QkvFusedEpilogueKernel(nq, nkv, niq, small_m, use_pdl, raw)
+def _compiled(
+    nq: int, nkv: int, niq: int, small_m: bool, use_pdl: bool, raw: bool, f32: bool
+):
+    kernel = QkvFusedEpilogueKernel(nq, nkv, niq, small_m, use_pdl, raw, f32)
     M, N, K, P = (cute.sym_int() for _ in range(4))
     row = lambda: cute.sym_int64(divisibility=16)  # noqa: E731
     page = lambda: cute.sym_int64(divisibility=32)  # noqa: E731
@@ -880,10 +1047,12 @@ def _compiled(nq: int, nkv: int, niq: int, small_m: bool, use_pdl: bool, raw: bo
     return cute.compile(kernel, *args, options="--enable-tvm-ffi")
 
 
-def precompile(nq: int, nkv: int, niq: int, use_pdl: bool = True) -> None:
+def precompile(
+    nq: int, nkv: int, niq: int, f32: bool = False, use_pdl: bool = True
+) -> None:
     """Build both tile configurations; raises when they cannot be."""
     for small_m in (False, True):
-        _compiled(nq, nkv, niq, small_m, use_pdl, False)
+        _compiled(nq, nkv, niq, small_m, use_pdl, False, f32)
 
 
 def _pages(buf: torch.Tensor, nbytes: int) -> torch.Tensor:
@@ -936,6 +1105,7 @@ def minimax_qkv_fused_epilogue(
     global_scale: torch.Tensor,
     use_pdl: bool = True,
     raw_out: torch.Tensor | None = None,
+    f32: bool = False,
 ) -> None:
     """Project 1-128 MXFP8 rows ``x`` (E4M3 ``[M, K]`` with 128x4-swizzled
     UE8M0 ``x_scales``) through the fused ``[Q | K | V | index-Q | index-K]``
@@ -948,7 +1118,10 @@ def minimax_qkv_fused_epilogue(
     ``cos_sin_cache`` the f32 ``[position, 64]`` RoPE table.
 
     The outputs are the bytes of the plain GEMM followed by
-    ``minimax_qknorm_rope_grouped_fp8`` and ``nvfp4_store_kv_index``.
+    ``minimax_qknorm_rope_grouped_fp8`` and ``nvfp4_store_kv_index``. With
+    ``f32`` the epilogue norms and quantizes the f32 accumulator instead of the
+    BF16-rounded projection: the same formats, values that differ from the
+    unfused chain's by that rounding.
     ``raw_out`` (tests): also the BF16 projection ``[M, N]``.
 
     Waits (PDL) for the previous launch before it reads ``x`` and releases the
@@ -962,7 +1135,7 @@ def minimax_qkv_fused_epilogue(
     assert positions.dtype == indices.dtype == torch.int64
     assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.shape[1] == 64
     raw = raw_out is not None
-    kernel = _compiled(nq, nkv, niq, M <= SMALL_M_ROWS, use_pdl, raw)
+    kernel = _compiled(nq, nkv, niq, M <= SMALL_M_ROWS, use_pdl, raw, f32)
     u8 = torch.uint8
     kernel(
         x.view(u8),

@@ -2615,9 +2615,13 @@ class Envs:
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE = EnvBool(False)
     # MiniMax-M3 decode at 1-128 rows, when the input norm wrote MXFP8 (the two flags
     # above it): the fused QKV + index projection runs as one GEMM whose epilogue does the
-    # head norms, RoPE, FP8 queries and the NVFP4 K / V / index-K store. Same bytes as the
-    # plain GEMM followed by the norm and store kernels.
-    SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvBool(False)
+    # head norms, RoPE, FP8 queries and the NVFP4 K / V / index-K store.
+    #   off   (default)
+    #   exact the bytes of the plain GEMM followed by the norm and store kernels: the
+    #         epilogue rounds the projection to BF16 first, as that GEMM stores it
+    #   f32   the epilogue works on the f32 accumulator. Same output formats, but not the
+    #         bytes of the unfused chain (its inputs skip that BF16 rounding); faster
+    SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
 

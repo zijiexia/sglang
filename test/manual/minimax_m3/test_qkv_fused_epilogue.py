@@ -132,7 +132,7 @@ def _stock(m, xq, xsf, positions, slots, gs: float):
     return raw, q8, iq8, pool
 
 
-def _fused(m, xq, xsf, positions, slots, gs: float):
+def _fused(m, xq, xsf, positions, slots, gs: float, f32: bool = False):
     from sglang.kernels.ops.attention.minimax_qkv_fused_epilogue import (
         cache_layout_ok,
         minimax_qkv_fused_epilogue,
@@ -152,7 +152,7 @@ def _fused(m, xq, xsf, positions, slots, gs: float):
         k_payload=k, k_scale=ks, v_payload=v, v_scale=vs,
         idx_k_payload=ik, idx_k_scale=iks, indices=slots,
         global_scale=torch.full((1,), gs, device="cuda"),
-        raw_out=raw,
+        raw_out=raw, f32=f32,
     )  # fmt: skip
     return raw, q8, iq8, pool
 
@@ -184,6 +184,74 @@ def test_matches_unfused_chain(model, rows: int, gs: float):
     for h in range(nkv):
         assert not bool((got[3].bufs[1][p, h, r] == 0xA5).all())
         assert not bool((got[3].bufs[3][p, h, r] == 0xA5).all())
+
+
+def _e4m3_rank(b: torch.Tensor) -> torch.Tensor:
+    """E4M3 bytes as integers ordered like their values: neighbours differ by 1."""
+    b = b.contiguous().view(torch.uint8).to(torch.int32)
+    mag = b & 127
+    return torch.where(b >= 128, -mag, mag)
+
+
+def _e2m1_rank(payload: torch.Tensor) -> torch.Tensor:
+    """NVFP4 payload bytes as two 4-bit codes each, ordered like their values."""
+    b = payload.contiguous().view(torch.uint8).to(torch.int32)
+    codes = torch.stack((b & 15, b >> 4), dim=-1)
+    mag = codes & 7
+    return torch.where(codes >= 8, -mag, mag)
+
+
+def _f32_stats(model, rows: int, gs: float):
+    """How far the f32 epilogue's outputs are from the unfused chain's."""
+    xq, xsf, positions, slots = _rows(rows, 100 * rows + model["nq"])
+    want = _stock(model, xq, xsf, positions, slots, gs)
+    got = _fused(model, xq, xsf, positions, slots, gs, f32=True)
+    torch.cuda.synchronize()
+    out = {"projection_diff": _diff(got[0], want[0])}
+    for name, i in (("q", 1), ("iq", 2)):
+        d = (_e4m3_rank(got[i]) - _e4m3_rank(want[i])).abs()
+        # how far a value moves beyond one E4M3 step of its size (1/8 of it);
+        # the normed heads have an RMS of about 1
+        g, w = got[i].float(), want[i].float()
+        excess = ((g - w).abs() - torch.maximum(g.abs(), w.abs()) / 8).max()
+        out[name] = ((d != 0).float().mean().item(), int(d.max()), excess.item())
+    p, r = slots // PAGE, slots % PAGE
+    for name, pay, sc in (("K", 0, 1), ("V", 2, 3), ("iK", 4, 5)):
+        gp, wp = got[3].bufs[pay][p, ..., r, :], want[3].bufs[pay][p, ..., r, :]
+        gsf, wsf = got[3].bufs[sc][p, ..., r, :], want[3].bufs[sc][p, ..., r, :]
+        ds = (_e4m3_rank(gsf) - _e4m3_rank(wsf)).abs()
+        # codes are comparable only inside blocks that kept their scale
+        keep = (ds == 0).repeat_interleave(8, dim=-1).unsqueeze(-1)
+        dc = (_e2m1_rank(gp) - _e2m1_rank(wp)).abs() * keep
+        out[name] = (
+            (ds != 0).float().mean().item(),
+            int(ds.max()),
+            ((dc != 0).sum() / keep.expand_as(dc).sum().clamp(min=1)).item(),
+            int(dc.max()),
+        )
+    # untouched cache bytes stay untouched
+    for g, w in ((got[3].main, want[3].main), (got[3].index, want[3].index)):
+        fill = w == 0xA5
+        assert bool((g[fill] == 0xA5).float().mean() > 0.99)
+    return out
+
+
+@pytest.mark.parametrize("rows", [8, 64, 96])
+def test_f32_epilogue_is_close(model, rows: int):
+    """The f32 epilogue skips the BF16 rounding of the projection: the same
+    projection, and a few percent of the output codes a quantization step away
+    from the unfused chain's (FP8 values near zero, where codes are dense, by
+    a few codes)."""
+    stats = _f32_stats(model, rows, 1.0)
+    print(f"\nf32 vs unfused nq={model['nq']} rows={rows}: {stats}")
+    assert stats["projection_diff"] == 0
+    for name in ("q", "iq"):
+        share, step, excess = stats[name]
+        assert share < 0.08 and excess < 0.02, (name, stats[name])
+    for name in ("K", "V", "iK"):
+        sf_share, sf_step, code_share, code_step = stats[name]
+        assert sf_step <= 1 and sf_share < 0.1, (name, stats[name])
+        assert code_step <= 1 and code_share < 0.03, (name, stats[name])
 
 
 if __name__ == "__main__":
