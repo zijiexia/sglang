@@ -27,6 +27,10 @@ import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.prefill_pass_fill import (
+    FULL_PASS_FRACTION,
+    UNDERFILL_REASONS,
+)
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
     FORWARD_OVERLAP_NONE,
@@ -882,6 +886,48 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Request latency
         # =================================================================
+        self.prefill_pass_new_tokens = Histogram(
+            name="sglang:prefill_pass_new_tokens",
+            documentation="New prompt tokens of each prefill forward pass on this "
+            "rank (the sum over its requests).",
+            labelnames=labels.keys(),
+            buckets=[
+                0,
+                1024,
+                2048,
+                3072,
+                4096,
+                5120,
+                6144,
+                7168,
+                7680,
+                8000,
+                8192,
+                12288,
+                16384,
+                24576,
+                32768,
+                65536,
+            ],
+        )
+        self.prefill_pass_underfill = Counter(
+            name="sglang:prefill_pass_underfill_total",
+            documentation="Prefill forward passes that ran below "
+            f"{FULL_PASS_FRACTION:.1%} of the pass token budget, by the reason "
+            "admission stopped: the first stop of the admission loop, else the "
+            "most frequent skip, else queue_empty (every waiting request was "
+            "admitted).",
+            labelnames=list(labels.keys()) + ["reason"],
+        )
+        self.prefill_pass_empty = Counter(
+            name="sglang:prefill_pass_empty_total",
+            documentation="Admission passes that admitted no request while "
+            "requests waited, by the same reasons. These passes run no forward.",
+            labelnames=list(labels.keys()) + ["reason"],
+        )
+        for reason in UNDERFILL_REASONS:
+            self.prefill_pass_underfill.labels(**labels, reason=reason)
+            self.prefill_pass_empty.labels(**labels, reason=reason)
         self.queue_time = Histogram(
             name="sglang:queue_time_seconds",
             documentation="Histogram of queueing time in seconds.",
@@ -1539,6 +1585,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def observe_queue_time(self, latency: float) -> None:
         self._log_histogram(self.queue_time, latency)
+
+    def observe_prefill_pass(self, new_tokens: int, reason: Optional[str]) -> None:
+        self.prefill_pass_new_tokens.labels(**self.labels).observe(new_tokens)
+        if reason is not None:
+            self.prefill_pass_underfill.labels(**self.labels, reason=reason).inc()
+
+    def increment_prefill_pass_empty(self, reason: str) -> None:
+        self.prefill_pass_empty.labels(**self.labels, reason=reason).inc()
 
     def observe_weight_load(self, duration_seconds: float, source: str) -> None:
         # Edge-triggered: engine is paused during the update, so log_stats
