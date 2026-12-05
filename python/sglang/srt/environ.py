@@ -2613,6 +2613,13 @@ class Envs:
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE = EnvBool(True)
     # Debug: also run the two stock kernels on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows, when the input norm wrote MXFP8 (the two flags
+    # above it): the fused QKV + index projection runs as one GEMM whose epilogue does the
+    # head norms, RoPE, FP8 queries and the NVFP4 K / V / index-K store. Same bytes as the
+    # plain GEMM followed by the norm and store kernels.
+    SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvBool(False)
+    # Debug: also run the unfused chain on eager calls and log the byte agreement.
+    SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

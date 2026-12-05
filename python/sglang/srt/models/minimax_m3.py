@@ -1720,8 +1720,26 @@ class MiniMaxM3Attention(nn.Module):
         fused_out = None
         if self._fused_qkv_index is not None:
             if getattr(hidden_states, "is_norm_mxfp8_output", False):
-                # The boundary kernel already wrote the norm as this GEMM's
-                # MXFP8 input (SGLANG_MINIMAX_M3_NORM_MXFP8).
+                # The norm already wrote this GEMM's MXFP8 input
+                # (SGLANG_MINIMAX_M3_NORM_MXFP8 / _DEP_NORM_MXFP8).
+                from sglang.srt.models.minimax_common.nvidia import qkv_fused
+
+                if qkv_fused.enabled():
+                    # One GEMM whose epilogue is the rest of the front
+                    # (SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE).
+                    fused = qkv_fused.try_run(
+                        self, hidden_states, positions, forward_batch
+                    )
+                    if fused is not None:
+                        q, idx_q = fused
+                        rows = q.shape[0]
+                        # K, V and index-K are in the cache; nothing reads these.
+                        kv = q.new_empty((rows, self.kv_size), dtype=torch.bfloat16)
+                        idx_k = q.new_empty(
+                            (rows, self.idx_head_dim), dtype=torch.bfloat16
+                        )
+                        inner_state = (q, kv, kv, idx_q, idx_k, None, forward_batch)
+                        return None, forward_batch, inner_state
                 hidden_states = hidden_states.linear_input()
             fused_out = self.fused_qkv_index_proj(hidden_states)
             qkv = fused_out[:, : self._fused_main_size]
