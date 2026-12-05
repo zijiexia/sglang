@@ -2210,18 +2210,19 @@ class Scheduler(
             self.metrics_collector.increment_scheduler_iterations()
 
     def _record_prefill_pass(
-        self, pass_fill: PrefillPassFill, can_run_list: Optional[List[Req]]
+        self, pass_fill: PrefillPassFill, adder: Optional[PrefillAdder]
     ) -> None:
-        """Pass-fill metrics of one admission pass; `can_run_list` is None for
-        a pass that admitted no one while requests wait."""
+        """Pass-fill metrics of one admission pass; `adder` is None for a pass
+        that admitted no one while requests wait."""
         if not get_observability().enable_metrics:
             return
-        if can_run_list is None:
+        if adder is None:
             self.metrics_collector.increment_prefill_pass_empty(
                 pass_fill.reason(0) or "queue_empty"
             )
         else:
-            new_tokens = sum(req.extend_input_len for req in can_run_list)
+            # The count the prefill log line prints as #new-token.
+            new_tokens = adder.log_input_tokens
             self.metrics_collector.observe_prefill_pass(
                 new_tokens, pass_fill.reason(new_tokens)
             )
@@ -5051,7 +5052,7 @@ class Scheduler(
             can_run_list=can_run_list, running_batch=running_batch, adder=adder
         )
 
-        self._record_prefill_pass(pass_fill, can_run_list)
+        self._record_prefill_pass(pass_fill, adder)
         set_time_batch(can_run_list, "set_forward_entry_time")
 
         # Create a new batch
