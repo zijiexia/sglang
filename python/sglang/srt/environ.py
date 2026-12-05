@@ -1747,6 +1747,12 @@ class Envs:
     # EPLB with --ep-dispatch-algorithm static) inside that launch instead of
     # falling back to the top-k kernel plus an index kernel.
     SGLANG_OPT_MEGAMOE_FUSED_ROUTING_MAP = EnvBool(False)
+    # Experiment knob for the MegaMoE (DEP) shared expert of MiniMax-M3; default keeps
+    # today's behavior. "fork": beside the router and the MegaMoE kernel on the alt
+    # stream. "serial": on the main stream before the router. "lead": forked, but the
+    # MegaMoE pre-dispatch and main kernel launch only after the shared chain is done.
+    # "skip_timing_only": not computed at all (WRONG outputs; kernel timing arms only).
+    SGLANG_MINIMAX_M3_MEGAMOE_SHARED_MODE = EnvStr("fork")
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
