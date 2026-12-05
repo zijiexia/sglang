@@ -6,6 +6,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -14,6 +15,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     DevicePoolEntry,
     DevicePoolGroup,
 )
+from sglang.srt.mem_cache.storage.mooncake_store import mooncake_store as store_module
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
     _page_pack_layout,
@@ -395,6 +397,32 @@ class TestPagePackedObjects(CustomTestCase):
             store.put_configs[0].group_ids,
             [f"sglang-hicache:{key}" for key in self.KEYS],
         )
+
+    def test_large_transfers_are_bounded_per_store_call(self):
+        """A transport may cap the slices one call can queue."""
+        for split in (False, True):
+            with self.subTest(split=split):
+                store = MemoryStore()
+                linker = make_linker(self, store, packed=True, split=split)
+                keys, pages = [f"k{i}" for i in range(7)], [1, 3, 5, 7, 9, 11, 13]
+                gets = []
+                get = store.batch_get_into_multi_buffers
+                store.batch_get_into_multi_buffers = lambda k, p, s: (
+                    gets.append(len(k)) or get(k, p, s)
+                )
+                # Four slices per page (five when split): two pages per call.
+                with patch.object(store_module, "PAGE_PACK_SLICES_PER_CALL", 12):
+                    self.assertTrue(offload(linker, keys, pages))
+                    want = snapshot(linker)
+                    self.assertTrue(prefetch(linker, keys, pages))
+                per_page = 2 if split else 1
+                self.assertEqual(
+                    [len(c) for c in store.put_calls], [2 * per_page] * 3 + [per_page]
+                )
+                self.assertEqual(gets, [2 * per_page] * 3 + [per_page])
+                self.assertTrue(
+                    all(torch.equal(a, b) for a, b in zip(want, snapshot(linker)))
+                )
 
     def test_member_pools_must_transfer_together(self):
         _, linker = self._stored(True)

@@ -176,6 +176,10 @@ def _normalize_tenant_id(value) -> str:
     return tenant_id if tenant_id else DEFAULT_TENANT_ID
 
 
+# Slices one packed put or get call hands the store; see _page_pack_io.
+PAGE_PACK_SLICES_PER_CALL = 16384
+
+
 @dataclass
 class MooncakeStoreConfig:
     local_hostname: str
@@ -1621,46 +1625,59 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         page_keys = list(members[0].keys)
         keys, parts = self._get_hybrid_page_component_keys(page_keys, members[0])
         keys = self._tag_keys(keys)
-        if not is_set:
-            ptrs, sizes = self.page_pack_meta(members)
-            received = self._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            done = [got == sum(want) for got, want in zip(received, sizes)]
-        else:
-            states = self._batch_exist(keys)
-            done = [state == 1 for state in states]
+        if is_set:
+            done = [state == 1 for state in self._batch_exist(keys)]
             # Only pages with a missing object need per-layer addresses.
             pages = [
                 page
                 for page in range(len(page_keys))
                 if not all(done[page * parts : (page + 1) * parts])
             ]
-            if pages:
-                ptrs, sizes = self.page_pack_meta(members, pages)
-                objects = [
-                    page * parts + part for page in pages for part in range(parts)
-                ]
-                todo = [(i, o) for i, o in enumerate(objects) if not done[o]]
-                group_ids = None
-                if self._can_use_group_semantics():
-                    tagged = self._tag_keys(page_keys)
-                    group_ids = [
-                        self._make_group_id(tagged[o // parts]) for _, o in todo
-                    ]
-                put = self._put_batch_zero_copy_impl(
-                    [keys[o] for _, o in todo],
-                    [ptrs[i] for i, _ in todo],
-                    [sizes[i] for i, _ in todo],
-                    group_ids,
-                    session_ids=(
-                        [session_id] * len(todo)
-                        if session_id and self._supports_session_ids
-                        else None
-                    ),
-                )
-                for (_, o), result in zip(todo, put):
-                    done[o] = result == 0
-                if getattr(self, "lease_on_put", False):
-                    self._lease_stored([keys[o] for _, o in todo if done[o]])
+        else:
+            done = [False] * len(keys)
+            pages = list(range(len(page_keys)))
+        # A page object carries every pool's slices, and a transport may cap
+        # the slices one call can queue (Mooncake TCP: 65535 per peer), so
+        # bound each call.
+        slices = sum(
+            len(self.registered_pools[name].get_hybrid_pool_buffer())
+            for name in self.page_pack_pools
+        )
+        step = max(1, PAGE_PACK_SLICES_PER_CALL // (slices + parts))
+        stored = []
+        for start in range(0, len(pages), step):
+            chunk = pages[start : start + step]
+            ptrs, sizes = self.page_pack_meta(members, chunk)
+            objects = [page * parts + part for page in chunk for part in range(parts)]
+            todo = [(i, o) for i, o in enumerate(objects) if not done[o]]
+            call = (
+                [keys[o] for _, o in todo],
+                [ptrs[i] for i, _ in todo],
+                [sizes[i] for i, _ in todo],
+            )
+            if not is_set:
+                received = self._get_batch_zero_copy_impl(*call)
+                for (i, o), got in zip(todo, received):
+                    done[o] = got == sum(sizes[i])
+                continue
+            group_ids = None
+            if self._can_use_group_semantics():
+                tagged = self._tag_keys(page_keys)
+                group_ids = [self._make_group_id(tagged[o // parts]) for _, o in todo]
+            put = self._put_batch_zero_copy_impl(
+                *call,
+                group_ids,
+                session_ids=(
+                    [session_id] * len(todo)
+                    if session_id and self._supports_session_ids
+                    else None
+                ),
+            )
+            for (_, o), result in zip(todo, put):
+                done[o] = result == 0
+            stored.extend(keys[o] for _, o in todo if done[o])
+        if stored and getattr(self, "lease_on_put", False):
+            self._lease_stored(stored)
         return [
             all(done[page * parts : (page + 1) * parts])
             for page in range(len(page_keys))
