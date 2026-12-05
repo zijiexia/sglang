@@ -2834,6 +2834,32 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         )
         for outcome in ("published", "stopped", "rejected", "released", "failed"):
             self.linker_prefetch_requests.labels(**labels, outcome=outcome)
+        self.linker_prefetch_retries = Counter(
+            name="sglang:linker_prefetch_retries_total",
+            documentation="Requests whose prefetch was refused and owed another "
+            "attempt, by how that ended: published (a later attempt joined the "
+            "cache), exhausted (every attempt was refused), revoked (the request "
+            "was admitted before another attempt).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("published", "exhausted", "revoked"):
+            self.linker_prefetch_retries.labels(**labels, outcome=outcome)
+        self.linker_prefetch_holds = Counter(
+            name="sglang:linker_prefetch_holds_total",
+            documentation="Published prefetches by how their hold ended: admitted "
+            "(the owner was admitted), yielded (given back to a request admission "
+            "refused), capped (not held, the hold budget was full), replaced (a "
+            "new attempt of the same request), released (the owner left).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("admitted", "yielded", "capped", "replaced", "released"):
+            self.linker_prefetch_holds.labels(**labels, outcome=outcome)
+        self.linker_prefetch_lost_tokens = Counter(
+            name="sglang:linker_prefetch_lost_tokens_total",
+            documentation="Published prefetch tokens their request no longer "
+            "matched when it was admitted: restored, then evicted while it waited.",
+            labelnames=labels.keys(),
+        )
 
         # Same coarse boundaries as the backup histogram: downstream metrics
         # gateways with a fixed bucket preset drop series with other boundaries.
@@ -2886,6 +2912,15 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_linker_prefetch_requests(self, outcome: str) -> None:
         self.linker_prefetch_requests.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_retries(self, outcome: str) -> None:
+        self.linker_prefetch_retries.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_holds(self, outcome: str) -> None:
+        self.linker_prefetch_holds.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_lost_tokens(self, num_tokens: int) -> None:
+        self.linker_prefetch_lost_tokens.labels(**self.labels).inc(num_tokens)
 
     def observe_linker_load_waits(
         self, forward_wait_seconds: Optional[float], finish_wait_seconds: float

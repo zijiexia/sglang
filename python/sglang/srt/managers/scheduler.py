@@ -4949,6 +4949,10 @@ class Scheduler(
                     self._drop_unadmitted_match(req)
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
+                        if self.enable_unified_cache_external_linker:
+                            self.tree_cache.linker.yield_holds_for(
+                                req, self.chunked_prefill_size
+                            )
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
@@ -4994,6 +4998,9 @@ class Scheduler(
             for req in can_run_list:
                 self.tree_cache.linker.revoke_deferred_prefetch(
                     req.cache_request_handle
+                )
+                self.tree_cache.linker.record_admitted_prefix(
+                    req.cache_request_handle, req.prefix_len
                 )
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]
