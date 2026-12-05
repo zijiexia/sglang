@@ -2849,10 +2849,18 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             documentation="Published prefetches by how their hold ended: admitted "
             "(the owner was admitted), yielded (given back to a request admission "
             "refused), capped (not held, the hold budget was full), replaced (a "
-            "new attempt of the same request), released (the owner left).",
+            "new attempt of the same request), released (the owner left), "
+            "expired (reserve mode: held longer than the wait bound).",
             labelnames=list(labels.keys()) + ["outcome"],
         )
-        for outcome in ("admitted", "yielded", "capped", "replaced", "released"):
+        for outcome in (
+            "admitted",
+            "yielded",
+            "capped",
+            "replaced",
+            "released",
+            "expired",
+        ):
             self.linker_prefetch_holds.labels(**labels, outcome=outcome)
         self.linker_prefetch_reservations = Counter(
             name="sglang:linker_prefetch_reservations_total",
@@ -2864,7 +2872,9 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "(the prefix can never fit, a shorter one is read), "
             "fallback_compute (it can never fit and nothing shorter is "
             "restorable), fallback_expired (waited too long, admitted without "
-            "a prefetch).",
+            "a prefetch), fallback_overbudget (waited too long, read issued "
+            "past the budget because the pool had room), hold_expired (held "
+            "too long without its owner being admitted, made plain cache).",
             labelnames=list(labels.keys()) + ["outcome"],
         )
         for outcome in (
@@ -2876,6 +2886,8 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "fallback_partial",
             "fallback_compute",
             "fallback_expired",
+            "fallback_overbudget",
+            "hold_expired",
         ):
             self.linker_prefetch_reservations.labels(**labels, outcome=outcome)
         self.linker_prefetch_reserved_tokens = Gauge(

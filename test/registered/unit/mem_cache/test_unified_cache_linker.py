@@ -1129,28 +1129,142 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
 
-    def test_reserve_arrival_queues_behind_waiting_requests(self):
+    def _long_request(self, rid="long", start=100, length=15):
+        req = Req(
+            rid=rid,
+            origin_input_text=None,
+            origin_input_ids=array("q", range(start, start + length)),
+            sampling_params=SamplingParams(max_new_tokens=1),
+        )
+        req.cache_request_handle = CacheRequestHandle(rid, 0)
+        return req
+
+    def test_reserve_large_prefix_does_not_block_requests_behind_it(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture()
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        linker.reserve_expiry_period = 1
+        first, second, third, fourth = reqs
+        backend.restorable = list(range(1, 8))
+        big = self._long_request()
+        self._enqueue(cache, first)
+        # 14 tokens on top of the 6 being read exceed the budget of 16.
+        self._enqueue(cache, big)
+        assert linker.reserve_waiting[big.cache_request_handle].num_tokens == 14
+        # A request arriving behind it that fits reads at once.
+        self._enqueue(cache, second)
+        assert second.cache_request_handle in linker.prefetches
+        self._enqueue(cache, third)
+        assert list(linker.reserve_waiting) == [
+            big.cache_request_handle,
+            third.cache_request_handle,
+        ]
+        self._land(cache, backend, 0)
+        self._admit(cache, first)
+        # Room for one read of 6: the large request is first in line and still
+        # does not fit; the one behind it is served.
+        linker.issue_deferred_prefetches([big, third])
+        assert third.cache_request_handle in linker.prefetches
+        assert list(linker.reserve_waiting) == [big.cache_request_handle]
+        assert len(backend.prefetch_futures) == 3
+
+        # Its wait ends in the scheduling pass itself, even when admission
+        # never reaches it (here it is not even in the queue passed in). The
+        # pool has room, so it gets the one read allowed past the budget.
+        self._enqueue(cache, fourth)
+        assert fourth.cache_request_handle in linker.reserve_waiting
+        for request in (big.cache_request_handle, fourth.cache_request_handle):
+            linker.reserve_waiting[request].since -= 100.0
+        linker.issue_deferred_prefetches([])
+        assert not linker.reserve_waiting
+        assert big.cache_request_handle in linker.prefetches
+        assert linker.reserved_tokens() == 26 > linker._reserve_budget()
+        assert value(events, outcome="fallback_overbudget") == 1
+        # Only one such read at a time: the other expired request computes,
+        # is not held back by admission, and is never looked up again.
+        assert value(events, outcome="fallback_expired") == 1
+        assert fourth.cache_request_handle not in linker.prefetches
+        lookups = backend.lookup.call_count
+        self._enqueue(cache, fourth)
+        linker.issue_deferred_prefetches([fourth])
+        assert backend.lookup.call_count == lookups
+        assert self._admit(cache, fourth) == 0
+        for future in backend.prefetch_futures:
+            if not future.done():
+                future.set_result(True)
+        cache.check_hicache_events()
+        assert self._admit(cache, big) == 14
+        assert self._admit(cache, second) == 6
+        assert self._admit(cache, third) == 6
+        assert value(metrics.linker_prefetch_lost_tokens) == 0
+        assert linker.reserved_tokens() == 0 and not linker._overbudget_out()
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
+
+    def test_reserve_request_holding_a_prefix_never_waits_for_more(self):
         cache, backend, reqs, allocator, metrics = self._reserve_fixture()
         linker = cache.linker
-        first, second, third, fourth = reqs
+        first, second, third, _ = reqs
+        backend.restorable = [1]
+        self._enqueue(cache, first)
+        self._land(cache, backend)
+        backend.restorable = [1, 2, 3]
+        for req in (second, third):
+            self._enqueue(cache, req)
+        assert linker.reserved_tokens() == 14
+        # The store now offers 4 more tokens for the first request: they do not
+        # fit, and it must not block its own admission while holding 2.
+        self._enqueue(cache, first)
+        assert first.cache_request_handle not in linker.reserve_waiting
+        assert first.cache_request_handle in linker.held_prefetches
+        assert self._admit(cache, first) == 2
+
+    def test_reserve_wait_and_hold_end_without_admission(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture(wait_s=5.0)
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        linker.reserve_expiry_period = 1
+        first, second, third, _ = reqs
         for req in (first, second, third):
             self._enqueue(cache, req)
         self._land(cache, backend, 0)
-        self._admit(cache, first)
-        # Room for one read now exists, but the third request is first in line.
+        request = third.cache_request_handle
+        assert not cache.check_prefetch_progress(request)
+        linker.issue_deferred_prefetches([third])
+        assert request in linker.reserve_waiting
+        # No room in the pool when the wait ends: the request computes.
+        running = allocator.alloc(allocator.available_size())
+        linker.reserve_waiting[request].since -= 10.0
+        linker.issue_deferred_prefetches([])
+        assert request not in linker.reserve_waiting
+        assert value(events, outcome="fallback_expired") == 1
+        assert value(metrics.linker_prefetch_reserve_waiting) == 0
+        assert self._admit(cache, third) == 0
+        allocator.free(running)
+        # A hold whose owner is not admitted in time becomes plain cache: it
+        # frees its share of the budget and is still there while not evicted.
+        held = first.cache_request_handle
+        assert held in linker.held_prefetches
+        linker.hold_since[held] -= 10.0
+        linker.issue_deferred_prefetches([])
+        assert held not in linker.held_prefetches and not linker.hold_since
+        assert value(events, outcome="hold_expired") == 1
+        assert value(metrics.linker_prefetch_holds, outcome="expired") == 1
+        assert linker.reserved_tokens() == 6
+        assert self._admit(cache, first) == 6
+        # The expiry check runs once per reserve_expiry_period passes.
+        linker.reserve_expiry_period = 4
+        linker.reserve_expiry_tick = 0
+        fourth = reqs[3]
+        occupied = allocator.alloc(allocator.available_size())
         self._enqueue(cache, fourth)
-        assert len(backend.prefetch_futures) == 2
-        assert [w.order for w in linker.reserve_waiting.values()] == [1, 2]
-        # A request still bootstrapping is passed over, not jumped permanently.
-        linker.issue_deferred_prefetches([fourth])
-        assert fourth.cache_request_handle in linker.prefetches
-        assert list(linker.reserve_waiting) == [third.cache_request_handle]
-        # Its position survives a new attempt that still finds no room.
-        self._enqueue(cache, third)
-        assert linker.reserve_waiting[third.cache_request_handle].order == 1
-        assert (
-            metrics.value(metrics.linker_prefetch_reservations, outcome="deferred") == 2
-        )
+        linker.reserve_waiting[fourth.cache_request_handle].since -= 10.0
+        for _ in range(3):
+            linker.issue_deferred_prefetches([])
+        assert fourth.cache_request_handle in linker.reserve_waiting
+        linker.issue_deferred_prefetches([])
+        assert fourth.cache_request_handle not in linker.reserve_waiting
+        allocator.free(occupied)
 
     def test_reserved_prefix_is_not_evicted_for_another_prefetch(self):
         for ratio, survives in ((0.5, True), (0.0, False)):
@@ -1303,25 +1417,6 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert value(metrics.linker_prefetch_lost_tokens) == 0
         self._assert_balanced(cache, allocator)
 
-    def test_reserve_wait_is_bounded(self):
-        cache, backend, reqs, allocator, metrics = self._reserve_fixture(wait_s=0.05)
-        linker, value = cache.linker, metrics.value
-        first, second, third, _ = reqs
-        for req in (first, second, third):
-            self._enqueue(cache, req)
-        request = third.cache_request_handle
-        assert not cache.check_prefetch_progress(request)
-        linker.reserve_waiting[request].since -= 1.0
-        # Past the wait the request is admitted without a prefetch and computes.
-        assert self._admit(cache, third) == 0
-        assert request not in linker.reserve_waiting
-        assert (
-            value(metrics.linker_prefetch_reservations, outcome="fallback_expired") == 1
-        )
-        assert value(metrics.linker_prefetch_reserve_waiting) == 0
-        linker.issue_deferred_prefetches([third])
-        assert len(backend.prefetch_futures) == 2
-
     def test_reserve_refused_read_uses_the_retry_path(self):
         cache, backend, reqs, allocator, metrics = self._reserve_fixture()
         linker, value = cache.linker, metrics.value
@@ -1343,13 +1438,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
     def test_reserve_leaves_room_for_the_first_chunk(self):
         cache, backend, reqs, allocator, _ = self._reserve_fixture(ratio=1.0, chunk=4)
         linker = cache.linker
-        long = Req(
-            rid="long",
-            origin_input_text=None,
-            origin_input_ids=array("q", range(100, 117)),
-            sampling_params=SamplingParams(max_new_tokens=1),
-        )
-        long.cache_request_handle = CacheRequestHandle("long", 0)
+        long = self._long_request(length=17)
         # 6 restored and 11 to compute: room for the read and one chunk of 4.
         running = allocator.alloc(23)
         self._enqueue(cache, long)
