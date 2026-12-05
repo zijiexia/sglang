@@ -117,6 +117,30 @@ def _storage_sharing(
     return suffixes, offload_pools, tp_shared
 
 
+def _page_pack_layout(pools, pool_suffixes, storage_suffix: str):
+    """Pools that share one Mooncake object per page, the object's key suffix,
+    and each pool's byte offset inside it.
+
+    The store allocator rounds every object up to a size bin, so one object
+    per page wastes less than one per pool.
+    """
+    members = [
+        name
+        for name, pool in pools.items()
+        if pool.indices_from_pool == PoolName.KV
+        and name not in pool_suffixes
+        and pool.packed
+    ]
+    if len(members) < 2:
+        return (), "", {}
+    names = "-".join("k" if name == PoolName.KV else str(name) for name in members)
+    offsets, offset = {}, 0
+    for name in members:
+        offsets[name] = offset
+        offset += sum(size for group in pools[name].buffer_meta for _, _, size in group)
+    return tuple(members), f"_{storage_suffix}_pack1_{names}", offsets
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
     def __init__(
         self,
@@ -162,6 +186,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.renew_prefix_on_lookup = bool(
             extra_config.pop("renew_prefix_on_lookup", False)
         )
+        # Store the pools of a page as one object instead of one per pool.
+        pack_page_objects = bool(extra_config.pop("pack_page_objects", False))
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -207,6 +233,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
         )
+        (
+            self.storage.page_pack_pools,
+            self.storage.page_pack_suffix,
+            self.page_pack_offsets,
+        ) = (
+            _page_pack_layout(self.pools, self.storage.pool_suffixes, storage_suffix)
+            if pack_page_objects
+            else ((), "", {})
+        )
+        if pack_page_objects:
+            logger.info(
+                "Mooncake direct linker page packing: pools=%s suffix=%s offsets=%s",
+                list(self.storage.page_pack_pools),
+                self.storage.page_pack_suffix,
+                self.page_pack_offsets,
+            )
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
@@ -341,7 +383,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
+        packed_pools = getattr(self.storage, "page_pack_pools", ())
+        packed = [t for t in transfers if t.name in packed_pools]
+        if packed:
+            keys, ptrs, sizes = self.storage.page_pack_meta(packed)
+            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
+            if list(received) != [sum(s) for s in sizes]:
+                return False
         for transfer in transfers:
+            if transfer.name in packed_pools:
+                continue
             keys, multiplier = self.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
             )
@@ -488,7 +539,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if ready_event is not None:
                 ready_event.synchronize()
             # Track every submitted key: a failed batch can still open some sessions.
-            session_keys = [key for keys, _ in batches.values() for key in keys]
+            # Page-packed pools name the same object; open its session once.
+            session_keys = list(
+                dict.fromkeys(key for keys, _ in batches.values() for key in keys)
+            )
             if session_keys:
                 result = self.storage.store.batch_get_session_start(session_keys)
                 if list(result) != [0] * len(session_keys):
@@ -555,6 +609,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             for merged_rows, rows in zip(merged, meta):
                 for merged_row, row in zip(merged_rows, rows):
                     merged_row.extend(row)
+        base = getattr(self, "page_pack_offsets", {}).get(name, 0)
+        if merged is not None and base:
+            # A packed pool's bytes start after the pools packed before it.
+            ptrs, sizes, offsets = merged
+            merged = (ptrs, sizes, [[base + o for o in row] for row in offsets])
         return merged
 
     def _submit_range_gets(

@@ -25,6 +25,9 @@ def parse_linker_load_options(
         raise ValueError(f"Invalid linker load_mode: {load_mode!r}.")
     if prefetch_policy not in ("best_effort", "wait_complete", "timeout"):
         raise ValueError(f"Invalid linker prefetch_policy: {prefetch_policy!r}.")
+    # Mooncake backend: store the pools of a page as one object.
+    if not isinstance(backend_config.get("pack_page_objects", False), bool):
+        raise ValueError("Linker pack_page_objects must be true or false.")
     return load_mode, prefetch_policy, backend_config
 
 

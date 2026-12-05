@@ -14,6 +14,12 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
+from test_mooncake_page_pack import (
+    MemoryStore,
+    make_linker,
+    offload,
+    page_bytes,
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
@@ -374,7 +380,15 @@ class TestMooncakePrefetch(CustomTestCase):
 
 
 class TestLinkerDevicePrefetch(CustomTestCase):
-    def _fixture(self, *, swa=False, mamba=False, policy="wait_complete", metrics=None):
+    def _fixture(
+        self,
+        *,
+        swa=False,
+        mamba=False,
+        policy="wait_complete",
+        metrics=None,
+        backend=None,
+    ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
             components=(ComponentType.FULL,)
@@ -388,7 +402,9 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         with patch.object(shared_cache_suite, "get_device", return_value="cpu"):
             cache, allocator, _ = build_fixture(cfg, tree_core_backend="python")
         cache.metrics_collector = metrics
-        backend = _FakeLinker()
+        # A supplied backend reads for real; the stand-in's futures are set by hand.
+        read = backend.prefetch if backend is not None else lambda transfers: Future()
+        backend = backend or _FakeLinker()
         if swa:
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = "prefetch"
@@ -396,7 +412,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend.prefetch_futures = []
 
         def submit(transfers):
-            future = Future()
+            future = read(transfers)
             backend.prefetch_futures.append(future)
             return future
 
@@ -1011,6 +1027,142 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert len(backend.queued_loads) == 1
         assert allocator.available_size() == 26
         assert cache.linker.finish_loads() == []
+        cache.sanity_check()
+
+
+class TestPagePackedPrefetchPath(CustomTestCase):
+    """Scheduler-path prefetches through a real direct linker, one object per
+    page against one per pool. Only the Mooncake transport is a stand-in."""
+
+    SCRATCH = [13, 14, 15]
+    _fixture = TestLinkerDevicePrefetch._fixture
+    _request = TestLinkerDevicePrefetch._request
+    _match = TestLinkerDevicePrefetch._match
+    _enqueue = TestLinkerDevicePrefetch._enqueue
+    _assert_balanced = TestLinkerDevicePrefetch._assert_balanced
+
+    def _stored_prefix(self, *, packed, metrics=None, hold_ratio=0.0):
+        """A cache whose store holds the request's three prefix pages."""
+        store = MemoryStore()
+        # The fixture's token allocator numbers its slots from 1.
+        backend = make_linker(
+            self, store, packed=packed, index_mapper=lambda indices: indices - 1
+        )
+        with envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.override(hold_ratio):
+            cache, backend, req, allocator = self._fixture(
+                backend=backend, metrics=metrics
+            )
+        # The first enqueue misses and shows which pages the request asks for.
+        self._enqueue(cache, req)
+        assert not backend.prefetch.called
+        (kv,) = backend.lookup.call_args.args[1]
+        keys = list(kv.keys)
+        assert len(keys) == 3
+        want = page_bytes(backend, self.SCRATCH)
+        assert offload(backend, keys, self.SCRATCH, index_base=1)
+        assert len(store.objects) == (3 if packed else 9)
+        return SimpleNamespace(
+            cache=cache,
+            backend=backend,
+            store=store,
+            req=req,
+            allocator=allocator,
+            keys=keys,
+            want=want,
+        )
+
+    def _land(self, env):
+        env.backend.prefetch_futures[-1].result(timeout=5)
+        env.cache.check_hicache_events()
+
+    def _assert_restored(self, env, count=3):
+        result = self._match(env.cache, env.req)
+        assert result.device_prefix_len == count * 2
+        indices = env.cache.path_device_indices(result.last_device_node)
+        pages = (indices[::2] - 1).div(2, rounding_mode="floor").tolist()
+        restored = page_bytes(env.backend, pages)
+        for got, want in zip(restored, env.want):
+            assert torch.equal(got, want[:count])
+
+    def test_hit_restores_the_same_bytes_and_counts_in_both_layouts(self):
+        counts = {}
+        for packed in (False, True):
+            with self.subTest(packed=packed):
+                metrics = _RecordingRadixCacheMetrics()
+                env = self._stored_prefix(packed=packed, metrics=metrics)
+                self._enqueue(env.cache, env.req)
+                self._land(env)
+                self._assert_restored(env)
+                value = metrics.value
+                counts[packed] = (
+                    value(metrics.linker_lookup_tokens),
+                    value(metrics.linker_hit_tokens),
+                    value(metrics.linker_load_tokens, mode="prefetch"),
+                    value(metrics.linker_prefetch_requests, outcome="published"),
+                )
+                self._assert_balanced(env.cache, env.allocator)
+                env.cache.sanity_check()
+        # Two lookups of six tokens; the second hits and loads all of them.
+        assert counts[True] == counts[False] == (12, 6, 6, 1)
+
+    def test_page_missing_in_the_middle_restores_the_pages_before_it(self):
+        env = self._stored_prefix(packed=True)
+        del env.store.objects[next(k for k in env.store.objects if env.keys[1] in k)]
+        self._enqueue(env.cache, env.req)
+        self._land(env)
+        self._assert_restored(env, count=1)
+        self._assert_balanced(env.cache, env.allocator)
+
+    def test_page_evicted_between_probe_and_read_publishes_nothing(self):
+        metrics = _RecordingRadixCacheMetrics()
+        env = self._stored_prefix(packed=True, metrics=metrics)
+        lookup = env.backend.lookup
+
+        def lookup_then_evict(rid, transfers):
+            restorable = lookup(rid, transfers)
+            env.store.objects.pop(
+                next(k for k in env.store.objects if env.keys[2] in k)
+            )
+            return restorable
+
+        with patch.object(env.backend, "lookup", lookup_then_evict):
+            self._enqueue(env.cache, env.req)
+        self._land(env)
+        assert self._match(env.cache, env.req).device_prefix_len == 0
+        assert metrics.value(metrics.linker_prefetch_requests, outcome="failed") == 1
+        assert metrics.value(metrics.linker_load_tokens, mode="prefetch") == 0
+        self._assert_balanced(env.cache, env.allocator)
+        env.cache.sanity_check()
+
+    def test_refused_prefetch_reads_the_page_objects_on_its_retry(self):
+        env = self._stored_prefix(packed=True)
+        linker, request = env.cache.linker, env.req.cache_request_handle
+        occupied = env.allocator.alloc(28)
+        self._enqueue(env.cache, env.req)
+        assert not env.backend.prefetch.called
+        assert linker.rejected_prefetches[request].num_tokens == 6
+        env.allocator.free(occupied)
+        linker.issue_deferred_prefetches([env.req])
+        assert not linker.deferred_prefetches and not linker.rejected_prefetches
+        self._land(env)
+        self._assert_restored(env)
+        self._assert_balanced(env.cache, env.allocator)
+        env.cache.sanity_check()
+
+    def test_held_pages_survive_eviction_until_the_hold_is_yielded(self):
+        env = self._stored_prefix(packed=True, hold_ratio=0.5)
+        cache, linker = env.cache, env.cache.linker
+        self._enqueue(cache, env.req)
+        self._land(env)
+        assert list(linker.held_prefetches) == [env.req.cache_request_handle]
+        cache.evict(EvictParams(num_tokens=32))
+        assert linker.held_prefetch_tokens == 6
+        self._assert_restored(env)
+        linker.yield_holds(keep=CacheRequestHandle("other", 0))
+        assert not linker.held_prefetches and linker.held_prefetch_tokens == 0
+        cache.evict(EvictParams(num_tokens=32))
+        assert self._match(cache, env.req).device_prefix_len == 0
+        self._assert_balanced(cache, env.allocator)
         cache.sanity_check()
 
 
