@@ -71,6 +71,7 @@ def _qknorm_rope_nvfp4_store(
     off_q: int,
     cnt_q: int,
     off_k: int,
+    cnt_k: int,
     v_head: int,
     off_idx_q: int,
     cnt_idx_q: int,
@@ -100,6 +101,7 @@ def _qknorm_rope_nvfp4_store(
         off_q,
         cnt_q,
         off_k,
+        cnt_k,
         v_head,
         off_idx_q,
         cnt_idx_q,
@@ -134,11 +136,11 @@ def minimax_qknorm_rope_nvfp4_store(
     """Norm + RoPE in place over ``qkv`` and store K, V and index-K.
 
     ``groups`` are the Q, K, index-Q and index-K ``(norm weight, head offset,
-    head count)`` triples, with one K and one index-K head; ``v_head`` is the V
-    head's offset in the row. ``fp8_q`` / ``fp8_idx_q`` receive the Q groups as
-    ``float8_e4m3fn``. The caches are the pool's raw main ``[pages, 1, rows, .]``
-    and index ``[pages, rows, .]`` payload and block-scale buffers, written at
-    the physical slots ``indices`` (int64).
+    head count)`` triples, with one index-K head; the V heads (as many as K)
+    start at ``v_head`` in the row. ``fp8_q`` / ``fp8_idx_q`` receive the Q
+    groups as ``float8_e4m3fn``. The caches are the pool's raw main ``[pages,
+    kv heads, rows, .]`` and index ``[pages, rows, .]`` payload and block-scale
+    buffers, written at the physical slots ``indices`` (int64).
 
     The kernel reads ``positions`` and ``indices`` ahead of its PDL wait, so
     they must not be produced by the launch right before this one.
@@ -155,8 +157,8 @@ def minimax_qknorm_rope_nvfp4_store(
             cnt_ik,
         ),
     ) = groups
-    assert cnt_k == 1 and cnt_ik == 1, (cnt_k, cnt_ik)
-    assert cnt_q > 0 and cnt_iq > 0, (cnt_q, cnt_iq)
+    assert cnt_ik == 1, cnt_ik
+    assert cnt_q > 0 and cnt_k > 0 and cnt_iq > 0, (cnt_q, cnt_k, cnt_iq)
     assert indices.dtype == torch.int64, indices.dtype
     _qknorm_rope_nvfp4_store(
         qkv,
@@ -179,6 +181,7 @@ def minimax_qknorm_rope_nvfp4_store(
         off_q,
         cnt_q,
         off_k,
+        cnt_k,
         v_head,
         off_iq,
         cnt_iq,

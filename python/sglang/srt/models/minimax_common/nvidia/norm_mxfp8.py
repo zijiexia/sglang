@@ -14,8 +14,15 @@ when that is enabled too (the front takes the batches it serves; this takes
 the rest up to 128 rows). Every decision reads host state only and is the same
 on every rank.
 
-``SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE=1`` also runs ``mxfp8_quantize`` on the
-kernel's BF16 norm on eager calls and logs the agreement.
+``SGLANG_MINIMAX_M3_DEP_NORM_MXFP8=1`` is the same under attention DP with the
+MegaMoE all-to-all, where each rank's MoE output is complete and the boundary
+is a plain residual add + norm: the layer's input norm (:class:`DepInputNorm`)
+runs one kernel that adds, norms and writes MXFP8, for the decode and
+target-verify batches the layer arms it for.
+
+``SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE=1`` also runs the stock kernels on eager
+calls and logs the byte agreement: ``mxfp8_quantize`` of the kernel's BF16 norm,
+and under DEP the stock add + norm on copies of the inputs as well.
 """
 
 from __future__ import annotations
@@ -27,10 +34,19 @@ from typing import Callable, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.layernorm import GemmaRMSNorm
 
 logger = logging.getLogger(__name__)
 
 _compare_calls = 0
+_declined: set = set()
+
+
+def _decline(why: str) -> bool:
+    if why not in _declined and len(_declined) < 32:
+        _declined.add(why)
+        logger.info("MiniMax-M3 DEP norm MXFP8 declined: %s", why)
+    return False
 
 
 def enabled() -> bool:
@@ -72,6 +88,112 @@ def _takes_mxfp8(layer) -> bool:
         and proj.weight.dtype == torch.float8_e4m3fn
         and hasattr(proj, "weight_scale_inv_swizzled")
     )
+
+
+def _early_release() -> bool:
+    return envs.SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_EARLY_RELEASE.get()
+
+
+def dep_applies() -> bool:
+    """Attention DP + MegaMoE all-to-all with the DEP flag set."""
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+    return (
+        envs.SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.get()
+        and is_dp_attention_enabled()
+        and get_moe_a2a_backend().is_megamoe()
+    )
+
+
+class DepInputNorm(GemmaRMSNorm):
+    """A sparse-attention layer's input norm under DEP. While armed with the
+    layer (:meth:`arm`, around the attention boundary's prepare for decode and
+    target-verify batches), the residual add + norm of 1-128 rows returns
+    :class:`NormMxfp8Output` in place of the BF16 norm; ``x`` is not written.
+    Every other call, and any batch the kernel does not take, is the stock
+    norm. The decision reads host state only."""
+
+    armed_for = None
+    _usable: Optional[bool] = None
+    _announced = False
+
+    def arm(self, layer) -> None:
+        """``layer`` (None to disarm) as a plain attribute: assigning a module
+        the usual way would register the layer as this norm's submodule."""
+        object.__setattr__(self, "armed_for", layer)
+
+    def _takes(self, layer, x, residual) -> bool:
+        from sglang.kernels.ops.layernorm import add_rmsnorm_mxfp8_cute as kernel
+
+        if self._usable is None:
+            # After the weights are loaded: the GEMM's input contract is known.
+            why = None
+            if not _takes_mxfp8(layer):
+                why = "the QKV + index GEMM does not take the 128x4 MXFP8 input"
+            elif self.weight.dtype != torch.bfloat16:
+                why = f"norm weight is {self.weight.dtype}"
+            else:
+                try:
+                    kernel.precompile(x.shape[-1], 1.0, x.device, _early_release())
+                except Exception as e:  # noqa: BLE001 - any build failure declines
+                    why = f"kernel build failed: {e!r}"
+            self._usable = why is None
+            if why is not None:
+                _decline(f"layer {layer.layer_id}: {why}")
+        if not self._usable or x.shape[0] > kernel.MAX_ROWS:
+            return False  # larger batches are the stock norm's
+        return kernel.supports(x, residual) or _decline(
+            f"rows {tuple(x.shape)} {x.dtype}, contiguous "
+            f"{x.is_contiguous()} / {residual.is_contiguous()}"
+        )
+
+    def forward(self, x, residual=None, post_residual_addition=None, **kwargs):
+        layer = self.armed_for
+        if (
+            layer is None
+            or residual is None
+            or post_residual_addition is not None
+            or kwargs
+            or not self._takes(layer, x, residual)
+        ):
+            return super().forward(x, residual, post_residual_addition, **kwargs)
+        from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import (
+            add_rmsnorm_mxfp8,
+        )
+
+        if not DepInputNorm._announced:
+            DepInputNorm._announced = True
+            logger.info(
+                "MiniMax-M3 DEP input norm writes MXFP8 (first: layer %s, %d rows)",
+                layer.layer_id,
+                x.shape[0],
+            )
+        compare = (
+            envs.SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE.get()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        before = (x.clone(), residual.clone()) if compare else None
+        data, scales = add_rmsnorm_mxfp8(
+            x,
+            residual,
+            self.weight.data,
+            self.variance_epsilon,
+            weight_bias=1.0,
+            # The next launch is the QKV + index GEMM.
+            early_release=_early_release(),
+        )
+        if compare:
+            normed, stock_residual = before
+            super().forward(normed, stock_residual)
+            same = (
+                (residual.view(torch.int16) == stock_residual.view(torch.int16))
+                .float()
+                .mean()
+                .item()
+            )
+            _log_compare(layer, normed, data, scales, f" residual same={same:.6f}")
+        return NormMxfp8Output(data, scales), residual
 
 
 def attn_front(layer, fusion, fallback: Optional[Callable] = None) -> Callable:
@@ -141,9 +263,9 @@ def attn_front(layer, fusion, fallback: Optional[Callable] = None) -> Callable:
     return run
 
 
-def _log_compare(layer, normed, data, scales) -> None:
+def _log_compare(layer, normed, data, scales, extra: str = "") -> None:
     """Log the epilogue's (values, scales) against ``mxfp8_quantize`` of the
-    same BF16 norm; both should be byte-identical."""
+    BF16 norm ``normed``; both should be byte-identical."""
     global _compare_calls
     _compare_calls += 1
     if _compare_calls > 800 and _compare_calls % 200:
@@ -161,11 +283,12 @@ def _log_compare(layer, normed, data, scales) -> None:
     sf_same = (a[:n] == b[:n]).float().mean().item()
     logger.info(
         "m3_norm_mxfp8 compare layer=%s rows=%d values same=%.6f scales same=%.6f "
-        "(scale bytes %d vs %d)",
+        "(scale bytes %d vs %d)%s",
         layer.layer_id,
         rows,
         same,
         sf_same,
         a.numel(),
         b.numel(),
+        extra,
     )
