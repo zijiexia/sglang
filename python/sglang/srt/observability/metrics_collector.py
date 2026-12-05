@@ -2834,6 +2834,69 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         )
         for outcome in ("published", "stopped", "rejected", "released", "failed"):
             self.linker_prefetch_requests.labels(**labels, outcome=outcome)
+        self.linker_prefetch_retries = Counter(
+            name="sglang:linker_prefetch_retries_total",
+            documentation="Requests whose prefetch was refused and owed another "
+            "attempt, by how that ended: published (a later attempt joined the "
+            "cache), exhausted (every attempt was refused), revoked (the request "
+            "was admitted before another attempt).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("published", "exhausted", "revoked"):
+            self.linker_prefetch_retries.labels(**labels, outcome=outcome)
+        self.linker_prefetch_holds = Counter(
+            name="sglang:linker_prefetch_holds_total",
+            documentation="Published prefetches by how their hold ended: admitted "
+            "(the owner was admitted), yielded (given back to a request admission "
+            "refused), capped (not held, the hold budget was full), replaced (a "
+            "new attempt of the same request), released (the owner left).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("admitted", "yielded", "capped", "replaced", "released"):
+            self.linker_prefetch_holds.labels(**labels, outcome=outcome)
+        self.linker_prefetch_reservations = Counter(
+            name="sglang:linker_prefetch_reservations_total",
+            documentation="Reserve-mode prefetch events: deferred (a request "
+            "began waiting for room), issued (a read was reserved), used (its "
+            "owner was admitted on the held prefix), yielded (given back to a "
+            "request admission refused), released (ended unused: the read did "
+            "not publish, or the owner left or was replaced), fallback_partial "
+            "(the prefix can never fit, a shorter one is read), "
+            "fallback_compute (it can never fit and nothing shorter is "
+            "restorable), fallback_expired (waited too long, admitted without "
+            "a prefetch).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in (
+            "deferred",
+            "issued",
+            "used",
+            "yielded",
+            "released",
+            "fallback_partial",
+            "fallback_compute",
+            "fallback_expired",
+        ):
+            self.linker_prefetch_reservations.labels(**labels, outcome=outcome)
+        self.linker_prefetch_reserved_tokens = Gauge(
+            name="sglang:linker_prefetch_reserved_tokens",
+            documentation="Full-attention KV tokens reserve-mode prefetches "
+            "own: slots being read plus published prefixes held for a request.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.linker_prefetch_reserve_waiting = Gauge(
+            name="sglang:linker_prefetch_reserve_waiting",
+            documentation="Queued requests whose prefetch waits for reserved room.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.linker_prefetch_lost_tokens = Counter(
+            name="sglang:linker_prefetch_lost_tokens_total",
+            documentation="Published prefetch tokens their request no longer "
+            "matched when it was admitted: restored, then evicted while it waited.",
+            labelnames=labels.keys(),
+        )
 
         # Same coarse boundaries as the backup histogram: downstream metrics
         # gateways with a fixed bucket preset drop series with other boundaries.
@@ -2886,6 +2949,22 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_linker_prefetch_requests(self, outcome: str) -> None:
         self.linker_prefetch_requests.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_retries(self, outcome: str) -> None:
+        self.linker_prefetch_retries.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_holds(self, outcome: str) -> None:
+        self.linker_prefetch_holds.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_reservations(self, outcome: str) -> None:
+        self.linker_prefetch_reservations.labels(**self.labels, outcome=outcome).inc()
+
+    def set_linker_prefetch_reserved(self, num_tokens: int, num_waiting: int) -> None:
+        self.linker_prefetch_reserved_tokens.labels(**self.labels).set(num_tokens)
+        self.linker_prefetch_reserve_waiting.labels(**self.labels).set(num_waiting)
+
+    def increment_linker_prefetch_lost_tokens(self, num_tokens: int) -> None:
+        self.linker_prefetch_lost_tokens.labels(**self.labels).inc(num_tokens)
 
     def observe_linker_load_waits(
         self, forward_wait_seconds: Optional[float], finish_wait_seconds: float
