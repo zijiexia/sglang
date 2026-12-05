@@ -55,8 +55,8 @@ def try_run(attn, fused_out, groups, positions, forward_batch, fp8_q, fp8_idx_q)
     rows = fused_out.shape[0]
     if not (mode.is_decode() or mode.is_target_verify()) or not 0 < rows <= MAX_ROWS:
         return False  # the stock path serves prefill and larger batches
-    if attn.num_kv_heads != 1 or not attn.disable_index_value:
-        return _decline("more than one KV head per rank, or index value heads")
+    if not attn.disable_index_value:
+        return _decline("index value heads")
     loc = forward_batch.out_cache_loc
     if loc is None or positions is None or positions.shape[0] != rows:
         return _decline("positions or cache locations do not match the rows")
@@ -69,7 +69,7 @@ def try_run(attn, fused_out, groups, positions, forward_batch, fp8_q, fp8_idx_q)
     if pool is None or not pool.use_nvfp4_fused_quantize_store:
         return _decline("no NVFP4 MiniMax-M3 KV pool with the fused store")
     main, index = pool.main_pool, pool.index_k_pool
-    if (main.head_num, main.head_dim) != (1, attn.head_dim):
+    if (main.head_num, main.head_dim) != (attn.num_kv_heads, attn.head_dim):
         return _decline("main cache head geometry")
     write_loc, _, _ = unwrap_write_loc(loc)
     slots = write_loc.reshape(-1)
@@ -140,7 +140,7 @@ def reference(attn, qkv, groups, positions, global_scale, page_size):
     )
     from sglang.kernels.ops.kvcache.nvfp4_store_kv_index import nvfp4_store_kv_index
 
-    rows, d = qkv.shape[0], attn.head_dim
+    rows, d, nkv = qkv.shape[0], attn.head_dim, attn.num_kv_heads
     dev = qkv.device
     fp8_q = torch.empty(rows, attn.num_heads, d, dtype=torch.float8_e4m3fn, device=dev)
     fp8_iq = torch.empty(
@@ -162,17 +162,17 @@ def reference(attn, qkv, groups, positions, global_scale, page_size):
         return torch.zeros(*shape, dtype=torch.uint8, device=dev)
 
     bufs = (
-        u8(1, 1, page_size, d // 2),
-        u8(1, 1, page_size, d // 16),
-        u8(1, 1, page_size, d // 2),
-        u8(1, 1, page_size, d // 16),
+        u8(1, nkv, page_size, d // 2),
+        u8(1, nkv, page_size, d // 16),
+        u8(1, nkv, page_size, d // 2),
+        u8(1, nkv, page_size, d // 16),
         u8(1, page_size, d // 2),
         u8(1, page_size, d // 16),
     )
     nq = attn.num_heads
     nvfp4_store_kv_index(
-        qkv[:, nq * d : (nq + 1) * d].reshape(rows, 1, d),
-        qkv[:, (nq + 1) * d : (nq + 2) * d].reshape(rows, 1, d),
+        qkv[:, nq * d : (nq + nkv) * d].reshape(rows, nkv, d),
+        qkv[:, (nq + nkv) * d : (nq + 2 * nkv) * d].reshape(rows, nkv, d),
         qkv[:, -d:],
         *bufs,
         torch.arange(rows, device=dev),
@@ -214,8 +214,8 @@ def _log_compare(
     ]
     names = ("K", "K_sf", "V", "V_sf", "iK", "iK_sf")
     for name, got, want in zip(names, caches, ref):
-        if got.dim() == 4:
-            g, w = got[page, 0, row], want[0, 0, :rows]
+        if got.dim() == 4:  # [rows, kv heads, bytes]
+            g, w = got[page, :, row], want[0, :, :rows].transpose(0, 1)
         else:
             g, w = got[page, row], want[0, :rows]
         parts.append(f"{name}={same(g, w):.6f}")

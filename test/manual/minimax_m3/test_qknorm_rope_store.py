@@ -6,7 +6,8 @@ norms + RoPE with FP8 Q (``minimax_qknorm_rope_grouped_fp8``) and the NVFP4
 store (``nvfp4_store_kv_index``) into a pool laid out as SGLang's MiniMax-M3.1
 page rows. The combined kernel must leave the projection rows, the FP8 Q /
 index-Q and every byte of both caches identical, for the TP4 (16 query heads)
-and TP8 (8 query heads) rank geometries.
+and TP8 (8 query heads) rank geometries with one KV head, and for a rank that
+holds the whole attention (attention DP: 64 query, 4 KV and 4 index-Q heads).
 
     python3 test/manual/minimax_m3/test_qknorm_rope_store.py
 """
@@ -15,7 +16,7 @@ import unittest
 
 import torch
 
-D, NIQ, PAGE, ROT = 128, 1, 128, 64
+D, PAGE, ROT = 128, 128, 64
 MAX_POS, PAGES = 4096, 8
 EPS = 1e-6
 
@@ -28,33 +29,36 @@ class _Pool:
     """One layer's page rows: main [K codes | K scales | V codes | V scales],
     index [codes | scales]; the views are strided inside the wider rows."""
 
-    def __init__(self, dev):
-        b, s = PAGE * D // 2, PAGE * 8
+    def __init__(self, dev, nkv):
+        b, s = nkv * PAGE * D // 2, nkv * PAGE * 8
         # A fill the kernels never write: untouched bytes must stay untouched.
         self.main = torch.full(
             (PAGES, 2 * (b + s)), 0xA5, dtype=torch.uint8, device=dev
         )
-        self.index = torch.full((PAGES, b + s), 0xA5, dtype=torch.uint8, device=dev)
+        self.index = torch.full(
+            (PAGES, PAGE * (D // 2 + 8)), 0xA5, dtype=torch.uint8, device=dev
+        )
         m, i = self.main, self.index
-        self.k = m[:, :b].view(PAGES, 1, PAGE, D // 2)
-        self.ks = m[:, b : b + s].view(PAGES, 1, PAGE, 8)
-        self.v = m[:, b + s : 2 * b + s].view(PAGES, 1, PAGE, D // 2)
-        self.vs = m[:, 2 * b + s :].view(PAGES, 1, PAGE, 8)
-        self.ik = i[:, :b].view(PAGES, PAGE, D // 2)
-        self.iks = i[:, b:].view(PAGES, PAGE, 8)
+        self.k = m[:, :b].view(PAGES, nkv, PAGE, D // 2)
+        self.ks = m[:, b : b + s].view(PAGES, nkv, PAGE, 8)
+        self.v = m[:, b + s : 2 * b + s].view(PAGES, nkv, PAGE, D // 2)
+        self.vs = m[:, 2 * b + s :].view(PAGES, nkv, PAGE, 8)
+        ib = PAGE * D // 2
+        self.ik = i[:, :ib].view(PAGES, PAGE, D // 2)
+        self.iks = i[:, ib:].view(PAGES, PAGE, 8)
 
     def buffers(self):
         return self.k, self.ks, self.v, self.vs, self.ik, self.iks
 
 
 class _Case:
-    NQ = 16
+    NQ, NKV, NIQ = 16, 1, 1
 
     @classmethod
     def setUpClass(cls):
         torch.manual_seed(0)
         dev = "cuda"
-        cls.heads = cls.NQ + 2 + NIQ + 1
+        cls.heads = cls.NQ + 2 * cls.NKV + cls.NIQ + 1
         cls.weights = [(torch.randn(D, device=dev) * 0.1).bfloat16() for _ in range(4)]
         inv = 1.0 / (10000 ** (torch.arange(0, ROT, 2, device=dev).float() / ROT))
         ang = torch.arange(MAX_POS, device=dev).float()[:, None] * inv[None, :]
@@ -62,12 +66,12 @@ class _Case:
         cls.one = torch.ones(1, device=dev)
 
     def _groups(self):
-        nq = self.NQ
+        nq, nkv, niq = self.NQ, self.NKV, self.NIQ
         return [
             (self.weights[0], 0, nq),
-            (self.weights[1], nq, 1),
-            (self.weights[2], nq + 2, NIQ),
-            (self.weights[3], nq + 2 + NIQ, 1),
+            (self.weights[1], nq, nkv),
+            (self.weights[2], nq + 2 * nkv, niq),
+            (self.weights[3], nq + 2 * nkv + niq, 1),
         ]
 
     def _fp8(self, rows, heads):
@@ -81,8 +85,8 @@ class _Case:
             nvfp4_store_kv_index,
         )
 
-        rows, nq = qkv.shape[0], self.NQ
-        q8, iq8 = self._fp8(rows, nq), self._fp8(rows, NIQ)
+        rows, nq, nkv = qkv.shape[0], self.NQ, self.NKV
+        q8, iq8 = self._fp8(rows, nq), self._fp8(rows, self.NIQ)
         minimax_qknorm_rope_grouped_fp8(
             qkv,
             self._groups(),
@@ -94,10 +98,10 @@ class _Case:
             fp8_b=iq8,
             group_b=2,
         )
-        pool = _Pool("cuda")
+        pool = _Pool("cuda", nkv)
         nvfp4_store_kv_index(
-            qkv[:, nq * D : (nq + 1) * D].reshape(rows, 1, D),
-            qkv[:, (nq + 1) * D : (nq + 2) * D].reshape(rows, 1, D),
+            qkv[:, nq * D : (nq + nkv) * D].reshape(rows, nkv, D),
+            qkv[:, (nq + nkv) * D : (nq + 2 * nkv) * D].reshape(rows, nkv, D),
             qkv[:, -D:],
             *pool.buffers(),
             slots,
@@ -112,13 +116,13 @@ class _Case:
         )
 
         rows, nq = qkv.shape[0], self.NQ
-        q8, iq8 = self._fp8(rows, nq), self._fp8(rows, NIQ)
-        pool = _Pool("cuda")
+        q8, iq8 = self._fp8(rows, nq), self._fp8(rows, self.NIQ)
+        pool = _Pool("cuda", self.NKV)
         k, ks, v, vs, ik, iks = pool.buffers()
         minimax_qknorm_rope_nvfp4_store(
             qkv,
             self._groups(),
-            nq + 1,
+            nq + self.NKV,
             self.cos_sin,
             positions,
             EPS,
@@ -144,7 +148,8 @@ class _Case:
                 qkv = (torch.randn(rows, self.heads * D, device=dev) * 2).bfloat16()
                 # Blocks whose scale underflows or is zero, and large values.
                 qkv[0, self.NQ * D : self.NQ * D + 16] = 0
-                qkv[0, (self.NQ + 1) * D : (self.NQ + 1) * D + 32] *= 1e-30
+                v0 = (self.NQ + self.NKV) * D  # the first V head
+                qkv[0, v0 : v0 + 32] *= 1e-30
                 qkv[rows - 1, -D:] *= 300
                 positions = torch.randint(0, MAX_POS, (rows,), device=dev)
                 slots = torch.randperm(PAGES * PAGE, device=dev)[:rows]
@@ -165,8 +170,10 @@ class _Case:
                 )
                 # The store did write: the slots no longer hold the fill.
                 p, r = slots // PAGE, slots % PAGE
-                self.assertFalse(bool((pool_got.ks[p, 0, r] == 0xA5).all()))
-                print(f"nq={self.NQ} rows={rows} identical")
+                for h in range(self.NKV):
+                    self.assertFalse(bool((pool_got.ks[p, h, r] == 0xA5).all()))
+                    self.assertFalse(bool((pool_got.vs[p, h, r] == 0xA5).all()))
+                print(f"nq={self.NQ} nkv={self.NKV} rows={rows} identical")
 
     def test_int32_positions(self):
         rows = 8
@@ -190,6 +197,11 @@ class TestQKNormRopeStoreTP4(_Case, unittest.TestCase):
 @unittest.skipUnless(_sm100(), "needs an SM100 GPU")
 class TestQKNormRopeStoreTP8(_Case, unittest.TestCase):
     NQ = 8
+
+
+@unittest.skipUnless(_sm100(), "needs an SM100 GPU")
+class TestQKNormRopeStoreAttnDP(_Case, unittest.TestCase):
+    NQ, NKV, NIQ = 64, 4, 4
 
 
 if __name__ == "__main__":

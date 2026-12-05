@@ -2597,6 +2597,14 @@ class Envs:
     # Debug: also quantize the norm with mxfp8_quantize on eager calls and log
     # the byte agreement.
     SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE = EnvBool(False)
+    # The same under attention DP with the MegaMoE all-to-all (DEP), where a rank's
+    # MoE output is complete and no boundary kernel runs: the input norm's residual
+    # add + Gemma RMSNorm writes MXFP8 itself. Decode and target-verify, 1-128 rows.
+    # SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE covers it too.
+    SGLANG_MINIMAX_M3_DEP_NORM_MXFP8 = EnvBool(False)
+    # That kernel releases its PDL dependent (the QKV + index GEMM, which waits before
+    # it reads its input) when it starts, not after its last store.
+    SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_EARLY_RELEASE = EnvBool(False)
     # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
     # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
