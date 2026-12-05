@@ -157,6 +157,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        # On a lookup, also probe the pages the device already holds, so the
+        # head of a chain never has an older lease than its tail.
+        self.renew_prefix_on_lookup = bool(
+            extra_config.pop("renew_prefix_on_lookup", False)
+        )
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -246,7 +251,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tuple[list[PoolTransfer], int, list[object], str | None] | None
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
-        self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.stats = {"lookup": 0, "load": 0, "offload": 0, "renew": 0}
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
@@ -298,6 +303,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 len(restorable),
             )
         return restorable
+
+    def renew(self, transfers: list[PoolTransfer]) -> None:
+        expanded = self.pool_group.resolve_transfers(transfers)
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        if not expanded or kv is None or not kv.keys:
+            return
+        self.storage.batch_exists_v2(list(kv.keys), expanded)
+        self.stats["renew"] += 1
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;

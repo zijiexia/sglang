@@ -1017,6 +1017,28 @@ class Envs:
     # Extra attempts for an external-linker prefetch refused for lack of KV
     # slots, each issued once the pool has room for the read. 0 disables.
     SGLANG_LINKER_PREFETCH_REJECTED_RETRIES = EnvInt(2)
+    # Share of the full-attention KV pool that published external-linker
+    # prefetches may keep locked until their request is admitted. 0 disables.
+    SGLANG_LINKER_PREFETCH_HOLD_RATIO = EnvFloat(0.0)
+    # Share of the full-attention KV pool that external-linker prefetches may
+    # reserve: a read is issued only while the slots being read plus the
+    # published prefixes fit in it, and every published prefix then stays
+    # locked until its request is admitted. A request without room waits for
+    # it instead of reading KV that would be evicted. 0 disables; when set it
+    # replaces the hold ratio.
+    SGLANG_LINKER_PREFETCH_RESERVE_RATIO = EnvFloat(0.0)
+    # Longest a queued request waits for reserved room. After it the request
+    # gets one read past the budget if the pool has room, else it is admitted
+    # without a prefetch.
+    SGLANG_LINKER_PREFETCH_RESERVE_WAIT_S = EnvFloat(30.0)
+    # Longest a restored prefix stays held for a request that is not admitted;
+    # after it the prefix is plain cache and its share of the budget is free.
+    SGLANG_LINKER_PREFETCH_RESERVE_HOLD_S = EnvFloat(10.0)
+    # Reserve mode: when admission refuses a queued request for memory, no new
+    # read is issued for this long while the published prefixes are used by
+    # their requests; only after it are prefixes given back. 0 gives them back
+    # at once.
+    SGLANG_LINKER_PREFETCH_RESERVE_YIELD_GRACE_S = EnvFloat(0.0)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

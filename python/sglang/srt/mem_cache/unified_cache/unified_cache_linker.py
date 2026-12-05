@@ -218,6 +218,11 @@ class UnifiedCacheLinker(ABC):
         Local to this rank; the tree intersects the sets across ranks.
         """
 
+    renew_prefix_on_lookup = False
+
+    def renew(self, transfers: list[PoolTransfer]) -> None:
+        """Renew the store leases of pages this rank already holds on device."""
+
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         """Queue a load into the given device indices.
@@ -289,6 +294,8 @@ class _ExternalCachePrefetch:
     discard: bool = False
     # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
     stop_reason: str = ""
+    # Issued again after an earlier attempt of the same request was refused.
+    is_retry: bool = False
 
 
 class _RejectedPrefetch(NamedTuple):
@@ -296,6 +303,30 @@ class _RejectedPrefetch(NamedTuple):
 
     num_tokens: int
     retries_left: int
+
+
+class _HeldPrefetch(NamedTuple):
+    """A published prefetch kept locked until its owner is admitted."""
+
+    node_id: NodeId
+    lock: DecLockRefParams
+    num_tokens: int
+
+
+@dataclass
+class _ReserveWait:
+    """A request whose prefetch waits for room it can keep until admission."""
+
+    req: Req
+    # Restored tokens the read takes, and the room it asks for: those plus the
+    # first chunk the request computes once admitted.
+    num_tokens: int
+    room_tokens: int
+    # What the request still computes once the read has landed.
+    tail_tokens: int
+    since: float
+    # Arrival in line, the same on every rank (clocks are not).
+    order: int
 
 
 class _PendingOffload(NamedTuple):
@@ -370,6 +401,73 @@ class UnifiedCacheLinkerWrapper:
         self.rejected_prefetch_retries = max(
             0, envs.SGLANG_LINKER_PREFETCH_REJECTED_RETRIES.get()
         )
+        # Published prefetches stay locked until their owner is admitted or
+        # leaves, up to this share of the full-attention pool. Off at 0: the
+        # pages are then plain cache another request's allocation may evict.
+        self.prefetch_hold_ratio = min(
+            1.0, max(0.0, envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.get())
+        )
+        self.held_prefetches: dict[CacheRequestHandle, _HeldPrefetch] = {}
+        self.held_prefetch_tokens = 0
+        # Where each published prefetch ended, until its request is admitted.
+        self.published_prefetch_ends: dict[CacheRequestHandle, int] = {}
+        # Reserve mode, off at 0. A prefetch is issued only while what all
+        # prefetches hold (slots being read plus published, locked prefixes)
+        # stays within this share of the full-attention pool and the pool has
+        # room for the read and its request's first chunk. Every published
+        # prefetch is then held, whatever the hold ratio, and a request that
+        # finds no room waits in ``reserve_waiting`` instead of reading KV
+        # that would be evicted before its admission. Waits and holds are
+        # both bounded, see expire_reservations.
+        self.prefetch_reserve_ratio = min(
+            1.0, max(0.0, envs.SGLANG_LINKER_PREFETCH_RESERVE_RATIO.get())
+        )
+        self.prefetch_reserve_wait_s = max(
+            0.0, envs.SGLANG_LINKER_PREFETCH_RESERVE_WAIT_S.get()
+        )
+        # A held prefix is protected this long. A request the policy keeps
+        # passing over would otherwise pin its share of the budget for good.
+        self.prefetch_reserve_hold_s = max(
+            0.0, envs.SGLANG_LINKER_PREFETCH_RESERVE_HOLD_S.get()
+        )
+        # A queued request admission refused for memory pauses new reads for
+        # this long before any published prefix is given back to it.
+        self.prefetch_reserve_yield_grace_s = max(
+            0.0, envs.SGLANG_LINKER_PREFETCH_RESERVE_YIELD_GRACE_S.get()
+        )
+        self.refused_request: Optional[CacheRequestHandle] = None
+        self.refused_since = 0.0
+        self.refusal_grace_over = False
+        # Requests waiting for room. Room goes first to the one with the least
+        # left to compute after its read, the one admission takes next.
+        self.reserve_waiting: dict[CacheRequestHandle, _ReserveWait] = {}
+        self.reserve_wait_count = 0
+        # Requests whose wait ran out: no further read is tried for them.
+        self.reserve_expired: set[CacheRequestHandle] = set()
+        # The one read issued past the budget for a request whose wait ran out.
+        self.overbudget_request: Optional[CacheRequestHandle] = None
+        # When each hold began, on this rank's clock.
+        self.hold_since: dict[CacheRequestHandle, float] = {}
+        # Waits and holds are checked for expiry once per this many passes.
+        self.reserve_expiry_period = 4
+        self.reserve_expiry_tick = 0
+        self.reserve_last_report = 0.0
+        # The pool is empty here, so this is its whole size.
+        self.full_pool_tokens = self._kv_room() if self.prefetch_reserve_ratio else 0
+        # One prefill chunk, set by the scheduler; caps the first-chunk room.
+        self.running_chunk_tokens: Optional[int] = None
+        if self.prefetch_reserve_ratio > 0:
+            logger.info(
+                "External linker prefetch reserve mode: pool=%d tokens, "
+                "budget=%d tokens (ratio %.2f), wait=%.1fs, hold=%.1fs, "
+                "yield grace=%.1fs",
+                self.full_pool_tokens,
+                self._reserve_budget(),
+                self.prefetch_reserve_ratio,
+                self.prefetch_reserve_wait_s,
+                self.prefetch_reserve_hold_s,
+                self.prefetch_reserve_yield_grace_s,
+            )
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -444,11 +542,26 @@ class UnifiedCacheLinkerWrapper:
             ),
         )
 
-    def prefetch(self, req: Req) -> None:
-        """Stage a queued request; publish only after all ranks succeed."""
+    def prefetch(self, req: Req, *, over_budget: bool = False) -> None:
+        """Stage a queued request; publish only after all ranks succeed.
+
+        ``over_budget`` is the last attempt of a request whose wait for reserved
+        room ran out: the read is issued if the pool has room, whatever the
+        reserve budget says, and is never deferred again.
+        """
         if self.load_mode != "prefetch":
             return
         request = req.cache_request_handle
+        for previous in list(self.reserve_waiting):
+            if previous.rid == request.rid and previous != request:
+                del self.reserve_waiting[previous]
+        self.reserve_expired = {
+            previous
+            for previous in self.reserve_expired
+            if previous.rid != request.rid or previous == request
+        }
+        if request in self.reserve_expired and not over_budget:
+            return
         for previous in self.prefetches:
             if previous.rid == request.rid and previous != request:
                 self._cancel_prefetch(previous, reason="released")
@@ -456,6 +569,9 @@ class UnifiedCacheLinkerWrapper:
             if previous.rid == request.rid and previous != request:
                 del self.deferred_prefetches[previous]
                 self.rejected_prefetches.pop(previous, None)
+        for previous in list(self.held_prefetches):
+            if previous.rid == request.rid and previous != request:
+                self._release_hold(previous, "replaced")
         if self.cache.disable or request in self.prefetches:
             return
         if self.protected_continuation is not None:
@@ -463,6 +579,7 @@ class UnifiedCacheLinkerWrapper:
             self.deferred_prefetches[request] = None
             return
         rejected = self.rejected_prefetches.pop(request, None)
+        waiting = self.reserve_waiting.pop(request, None)
         retries_left = (
             self.rejected_prefetch_retries
             if rejected is None
@@ -498,10 +615,22 @@ class UnifiedCacheLinkerWrapper:
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("lookup")
             restorable = []
-        pages = self._sync_restorable_prefix(
+        lengths = self._sync_restorable_lengths(
             restorable, num_pages=len(hashes), device_hit_pages=0
         )
+        pages = lengths[-1] if lengths else 0
         self._record_lookup(len(hashes) * page, pages * page)
+        self._renew_device_prefix(req, start // page)
+        if pages and self.prefetch_reserve_ratio > 0:
+            pages = self._reserve_room(
+                req,
+                start,
+                lengths,
+                waiting=waiting,
+                first_attempt=waiting is None and rejected is None,
+                over_budget=over_budget,
+            )
+        self._set_reserve_gauges()
         if not pages:
             return
         end = start + pages * page
@@ -512,8 +641,11 @@ class UnifiedCacheLinkerWrapper:
             [],
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
+            is_retry=rejected is not None,
         )
         self.prefetches[request] = state
+        if self.prefetch_reserve_ratio > 0:
+            self._count_reservation("issued")
         try:
             for component in self._components:
                 transfer = component.build_external_linker_transfer(
@@ -539,9 +671,276 @@ class UnifiedCacheLinkerWrapper:
                     pages * page, retries_left - 1
                 )
                 self.deferred_prefetches[request] = None
+            elif rejected is not None:
+                self._count_retry("exhausted")
+        self._set_reserve_gauges()
+
+    # ---- reserve mode: read only what the pool can keep until admission ----
+
+    def reserved_tokens(self) -> int:
+        """Full-attention tokens prefetch owns: being read, or published and held."""
+        return self.prefetch_size(PoolName.KV) + self.held_prefetch_tokens
+
+    def _reserve_budget(self) -> int:
+        return int(self.prefetch_reserve_ratio * self.full_pool_tokens)
+
+    def _reserve_fits(self, num_tokens: int, room_tokens: int) -> bool:
+        """Rank-identical: the pool, the tree and the prefetch set are the same
+        on every rank of the attention group."""
+        return (
+            not self._reserve_paused()
+            and self.reserved_tokens() + num_tokens <= self._reserve_budget()
+            and self._kv_room() >= room_tokens
+        )
+
+    def _reserve_paused(self) -> bool:
+        """A queued request was refused for memory and its grace is running:
+        no read is issued, so the pool drains to it as holds are used."""
+        return self.refused_request is not None and not self.refusal_grace_over
+
+    def _clear_refusal(self) -> None:
+        self.refused_request = None
+        self.refusal_grace_over = False
+
+    def _spare_holds(self, request: CacheRequestHandle) -> bool:
+        """Whether a refusal of ``request`` leaves the holds alone for now.
+        Rank-identical: the grace verdict comes from expire_reservations."""
+        if self.prefetch_reserve_ratio <= 0 or self.prefetch_reserve_yield_grace_s <= 0:
+            return False
+        if self.refused_request is None:
+            self.refused_request = request
+            self.refused_since = time.perf_counter()
+            self.refusal_grace_over = False
+            self._count_reservation("yield_paused")
+        return not self.refusal_grace_over
+
+    def _first_chunk_tokens(self, req: Req, end: int) -> int:
+        tail = max(0, len(req.full_untruncated_fill_ids) - end)
+        chunk = self.running_chunk_tokens
+        return min(tail, chunk) if chunk is not None and chunk > 0 else tail
+
+    def _reserve_room(
+        self,
+        req: Req,
+        start: int,
+        lengths: list[int],
+        *,
+        waiting: Optional[_ReserveWait],
+        first_attempt: bool,
+        over_budget: bool,
+    ) -> int:
+        """Pages of ``req``'s restorable prefix to read now; 0 to read nothing.
+
+        The read is issued only if its tokens fit the reserve budget and the
+        pool has room for them and for the request's first chunk. Otherwise the
+        request waits for room. A prefix the budget can never hold is cut to
+        the longest restorable length that fits (a partial restore) or, when
+        there is none, left to be computed. A request that already holds a
+        restored prefix never waits for more: it runs on what it has.
+        """
+        page = self.cache.page_size
+        request = req.cache_request_handle
+        held = self.held_prefetches.get(request)
+        limit = min(
+            self._reserve_budget() - (held.num_tokens if held is not None else 0),
+            self.full_pool_tokens - self._first_chunk_tokens(req, start),
+        )
+        pages = lengths[-1]
+        if pages * page > limit and not over_budget:
+            pages = max((n for n in lengths if n * page <= limit), default=0)
+            if first_attempt:
+                self._count_reservation(
+                    "fallback_partial" if pages else "fallback_compute"
+                )
+            if not pages:
+                return 0
+        num_tokens = pages * page
+        tail_tokens = max(0, len(req.full_untruncated_fill_ids) - start - num_tokens)
+        room_tokens = num_tokens + self._first_chunk_tokens(req, start + num_tokens)
+        if over_budget:
+            if self._reserve_paused():
+                return 0
+            return pages if self._kv_room() >= room_tokens else 0
+        if self._reserve_fits(num_tokens, room_tokens):
+            return pages
+        if held is not None:
+            return 0
+        if waiting is None:
+            self.reserve_wait_count += 1
+            waiting = _ReserveWait(
+                req, 0, 0, 0, time.perf_counter(), self.reserve_wait_count
+            )
+            self._count_reservation("deferred")
+        self.reserve_waiting[request] = replace(
+            waiting,
+            req=req,
+            num_tokens=num_tokens,
+            room_tokens=room_tokens,
+            tail_tokens=tail_tokens,
+        )
+        return 0
+
+    def _issue_reserve_waiting(self, waiting_queue: Sequence[Req]) -> None:
+        """Issue the read of every waiting request that fits, the one with the
+        least left to compute first (then the one that came first). One that
+        does not fit is passed over, so a large prefix at the front never keeps
+        room from the requests behind it; its own wait is bounded by expiry. A
+        request not in the queue yet (still bootstrapping) is passed over too."""
+        if self._reserve_paused():
+            return
+        queued = {req.cache_request_handle for req in waiting_queue}
+        in_line = sorted(
+            (
+                item
+                for item in self.reserve_waiting.items()
+                if item[0] in queued and item[0] not in self.prefetches
+            ),
+            key=lambda item: (item[1].tail_tokens, item[1].order),
+        )
+        spare = self._reserve_budget() - self.reserved_tokens()
+        room = self._kv_room()
+        for request, waiting in in_line:
+            # Rank-identical: the pool, the tree and the prefetch set are the
+            # same on every rank, so all ranks enter the same lookups.
+            if waiting.num_tokens > spare or waiting.room_tokens > room:
+                continue
+            self.prefetch(waiting.req)
+            spare = self._reserve_budget() - self.reserved_tokens()
+            room = self._kv_room()
+
+    def expire_reservations(self, waiting_queue: Sequence[Req] = ()) -> None:
+        """End the holds and the waits that lasted longer than their bounds.
+
+        Runs from the scheduling pass itself: admission may never reach a
+        request the policy ranks last, so neither its wait nor its hold can
+        end there. A hold that ends becomes plain cache and gives its share of
+        the budget back. A request whose wait ends is served like any other if
+        it fits now; if not it gets one read past the budget when the pool has
+        room and no other such read is out; otherwise it is admitted without a
+        prefetch. Decided by any rank's clock.
+        """
+        if self.prefetch_reserve_ratio <= 0:
+            return
+        self.reserve_expiry_tick += 1
+        if self.reserve_expiry_tick % self.reserve_expiry_period:
+            return
+        waits = sorted(self.reserve_waiting.items(), key=lambda item: item[1].order)
+        holds = list(self.held_prefetches)
+        paused = self._reserve_paused()
+        if not waits and not holds and not paused:
+            return
+        now = time.perf_counter()
+        self._report_reserve_state(now, waits, waiting_queue)
+        expired = torch.tensor(
+            [now - waiting.since > self.prefetch_reserve_wait_s for _, waiting in waits]
+            + [
+                now - self.hold_since.get(request, now) > self.prefetch_reserve_hold_s
+                for request in holds
+            ]
+            + [
+                paused
+                and now - self.refused_since > self.prefetch_reserve_yield_grace_s
+            ],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
+        flags = expired.tolist()
+        if flags.pop():
+            # The refused request is still queued: holds are given back to it
+            # from its next refusal on, and reads may be issued again.
+            self.refusal_grace_over = True
+            self._count_reservation("yield_grace_expired")
+        for request, flag in zip(holds, flags[len(waits) :]):
+            if flag:
+                self._release_hold(request, "expired")
+        for (request, waiting), flag in zip(waits, flags):
+            if not flag:
+                continue
+            can_read = (
+                request not in self.prefetches and self.protected_continuation is None
+            )
+            if can_read and self._reserve_fits(waiting.num_tokens, waiting.room_tokens):
+                # Room appeared in this very pass, from the holds that ended.
+                self.prefetch(waiting.req)
+                if request not in self.reserve_waiting:
+                    continue
+            del self.reserve_waiting[request]
+            self.reserve_expired.add(request)
+            outcome = "fallback_expired"
+            if (
+                can_read
+                and not self._overbudget_out()
+                and self._kv_room() >= waiting.room_tokens
+            ):
+                self.prefetch(waiting.req, over_budget=True)
+                if request in self.prefetches:
+                    self.overbudget_request = request
+                    outcome = "fallback_overbudget"
+            self._count_reservation(outcome)
+        self._set_reserve_gauges()
+
+    def _overbudget_out(self) -> bool:
+        request = self.overbudget_request
+        if request is None:
+            return False
+        if request in self.prefetches or request in self.held_prefetches:
+            return True
+        self.overbudget_request = None
+        return False
+
+    def _report_reserve_state(
+        self, now: float, waits, waiting_queue: Sequence[Req]
+    ) -> None:
+        """One log line per 10 s while requests wait: what holds the room."""
+        if not waits or now - self.reserve_last_report < 10.0:
+            return
+        self.reserve_last_report = now
+        needs = [waiting.num_tokens for _, waiting in waits]
+        queued = {req.cache_request_handle for req in waiting_queue}
+        largest = max(
+            self.held_prefetches.items(),
+            key=lambda item: item[1].num_tokens,
+            default=None,
+        )
+        logger.info(
+            "Linker prefetch reserve: waiting=%d (in queue %d, oldest %.1fs, "
+            "need min=%d max=%d) reading=%d tokens in %d reads, held=%d tokens in "
+            "%d holds (%d owners in queue, oldest %.1fs, largest %d tokens for "
+            "%.1fs) budget=%d room=%d paused=%d",
+            len(waits),
+            sum(request in queued for request, _ in waits),
+            now - min(waiting.since for _, waiting in waits),
+            min(needs),
+            max(needs),
+            self.prefetch_size(PoolName.KV),
+            len(self.prefetches),
+            self.held_prefetch_tokens,
+            len(self.held_prefetches),
+            sum(request in queued for request in self.held_prefetches),
+            now - min(self.hold_since.values(), default=now),
+            largest[1].num_tokens if largest is not None else 0,
+            now - self.hold_since.get(largest[0], now) if largest is not None else 0,
+            self._reserve_budget(),
+            self._kv_room(),
+            self._reserve_paused(),
+        )
+
+    def _count_reservation(self, outcome: str) -> None:
+        if self.metrics is not None:
+            self.metrics.increment_linker_prefetch_reservations(outcome)
+
+    def _set_reserve_gauges(self) -> None:
+        if self.metrics is not None and self.prefetch_reserve_ratio > 0:
+            self.metrics.set_linker_prefetch_reserved(
+                self.reserved_tokens(), len(self.reserve_waiting)
+            )
 
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         state = self.prefetches.get(request)
+        if state is None and request in self.reserve_waiting:
+            # Waiting for room: admitting it now would compute the whole prefix.
+            # expire_reservations bounds the wait.
+            return False
         if state is None or state.discard:
             return True
         policy = self.cache.prefetch_stop_policy
@@ -578,10 +977,19 @@ class UnifiedCacheLinkerWrapper:
                 state.future.cancel()
 
     def report_continuation(
-        self, *, request: CacheRequestHandle, admitted: bool, parked_for_memory: bool
+        self,
+        *,
+        request: CacheRequestHandle,
+        admitted: bool,
+        parked_for_memory: bool,
+        need_tokens: Optional[int] = None,
     ) -> None:
         """Admission's verdict on the chunked continuation this pass. One parked
-        for lack of memory outranks every speculative read."""
+        for lack of memory outranks every speculative read.
+
+        In reserve mode with ``need_tokens`` (its next chunk) the latest holds
+        go first and only until the pool has that much room; reads in flight
+        are cancelled only if the holds were not enough."""
         if self.load_mode != "prefetch":
             return
         if admitted:
@@ -592,12 +1000,19 @@ class UnifiedCacheLinkerWrapper:
             return
         self.protected_continuation = request
         self.protected_continuation_admitted = False
+        if self.prefetch_reserve_ratio > 0 and need_tokens is not None:
+            if self.yield_holds(keep=request, need_tokens=need_tokens):
+                self._count_reservation("yield_continuation")
+            if self._kv_room() >= need_tokens:
+                return
         # Cancelled reads free their slots through check_prefetch_events once
         # every rank has stopped writing; each owner gets one retry afterwards.
         for victim, state in self.prefetches.items():
             if not state.discard:
                 self._cancel_prefetch(victim)
                 self.deferred_prefetches[victim] = None
+        if self.yield_holds() and self.prefetch_reserve_ratio > 0:
+            self._count_reservation("yield_continuation")
 
     def release_protection(
         self, *, chunked_request: Optional[CacheRequestHandle]
@@ -619,7 +1034,12 @@ class UnifiedCacheLinkerWrapper:
         """Give each deferred request still waiting its prefetch attempt, in
         queue order, once no continuation is protected. One whose last attempt
         was refused waits until the KV pool can hold its read."""
-        if self.protected_continuation is not None or not self.deferred_prefetches:
+        self.expire_reservations(waiting_queue)
+        if self.protected_continuation is not None:
+            return
+        if self.reserve_waiting:
+            self._issue_reserve_waiting(waiting_queue)
+        if not self.deferred_prefetches:
             return
         room = self._kv_room() if self.rejected_prefetches else 0
         for req in waiting_queue:
@@ -643,8 +1063,116 @@ class UnifiedCacheLinkerWrapper:
         return storage.available_units(sub_pool) + self.cache.full_evictable_size()
 
     def revoke_deferred_prefetch(self, request: CacheRequestHandle) -> None:
+        """The request was admitted: it holds its own prefix from here on."""
         self.deferred_prefetches.pop(request, None)
-        self.rejected_prefetches.pop(request, None)
+        self.reserve_waiting.pop(request, None)
+        self.reserve_expired.discard(request)
+        if request == self.refused_request:
+            self._clear_refusal()
+        if self.rejected_prefetches.pop(request, None) is not None:
+            self._count_retry("revoked")
+        self._release_hold(request, "admitted")
+
+    def _count_retry(self, outcome: str) -> None:
+        if self.metrics is not None:
+            self.metrics.increment_linker_prefetch_retries(outcome)
+
+    def _hold_prefetch(
+        self, request: CacheRequestHandle, node_id: NodeId, num_tokens: int
+    ) -> None:
+        if request in self.held_prefetches:
+            return
+        if self.prefetch_reserve_ratio <= 0:
+            # Reserve mode bounded the read when it was issued instead.
+            if self.prefetch_hold_ratio <= 0:
+                return
+            storage, sub_pool = self.cache.components[
+                ComponentType.FULL
+            ].storage_and_sub_pool()
+            capacity = (
+                storage.available_units(sub_pool)
+                + self.cache.full_evictable_size()
+                + self.cache.full_protected_size()
+            )
+            if (
+                self.held_prefetch_tokens + num_tokens
+                > self.prefetch_hold_ratio * capacity
+            ):
+                self._count_hold("capped")
+                return
+        lock = self.cache.inc_lock_ref(node_id).to_dec_params()
+        self.held_prefetches[request] = _HeldPrefetch(node_id, lock, num_tokens)
+        self.held_prefetch_tokens += num_tokens
+        if self.prefetch_reserve_ratio > 0:
+            self.hold_since[request] = time.perf_counter()
+
+    def _release_hold(self, request: CacheRequestHandle, outcome: str) -> None:
+        held = self.held_prefetches.pop(request, None)
+        if held is not None:
+            self.hold_since.pop(request, None)
+            self.held_prefetch_tokens -= held.num_tokens
+            self.cache.dec_lock_ref(held.node_id, held.lock)
+            self._count_hold(outcome)
+            if self.prefetch_reserve_ratio > 0:
+                self._count_reservation(
+                    {
+                        "admitted": "used",
+                        "yielded": "yielded",
+                        "expired": "hold_expired",
+                    }.get(outcome, "released")
+                )
+                self._set_reserve_gauges()
+
+    def _count_hold(self, outcome: str) -> None:
+        if self.metrics is not None:
+            self.metrics.increment_linker_prefetch_holds(outcome)
+
+    def yield_holds(
+        self,
+        keep: Optional[CacheRequestHandle] = None,
+        need_tokens: Optional[int] = None,
+    ) -> int:
+        """Admission lacked KV for a request: give back held prefetches so a
+        hold never starves the queue. Returns how many were given back.
+
+        With ``need_tokens`` the latest holds go first and the rest stay once
+        the pool has that much room; at least one always goes, so each refused
+        pass makes progress. Without it every other hold goes.
+        """
+        released = 0
+        for request in reversed(list(self.held_prefetches)):
+            if request == keep:
+                continue
+            if need_tokens is not None and released and self._kv_room() >= need_tokens:
+                break
+            self._release_hold(request, "yielded")
+            released += 1
+        return released
+
+    def yield_holds_for(self, req: Req, chunk_size: Optional[int] = None) -> None:
+        """Admission lacked KV for ``req``: give back other requests' holds
+        until the pool has room for what it computes next, one chunk at most.
+
+        With a yield grace the holds stay for now: new reads pause instead, and
+        the pool drains to ``req`` as the held prefixes are used. They are given
+        back only if it is still refused when the grace has run out."""
+        if self._spare_holds(req.cache_request_handle):
+            return
+        need = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if chunk_size is not None and chunk_size > 0:
+            need = min(need, chunk_size)
+        if self.yield_holds(keep=req.cache_request_handle, need_tokens=max(need, 0)):
+            if self.prefetch_reserve_ratio > 0:
+                self._count_reservation("yield_admission")
+
+    def record_admitted_prefix(
+        self, request: CacheRequestHandle, prefix_len: int
+    ) -> None:
+        """Count published prefetch tokens the request no longer matched at its
+        first admission. Later chunks of the same request are not counted."""
+        end = self.published_prefetch_ends.pop(request, None)
+        if end is not None and self.metrics is not None and end > prefix_len:
+            self.metrics.increment_linker_prefetch_lost_tokens(end - prefix_len)
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
@@ -694,6 +1222,8 @@ class UnifiedCacheLinkerWrapper:
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
                 )
+                if self.prefetch_reserve_ratio > 0:
+                    self._count_reservation("released")
                 return
             by_pool = {t.name: t for _, t in state.component_transfers}
             storage = self.cache.kv_storage()
@@ -735,10 +1265,47 @@ class UnifiedCacheLinkerWrapper:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
+            if state.is_retry:
+                self._count_retry("published")
+            self.published_prefetch_ends[request] = end
+            if inserted.last_device_node is not None:
+                self._hold_prefetch(request, inserted.last_device_node, len(full))
+            elif self.prefetch_reserve_ratio > 0:
+                self._count_reservation("released")
             if self.metrics is not None:
                 self.metrics.increment_linker_load_tokens(len(full), "prefetch")
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+            self._set_reserve_gauges()
+
+    def _renew_device_prefix(self, req: Req, device_pages: int) -> None:
+        """Renew the store leases of the prefix the device holds for ``req``.
+
+        Lookups probe only what the device lacks, so without this the head of a
+        chain keeps the oldest lease in the store and is evicted before its
+        tail, which then cannot be restored.
+        """
+        if not device_pages or not self.cache_linker.renew_prefix_on_lookup:
+            return
+        cache = self.cache
+        hashes = (
+            cache.get_prefix_hash_values(req.last_node)
+            + cache.tree_core.get_hash_values(req.last_node)
+        )[:device_pages]
+        if len(hashes) < device_pages:
+            return
+        transfers = [
+            c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
+            for c in self._components
+        ]
+        if any(t is None for t in transfers):
+            return
+        try:
+            self.cache_linker.renew(transfers)
+        except Exception:
+            logger.warning("External linker prefix renewal failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("renew")
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
@@ -754,15 +1321,21 @@ class UnifiedCacheLinkerWrapper:
         length that only some ranks can restore. On a 0/1 mask MIN is AND, which
         makes the reduction an intersection.
         """
+        lengths = self._sync_restorable_lengths(
+            restorable, num_pages=num_pages, device_hit_pages=device_hit_pages
+        )
+        return lengths[-1] if lengths else 0
+
+    def _sync_restorable_lengths(
+        self, restorable: list[int], *, num_pages: int, device_hit_pages: int
+    ) -> list[int]:
+        """Every prefix length all ranks can restore, in ascending order."""
         mask = torch.zeros(num_pages + 1, dtype=torch.int)
         for pages in restorable:
             if device_hit_pages < pages <= num_pages:
                 mask[pages] = 1
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
-        common = mask.nonzero()
-        if common.numel() == 0:
-            return 0
-        return int(common[-1].item())
+        return mask.nonzero().flatten().tolist()
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int
@@ -1080,6 +1653,12 @@ class UnifiedCacheLinkerWrapper:
         self._clear_protection()
         self.deferred_prefetches.clear()
         self.rejected_prefetches.clear()
+        self.reserve_waiting.clear()
+        self.reserve_expired.clear()
+        self.overbudget_request = None
+        self._clear_refusal()
+        self.yield_holds()
+        self.published_prefetch_ends.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
@@ -1097,6 +1676,12 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         self.deferred_prefetches.pop(request, None)
         self.rejected_prefetches.pop(request, None)
+        self.reserve_waiting.pop(request, None)
+        self.reserve_expired.discard(request)
+        if request == self.refused_request:
+            self._clear_refusal()
+        self._release_hold(request, "released")
+        self.published_prefetch_ends.pop(request, None)
         if request == self.protected_continuation:
             self._clear_protection()
         self._cancel_prefetch(request, reason="released")

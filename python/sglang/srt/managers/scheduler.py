@@ -1477,6 +1477,9 @@ class Scheduler(
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
+        if self.enable_unified_cache_external_linker:
+            # Reserve-mode prefetches leave room for their request's first chunk.
+            self.tree_cache.linker.running_chunk_tokens = self.chunked_prefill_size
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
@@ -4630,6 +4633,12 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
+    def _next_chunk_tokens(self, req: Req) -> int:
+        """Tokens the next chunk of ``req`` computes, one chunk at most."""
+        need = max(0, len(req.full_untruncated_fill_ids) - req.prefix_len)
+        chunk = self.chunked_prefill_size
+        return min(need, chunk) if chunk is not None and chunk > 0 else need
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4821,6 +4830,7 @@ class Scheduler(
                 request=resumed_req.cache_request_handle,
                 admitted=any(r is resumed_req for r in adder.can_run_list),
                 parked_for_memory=adder.continuation_parked_for_memory,
+                need_tokens=self._next_chunk_tokens(resumed_req),
             )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
@@ -4949,6 +4959,10 @@ class Scheduler(
                     self._drop_unadmitted_match(req)
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
+                        if self.enable_unified_cache_external_linker:
+                            self.tree_cache.linker.yield_holds_for(
+                                req, self.chunked_prefill_size
+                            )
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
@@ -4994,6 +5008,9 @@ class Scheduler(
             for req in can_run_list:
                 self.tree_cache.linker.revoke_deferred_prefetch(
                     req.cache_request_handle
+                )
+                self.tree_cache.linker.record_admitted_prefix(
+                    req.cache_request_handle, req.prefix_len
                 )
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]
