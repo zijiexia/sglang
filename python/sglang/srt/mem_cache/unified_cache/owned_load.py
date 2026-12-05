@@ -522,6 +522,11 @@ class OwnedLoads:
         load = self.loads.get(request)
         return load is not None and load.ready and not load.discard
 
+    def ready_end(self, request: CacheRequestHandle) -> int:
+        """Absolute end of the request's landed load, or 0 without one."""
+        load = self.loads.get(request)
+        return load.end if load is not None and load.ready and not load.discard else 0
+
     def ready_first(self, candidates: Iterable[Req]) -> list[Req]:
         """Requests whose load has landed, in landing order, then the rest."""
         candidates = list(candidates)

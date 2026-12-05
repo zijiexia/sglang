@@ -3517,6 +3517,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def staged_storage_prefix_end(self, request: CacheRequestHandle) -> int:
         if self.buffer_pipeline is None:
+            if self.linker is not None and self.linker.owned is not None:
+                # A landed owned load is the request's prefix in all but the
+                # tree: rank the request by what it has left to compute.
+                return self.linker.owned.ready_end(request)
             return 0
         return self.buffer_pipeline.staged_prefix_end(request)
 

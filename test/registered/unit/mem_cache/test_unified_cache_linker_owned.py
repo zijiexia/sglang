@@ -345,6 +345,7 @@ class TestLinkerOwnedLoad(CustomTestCase):
         req = self._request("a")
         handle = req.cache_request_handle
         self._enqueue(cache, req)
+        assert cache.staged_storage_prefix_end(handle) == 0
         # Nothing is read or taken at arrival.
         assert not backend.prefetch.called and self._free(allocator) == KV
         assert not cache.check_prefetch_progress(handle)
@@ -364,6 +365,8 @@ class TestLinkerOwnedLoad(CustomTestCase):
         backend.futures[0].set_result(True)
         cache.check_hicache_events()
         assert owned.is_ready(handle) and cache.check_prefetch_progress(handle)
+        # Policies that rank by remaining work see the load as cached prefix.
+        assert cache.staged_storage_prefix_end(handle) == 6
         # Landed KV is still outside the tree: eviction cannot reach it.
         cache.evict(EvictParams(num_tokens=KV))
         assert self._free(allocator) == KV - 6
