@@ -2062,17 +2062,22 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # MXFP8 input for the batches forward() arms it for.
         self._dep_norm_mxfp8 = False
         if self.use_gemma_norm:
-            input_norm_cls = GemmaRMSNorm
-            if _is_cuda and self.self_attn.is_sparse_attention_layer:
+            input_norm_cls = post_norm_cls = GemmaRMSNorm
+            if _is_cuda:
                 from sglang.srt.models.minimax_common.nvidia import norm_mxfp8
 
                 if norm_mxfp8.dep_applies():
-                    input_norm_cls = norm_mxfp8.DepInputNorm
-                    self._dep_norm_mxfp8 = True
+                    # SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW: the layer's
+                    # other norms run one row per CTA at 1-128 rows.
+                    if envs.SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW.get():
+                        input_norm_cls = post_norm_cls = norm_mxfp8.DepWideNorm
+                    if self.self_attn.is_sparse_attention_layer:
+                        input_norm_cls = norm_mxfp8.DepInputNorm
+                        self._dep_norm_mxfp8 = True
             self.input_layernorm = input_norm_cls(
                 config.hidden_size, eps=config.rms_norm_eps
             )
-            self.post_attention_layernorm = GemmaRMSNorm(
+            self.post_attention_layernorm = post_norm_cls(
                 config.hidden_size, eps=config.rms_norm_eps
             )
         else:

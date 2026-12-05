@@ -38,8 +38,14 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 
 logger = logging.getLogger(__name__)
 
-_compare_calls = 0
+_compare_calls: dict = {}
 _declined: set = set()
+
+
+def _log_this_compare(kind: str) -> bool:
+    """The first 800 compares of a kind, then every 200th."""
+    calls = _compare_calls[kind] = _compare_calls.get(kind, 0) + 1
+    return calls <= 800 or calls % 200 == 0
 
 
 def _decline(why: str) -> bool:
@@ -94,6 +100,10 @@ def _early_release() -> bool:
     return envs.SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_EARLY_RELEASE.get()
 
 
+def _threads_per_row() -> int:
+    return envs.SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW.get()
+
+
 def dep_applies() -> bool:
     """Attention DP + MegaMoE all-to-all with the DEP flag set."""
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -135,14 +145,23 @@ class DepInputNorm(GemmaRMSNorm):
                 why = f"norm weight is {self.weight.dtype}"
             else:
                 try:
-                    kernel.precompile(x.shape[-1], 1.0, x.device, _early_release())
+                    kernel.precompile(
+                        x.shape[-1],
+                        1.0,
+                        x.device,
+                        _early_release(),
+                        _threads_per_row(),
+                    )
                 except Exception as e:  # noqa: BLE001 - any build failure declines
                     why = f"kernel build failed: {e!r}"
             self._usable = why is None
             if why is not None:
                 _decline(f"layer {layer.layer_id}: {why}")
-        if not self._usable or x.shape[0] > kernel.MAX_ROWS:
-            return False  # larger batches are the stock norm's
+        if not self._usable:
+            return False
+        if x.shape[0] > kernel.MAX_ROWS:
+            # Larger batches are the stock norm's, and the unfused front's.
+            return _decline(f"more than {kernel.MAX_ROWS} rows ({x.shape[0]})")
         return kernel.supports(x, residual) or _decline(
             f"rows {tuple(x.shape)} {x.dtype}, contiguous "
             f"{x.is_contiguous()} / {residual.is_contiguous()}"
@@ -182,6 +201,7 @@ class DepInputNorm(GemmaRMSNorm):
             weight_bias=1.0,
             # The next launch is the QKV + index GEMM.
             early_release=_early_release(),
+            threads_per_row=_threads_per_row(),
         )
         if compare:
             normed, stock_residual = before
@@ -194,6 +214,84 @@ class DepInputNorm(GemmaRMSNorm):
             )
             _log_compare(layer, normed, data, scales, f" residual same={same:.6f}")
         return NormMxfp8Output(data, scales), residual
+
+
+class DepWideNorm(GemmaRMSNorm):
+    """A Gemma norm under DEP whose residual add + norm of 1-128 rows runs one
+    row per CTA (SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW threads). Same
+    bytes as the stock norm, which takes every other call."""
+
+    _usable: Optional[bool] = None
+    _announced = False
+
+    def _takes(self, x, residual) -> bool:
+        from sglang.kernels.ops.layernorm import add_rmsnorm_mxfp8_cute as kernel
+
+        if x.dim() != 2 or x.shape[0] > kernel.MAX_ROWS:
+            return False
+        if self._usable is None:
+            why = None
+            if self.weight.dtype != torch.bfloat16:
+                why = f"norm weight is {self.weight.dtype}"
+            else:
+                try:
+                    kernel.precompile(
+                        x.shape[-1], 1.0, x.device, False, _threads_per_row(), False
+                    )
+                except Exception as e:  # noqa: BLE001 - any build failure declines
+                    why = f"kernel build failed: {e!r}"
+            self._usable = why is None
+            if why is not None:
+                _decline(f"wide norm: {why}")
+        return self._usable and kernel.supports(x, residual)
+
+    def forward(self, x, residual=None, post_residual_addition=None, **kwargs):
+        if (
+            residual is None
+            or post_residual_addition is not None
+            or kwargs
+            or not self._takes(x, residual)
+        ):
+            return super().forward(x, residual, post_residual_addition, **kwargs)
+        from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import add_rmsnorm
+
+        if not DepWideNorm._announced:
+            DepWideNorm._announced = True
+            logger.info(
+                "MiniMax-M3 DEP norm: %d threads per row (first: %d rows)",
+                _threads_per_row(),
+                x.shape[0],
+            )
+        compare = (
+            envs.SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE.get()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        before = (x.clone(), residual.clone()) if compare else None
+        add_rmsnorm(
+            x,
+            residual,
+            self.weight.data,
+            self.variance_epsilon,
+            weight_bias=1.0,
+            threads_per_row=_threads_per_row(),
+        )
+        if compare:
+            _log_wide_compare(x, residual, *super().forward(*before))
+        return x, residual
+
+
+def _log_wide_compare(x, residual, stock_x, stock_residual) -> None:
+    if not _log_this_compare("wide"):
+        return
+    same = [
+        (a.view(torch.int16) == b.view(torch.int16)).float().mean().item()
+        for a, b in ((x, stock_x), (residual, stock_residual))
+    ]
+    logger.info(
+        "m3_norm_wide compare rows=%d norm same=%.6f residual same=%.6f",
+        x.shape[0],
+        *same,
+    )
 
 
 def attn_front(layer, fusion, fallback: Optional[Callable] = None) -> Callable:
@@ -266,9 +364,7 @@ def attn_front(layer, fusion, fallback: Optional[Callable] = None) -> Callable:
 def _log_compare(layer, normed, data, scales, extra: str = "") -> None:
     """Log the epilogue's (values, scales) against ``mxfp8_quantize`` of the
     BF16 norm ``normed``; both should be byte-identical."""
-    global _compare_calls
-    _compare_calls += 1
-    if _compare_calls > 800 and _compare_calls % 200:
+    if not _log_this_compare("mxfp8"):
         return
     from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 

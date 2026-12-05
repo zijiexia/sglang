@@ -3,8 +3,10 @@
 
 For every row count the kernel must leave the residual ``gemma_fused_add_rmsnorm``
 leaves and return the E4M3 values and UE8M0 scales ``mxfp8_quantize`` gives for
-that kernel's BF16 norm, bit for bit, the 128-row scale padding included. One
-GPU, no model:
+that kernel's BF16 norm, bit for bit, the 128-row scale padding included. The
+same holds for every row width (``SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW``),
+and for the BF16 norm those widths write in place of the stock kernel. One GPU,
+no model:
 
     python3 -m pytest test/manual/minimax_m3/test_dep_norm_mxfp8.py -q
 """
@@ -19,6 +21,8 @@ EPS = 1e-6
 # One row, both rows of a CTA, an odd tail, each scale row group (32, 64, 96)
 # and the 128-row ceiling.
 ROWS = [1, 2, 3, 8, 31, 32, 33, 64, 65, 97, 127, 128]
+# FlashInfer's own geometry, then one row per CTA.
+WIDTHS = [0, 128, 256]
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs a CUDA device"
@@ -50,12 +54,18 @@ def _stock(x, residual, weight):
     return residual, q, scales
 
 
-def _fused(x, residual, weight, early_release=False):
+def _fused(x, residual, weight, early_release=False, width=0):
     from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import add_rmsnorm_mxfp8
 
     x_in, residual = x.clone(), residual.clone()
     q, scales = add_rmsnorm_mxfp8(
-        x_in, residual, weight, EPS, weight_bias=1.0, early_release=early_release
+        x_in,
+        residual,
+        weight,
+        EPS,
+        weight_bias=1.0,
+        early_release=early_release,
+        threads_per_row=width,
     )
     assert torch.equal(x_in.view(torch.int16), x.view(torch.int16)), "x was written"
     return residual, q, scales
@@ -65,13 +75,16 @@ def _u8(t):
     return t.contiguous().view(torch.uint8).reshape(-1)
 
 
+@pytest.mark.parametrize("width", WIDTHS)
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("spread", [0.0, 3.0])
-def test_matches_stock(rows: int, spread: float):
+def test_matches_stock(rows: int, spread: float, width: int):
     for seed in range(3):
         x, residual, weight = _inputs(rows, 1000 * rows + seed, spread)
         want_res, want_q, want_sf = _stock(x, residual, weight)
-        got_res, got_q, got_sf = _fused(x, residual, weight, early_release=seed == 2)
+        got_res, got_q, got_sf = _fused(
+            x, residual, weight, early_release=seed == 2, width=width
+        )
         assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
         assert torch.equal(_u8(got_q), _u8(want_q)), "E4M3 values"
         assert _u8(got_sf).numel() == _u8(want_sf).numel(), "scale bytes"
@@ -106,3 +119,21 @@ def test_row_view_and_dirty_scales():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-x"]))
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("rows", ROWS)
+@pytest.mark.parametrize("spread", [0.0, 3.0])
+def test_bf16_norm_matches_stock(rows: int, spread: float, width: int):
+    from sgl_kernel import gemma_fused_add_rmsnorm
+
+    from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import add_rmsnorm
+
+    for seed in range(3):
+        x, residual, weight = _inputs(rows, 2000 * rows + seed, spread)
+        want_x, want_res = x.clone(), residual.clone()
+        gemma_fused_add_rmsnorm(want_x, want_res, weight, EPS)
+        got_x, got_res = x.clone(), residual.clone()
+        add_rmsnorm(got_x, got_res, weight, EPS, weight_bias=1.0, threads_per_row=width)
+        assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
+        assert torch.equal(_u8(got_x), _u8(want_x)), "norm"

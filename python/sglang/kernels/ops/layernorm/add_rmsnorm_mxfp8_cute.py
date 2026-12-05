@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Residual add + RMSNorm whose output is the MXFP8 input of the next GEMM.
+"""Residual add + RMSNorm for 1-128 decode rows, as BF16 or as the MXFP8
+input of the next GEMM.
 
 ``residual = bf16(x + residual)`` in place, then the norm of the unrounded sum
-is rounded to BF16 and quantized: E4M3 values ``[rows, hidden]`` and UE8M0
-scales in FlashInfer's 128x4 swizzle (one 128-row tile, padding scales zeroed).
-No BF16 norm is written.
+rounded to BF16. Either that is written over ``x``, or it is quantized: E4M3
+values ``[rows, hidden]`` and UE8M0 scales in FlashInfer's 128x4 swizzle (one
+128-row tile, padding scales zeroed), and no BF16 norm is written.
 
-The kernel is FlashInfer's CuTe DSL ``FusedAddRMSNormKernel`` with the
-quantization as its epilogue: it takes that kernel's tile geometry and calls
-its row reduction, so the sum of squares is accumulated in the same order and
-the bytes are those of ``fused_add_rmsnorm`` followed by ``mxfp8_quantize``
-for whichever FlashInfer is installed. One thread holds 8 contiguous elements
-per pass, so a 32-element scale group is 4 neighbouring lanes.
+The bytes are those of FlashInfer's CuTe DSL ``FusedAddRMSNormKernel``
+(followed by ``mxfp8_quantize``) for whichever FlashInfer is installed. With
+``threads_per_row`` at that kernel's own value this kernel takes its tile
+geometry and calls its row reduction. A wider row (one row per CTA) gives each
+thread fewer elements; the sum of squares is then still accumulated by that
+kernel's thread count, each of those threads reading the squares' operands back
+from shared memory in the order it would have held them. One thread holds 8
+contiguous elements per pass, so a 32-element scale group is 4 neighbouring
+lanes.
 """
 
 from __future__ import annotations
 
 import functools
+import operator
 
 import cutlass
 import cutlass.cute as cute
@@ -27,17 +32,20 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from flashinfer.norm.kernels.fused_add_rmsnorm import FusedAddRMSNormKernel
 from flashinfer.norm.kernels.rmsnorm import RMSNormKernel
 from flashinfer.norm.utils import (
+    block_reduce_multirow,
     cvt_and_store_8xf32_to_e4m3_hw,
     get_ptr_as_int64,
     get_sm_version,
     predicate_k,
     row_reduce_sum_multirow,
+    warp_reduce,
 )
 from flashinfer.utils import device_support_pdl
 
 MAX_ROWS = 128  # the scales address one 128-row tile
 _GROUP = 32  # elements per MXFP8 scale
 _VEC = 8  # elements a thread holds per pass
+THREADS_PER_ROW = (64, 128, 256)
 
 
 def _asm(result, operands, text, constraints, side_effects):
@@ -104,13 +112,26 @@ def _store_u32(value: Int32, addr: Int64, *, loc=None, ip=None):
 
 
 class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
-    """``mQ`` / ``mS`` are the E4M3 values and the scales as bytes."""
+    """``mQ`` / ``mS`` are the E4M3 values and the scales as bytes; without
+    ``mxfp8`` they are unused and the BF16 norm goes to ``mX``."""
 
     def __init__(
-        self, dtype, H: int, weight_bias: float, sm_version: int, early_release: bool
+        self,
+        dtype,
+        H: int,
+        weight_bias: float,
+        sm_version: int,
+        early_release: bool,
+        threads_per_row: int = 0,
+        mxfp8: bool = True,
     ):
         super().__init__(dtype, H, weight_bias, sm_version=sm_version)
         self.early_release = early_release
+        self.mxfp8 = mxfp8
+        # The geometry whose summation order the result keeps.
+        self.sum_threads = self.threads_per_row
+        self.sum_vec_blocks = self.num_vec_blocks
+        self.wide = threads_per_row not in (0, self.sum_threads)
         # What the epilogue is written for; H = 6144 on SM100 gives 1 CTA per
         # 2 rows, 64 threads per row, 12 passes.
         ok = (
@@ -122,8 +143,28 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
             and self.cols_per_tile == H
             and H % 128 == 0
         )
+        if self.wide:
+            vectors = self.sum_threads * self.sum_vec_blocks
+            ok = (
+                ok
+                and threads_per_row in THREADS_PER_ROW
+                and threads_per_row > self.sum_threads
+                and vectors % threads_per_row == 0
+            )
         if not ok:
-            raise NotImplementedError(f"no MXFP8 norm epilogue for hidden size {H}")
+            raise NotImplementedError(
+                f"no norm kernel for hidden size {H}, {threads_per_row} threads per row"
+            )
+        if self.wide:
+            self.threads_per_row = self.num_threads = threads_per_row
+            self.rows_per_block = 1
+            self.warps_per_row = threads_per_row // 32
+            self.num_vec_blocks = vectors // threads_per_row
+
+    def _smem_size_in_bytes(self) -> int:
+        # x and residual tiles, the reduction buffer, and the f32 sum of a row.
+        tile = self.rows_per_block * self.cols_per_tile * 2
+        return 2 * tile + self.num_threads // 32 * 4 + (self.H * 4 + 16) * self.wide
 
     @cute.jit
     def __call__(
@@ -146,9 +187,10 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         )
         tv_layout = cute.make_layout(tv_shape, stride=tv_stride)
         tiler_mn = (self.rows_per_block, self.cols_per_tile)
-        # One more CTA than the rows need: it zeroes the padding scales.
+        # With MXFP8 one more CTA than the rows need: it zeroes the padding
+        # scales.
         self.kernel(mX, mR, mW, mQ, mS, M, eps, enable_pdl, tv_layout, tiler_mn).launch(
-            grid=[cute.ceil_div(M, self.rows_per_block) + 1, 1, 1],
+            grid=[cute.ceil_div(M, self.rows_per_block) + int(self.mxfp8), 1, 1],
             block=[self.num_threads, 1, 1],
             smem=self._smem_size_in_bytes(),
             stream=stream,
@@ -196,6 +238,10 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
             cute.make_layout((rows_per_block, warps_per_row)),
             byte_alignment=4,
         )
+        if cutlass.const_expr(self.wide):
+            sH = smem.allocate_tensor(
+                Float32, cute.make_layout((H,)), byte_alignment=16
+            )
 
         idX = cute.make_identity_tensor(mX.shape)
         gX = cute.local_tile(mX, tiler_mn, (bidx, 0))
@@ -254,17 +300,66 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         if row_in_bounds:
             cute.copy(copy_sync, tRrO, tRgO, pred=tXpX)
 
-        sum_sq = row_reduce_sum_multirow(
-            h * h, threads_per_row, reduction_buffer, None, 1
-        )
+        if cutlass.const_expr(self.wide):
+            sum_sq = self._row_sum_sq(h, sH, reduction_buffer, tXrX.shape)
+        else:
+            sum_sq = row_reduce_sum_multirow(
+                h * h, threads_per_row, reduction_buffer, None, 1
+            )
         rstd = cute.math.rsqrt(sum_sq / Float32(H) + eps, fastmath=True)
         cute.arch.barrier()
 
         # The norm as the BF16 the plain kernel stores, then its MXFP8.
         w = tXrW.load().to(Float32)
         y = h * rstd * (w + Float32(self.weight_bias))
-        tY = cute.make_rmem_tensor(tXrX.shape, Float32)
-        tY.store(y.to(mX.element_type).to(Float32))
+        if cutlass.const_expr(not self.mxfp8):
+            tXgO = thr_sync.partition_D(gX)
+            tXrO = cute.make_fragment_like(tXgO)
+            tXrO.store(y.to(mX.element_type))
+            if row_in_bounds:
+                cute.copy(copy_sync, tXrO, tXgO, pred=tXpX)
+        else:
+            self._store_mxfp8(y, tXrX.shape, mQ, mS, M, tidx, bidx)
+
+        if cutlass.const_expr(enable_pdl and not self.early_release):
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _row_sum_sq(self, h, sH: cute.Tensor, reduction_buffer: cute.Tensor, shape):
+        """The row's sum of squares in the order ``sum_threads`` threads of
+        ``sum_vec_blocks`` passes each reduce it."""
+        tidx, _, _ = cute.arch.thread_idx()
+        tH = cute.make_rmem_tensor(shape, Float32)
+        tH.store(h)
+        for v in cutlass.range_constexpr(self.num_vec_blocks):
+            for e in cutlass.range_constexpr(_VEC):
+                sH[(v * self.threads_per_row + tidx) * _VEC + e] = tH[v * _VEC + e]
+        cute.arch.barrier()
+
+        local = Float32(0.0)
+        if tidx < self.sum_threads:
+            tC = cute.make_rmem_tensor(((_VEC, self.sum_vec_blocks), 1, 1), Float32)
+            for v in cutlass.range_constexpr(self.sum_vec_blocks):
+                for e in cutlass.range_constexpr(_VEC):
+                    tC[v * _VEC + e] = sH[(v * self.sum_threads + tidx) * _VEC + e]
+            c = tC.load()
+            local = (c * c).reduce(
+                cute.ReductionOp.ADD, init_val=Float32(0.0), reduction_profile=0
+            )
+        warp_val = warp_reduce(local, operator.add, width=32)
+        # The other warps add zeros, after the sum of the first sum_threads / 32.
+        return block_reduce_multirow(
+            warp_val, operator.add, reduction_buffer, Float32(0.0)
+        )
+
+    @cute.jit
+    def _store_mxfp8(self, y, shape, mQ: cute.Tensor, mS: cute.Tensor, M, tidx, bidx):
+        H = self.H
+        threads_per_row = self.threads_per_row
+        rows_per_block = self.rows_per_block
+        num_vec_blocks = self.num_vec_blocks
+        tY = cute.make_rmem_tensor(shape, Float32)
+        tY.store(y.to(cutlass.BFloat16).to(Float32))
 
         lane_in_row = tidx % threads_per_row
         row = Int64(bidx) * rows_per_block + tidx // threads_per_row
@@ -321,22 +416,27 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         # The extra CTA: thread t owns scale slot t of every group quad.
         if Int64(bidx) == (M + rows_per_block - 1) // rows_per_block:
             pad_row = Int64(tidx // 4 + 32 * (tidx % 4))
-            if pad_row >= M:
+            if tidx < MAX_ROWS and pad_row >= M:
                 for quad in cutlass.range_constexpr(H // (4 * _GROUP)):
                     _store_u32(
                         Int32(0), get_ptr_as_int64(mS, Int64(quad * 512 + tidx * 4))
                     )
 
-        if cutlass.const_expr(enable_pdl and not self.early_release):
-            cute.arch.griddepcontrol_launch_dependents()
-
 
 @functools.cache
 def _compiled(
-    H: int, weight_bias: float, enable_pdl: bool, sm_version: int, early_release: bool
+    H: int,
+    weight_bias: float,
+    enable_pdl: bool,
+    sm_version: int,
+    early_release: bool,
+    threads_per_row: int = 0,
+    mxfp8: bool = True,
 ):
     dtype = cutlass.BFloat16
-    kernel = AddRMSNormMxfp8Kernel(dtype, H, weight_bias, sm_version, early_release)
+    kernel = AddRMSNormMxfp8Kernel(
+        dtype, H, weight_bias, sm_version, early_release, threads_per_row, mxfp8
+    )
     rows = cute.sym_int(64)
     # Rows are 2 * H bytes, a multiple of 128: any whole-row view keeps it.
     x, r = (
@@ -346,8 +446,12 @@ def _compiled(
         for _ in range(2)
     )
     w = cute.runtime.make_fake_compact_tensor(dtype, (H,), assumed_align=16)
+    # Without MXFP8 nothing reads q and s: any byte tensors do.
     q = cute.runtime.make_fake_compact_tensor(
-        cutlass.Uint8, (rows, H), stride_order=(1, 0), assumed_align=16
+        cutlass.Uint8,
+        (rows, H if mxfp8 else cute.sym_int(64)),
+        stride_order=(1, 0),
+        assumed_align=16,
     )
     s = cute.runtime.make_fake_compact_tensor(
         cutlass.Uint8, (cute.sym_int(64),), assumed_align=16
@@ -380,15 +484,23 @@ def supports(x: torch.Tensor, residual: torch.Tensor) -> bool:
 
 
 def precompile(
-    hidden: int, weight_bias: float, device: torch.device, early_release: bool = False
+    hidden: int,
+    weight_bias: float,
+    device: torch.device,
+    early_release: bool = False,
+    threads_per_row: int = 0,
+    mxfp8: bool = True,
 ) -> None:
-    """Build the kernel ahead of the first batch; raises when it cannot be."""
+    """Build the kernel ahead of the first batch; raises when it cannot be.
+    ``threads_per_row`` 0 is FlashInfer's own geometry."""
     _compiled(
         hidden,
         weight_bias,
         device_support_pdl(device),
         get_sm_version(device),
         early_release,
+        threads_per_row,
+        mxfp8,
     )
 
 
@@ -399,6 +511,7 @@ def add_rmsnorm_mxfp8(
     eps: float,
     weight_bias: float = 0.0,
     early_release: bool = False,
+    threads_per_row: int = 0,
 ):
     """``residual += x`` in place; returns the norm of the sum times
     ``weight + weight_bias`` as (E4M3 ``[rows, hidden]``, swizzled UE8M0
@@ -417,6 +530,32 @@ def add_rmsnorm_mxfp8(
         device_support_pdl(x.device),
         get_sm_version(x.device),
         early_release,
+        threads_per_row,
     )
     kernel(x, residual, weight, q.view(torch.uint8), scales, rows, eps)
     return q, scales
+
+
+def add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    weight_bias: float = 0.0,
+    threads_per_row: int = 0,
+) -> None:
+    """``residual += x`` in place, then ``x`` becomes the norm of the sum times
+    ``weight + weight_bias``: ``fused_add_rmsnorm`` with a chosen row width.
+    Waits (PDL) for the previous launch and releases the next one at its end."""
+    kernel = _compiled(
+        x.shape[1],
+        weight_bias,
+        device_support_pdl(x.device),
+        get_sm_version(x.device),
+        False,
+        threads_per_row,
+        False,
+    )
+    # No MXFP8 outputs: the two byte tensors are placeholders.
+    unused = residual.view(torch.uint8)
+    kernel(x, residual, weight, unused, unused.view(-1), x.shape[0], eps)

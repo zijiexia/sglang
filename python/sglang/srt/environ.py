@@ -2605,6 +2605,11 @@ class Envs:
     # That kernel releases its PDL dependent (the QKV + index GEMM, which waits before
     # it reads its input) when it starts, not after its last store.
     SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_EARLY_RELEASE = EnvBool(False)
+    # Threads per row of the DEP norm kernels: 0 is FlashInfer's own geometry (64 at
+    # hidden 6144, two rows per CTA); 128 or 256 gives every row its own CTA, for
+    # the MXFP8-writing input norm and for the layers' other residual add + norms at
+    # 1-128 rows. Same bytes either way. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
+    SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW = EnvInt(0)
     # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
     # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
