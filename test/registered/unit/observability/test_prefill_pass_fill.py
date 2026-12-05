@@ -1,5 +1,9 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.observability.prefill_pass_fill import (
     UNDERFILL_REASONS,
     PrefillPassFill,
@@ -56,6 +60,50 @@ class TestPrefillPassFill(CustomTestCase):
         self.assertEqual(len(set(UNDERFILL_REASONS)), len(UNDERFILL_REASONS))
         for reason in ("memory", "rows", "prefetch_pending", "queue_empty"):
             self.assertIn(reason, UNDERFILL_REASONS)
+
+
+class TestRecordPrefillPass(CustomTestCase):
+    def _record(self, fill, adder, *, enable_metrics=True):
+        scheduler = SimpleNamespace(metrics_collector=MagicMock())
+        with patch(
+            "sglang.srt.managers.scheduler.get_observability",
+            return_value=SimpleNamespace(enable_metrics=enable_metrics),
+        ):
+            Scheduler._record_prefill_pass(scheduler, fill, adder)
+        return scheduler.metrics_collector
+
+    def _adder(self, new_tokens):
+        # The real class, so a renamed counter fails here and not on a server.
+        adder = PrefillAdder.__new__(PrefillAdder)
+        adder.log_input_tokens = new_tokens
+        return adder
+
+    def test_pass_reports_the_logged_new_tokens_and_its_reason(self):
+        fill = PrefillPassFill(8192)
+        fill.stopped("memory")
+        metrics = self._record(fill, self._adder(4096))
+        metrics.observe_prefill_pass.assert_called_once_with(4096, "memory")
+        metrics.increment_prefill_pass_empty.assert_not_called()
+
+    def test_full_pass_reports_no_reason(self):
+        metrics = self._record(PrefillPassFill(8192), self._adder(8192))
+        metrics.observe_prefill_pass.assert_called_once_with(8192, None)
+
+    def test_empty_pass_counts_its_reason(self):
+        fill = PrefillPassFill(8192)
+        fill.skipped("prefetch_pending")
+        metrics = self._record(fill, None)
+        metrics.increment_prefill_pass_empty.assert_called_once_with("prefetch_pending")
+        metrics.observe_prefill_pass.assert_not_called()
+
+    def test_nothing_is_recorded_with_metrics_off(self):
+        metrics = self._record(PrefillPassFill(8192), None, enable_metrics=False)
+        self.assertEqual(metrics.mock_calls, [])
+
+    def test_adder_keeps_the_counter_the_recorder_reads(self):
+        import inspect
+
+        self.assertIn("self.log_input_tokens", inspect.getsource(PrefillAdder.__init__))
 
 
 if __name__ == "__main__":
