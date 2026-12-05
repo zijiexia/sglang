@@ -1020,6 +1020,16 @@ class Envs:
     # Share of the full-attention KV pool that published external-linker
     # prefetches may keep locked until their request is admitted. 0 disables.
     SGLANG_LINKER_PREFETCH_HOLD_RATIO = EnvFloat(0.0)
+    # Share of the full-attention KV pool that external-linker prefetches may
+    # reserve: a read is issued only while the slots being read plus the
+    # published prefixes fit in it, and every published prefix then stays
+    # locked until its request is admitted. A request without room waits for
+    # it instead of reading KV that would be evicted. 0 disables; when set it
+    # replaces the hold ratio.
+    SGLANG_LINKER_PREFETCH_RESERVE_RATIO = EnvFloat(0.0)
+    # Longest a queued request waits for reserved room before it is admitted
+    # without a prefetch and computes its prefix.
+    SGLANG_LINKER_PREFETCH_RESERVE_WAIT_S = EnvFloat(30.0)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

@@ -2854,6 +2854,43 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         )
         for outcome in ("admitted", "yielded", "capped", "replaced", "released"):
             self.linker_prefetch_holds.labels(**labels, outcome=outcome)
+        self.linker_prefetch_reservations = Counter(
+            name="sglang:linker_prefetch_reservations_total",
+            documentation="Reserve-mode prefetch events: deferred (a request "
+            "began waiting for room), issued (a read was reserved), used (its "
+            "owner was admitted on the held prefix), yielded (given back to a "
+            "request admission refused), released (ended unused: the read did "
+            "not publish, or the owner left or was replaced), fallback_partial "
+            "(the prefix can never fit, a shorter one is read), "
+            "fallback_compute (it can never fit and nothing shorter is "
+            "restorable), fallback_expired (waited too long, admitted without "
+            "a prefetch).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in (
+            "deferred",
+            "issued",
+            "used",
+            "yielded",
+            "released",
+            "fallback_partial",
+            "fallback_compute",
+            "fallback_expired",
+        ):
+            self.linker_prefetch_reservations.labels(**labels, outcome=outcome)
+        self.linker_prefetch_reserved_tokens = Gauge(
+            name="sglang:linker_prefetch_reserved_tokens",
+            documentation="Full-attention KV tokens reserve-mode prefetches "
+            "own: slots being read plus published prefixes held for a request.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.linker_prefetch_reserve_waiting = Gauge(
+            name="sglang:linker_prefetch_reserve_waiting",
+            documentation="Queued requests whose prefetch waits for reserved room.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
         self.linker_prefetch_lost_tokens = Counter(
             name="sglang:linker_prefetch_lost_tokens_total",
             documentation="Published prefetch tokens their request no longer "
@@ -2918,6 +2955,13 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_linker_prefetch_holds(self, outcome: str) -> None:
         self.linker_prefetch_holds.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_reservations(self, outcome: str) -> None:
+        self.linker_prefetch_reservations.labels(**self.labels, outcome=outcome).inc()
+
+    def set_linker_prefetch_reserved(self, num_tokens: int, num_waiting: int) -> None:
+        self.linker_prefetch_reserved_tokens.labels(**self.labels).set(num_tokens)
+        self.linker_prefetch_reserve_waiting.labels(**self.labels).set(num_waiting)
 
     def increment_linker_prefetch_lost_tokens(self, num_tokens: int) -> None:
         self.linker_prefetch_lost_tokens.labels(**self.labels).inc(num_tokens)

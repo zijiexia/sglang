@@ -10,17 +10,26 @@ from dataclasses import replace
 from itertools import product
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import Req, ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    KeyedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
+    CacheRequestOutcome,
     EvictParams,
     InitLoadBackParams,
     InsertParams,
@@ -82,6 +91,10 @@ from sglang.test.tree_slots import FAMILY_OF, index_slots
 
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
+
+
+class _BatchBuilt(Exception):
+    pass
 
 
 class _RecordedSeries:
@@ -992,6 +1005,532 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert not linker.held_prefetches and linker.held_prefetch_tokens == 0
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
+
+    # ---- reserve mode: a read is issued only into room it keeps ----
+
+    def _reserve_fixture(self, ratio=0.5, wait_s=30.0, chunk=None):
+        """Pool of 32 tokens; each request restores 6 and computes 1 more."""
+        metrics = _RecordingRadixCacheMetrics()
+        with (
+            envs.SGLANG_LINKER_PREFETCH_RESERVE_RATIO.override(ratio),
+            envs.SGLANG_LINKER_PREFETCH_RESERVE_WAIT_S.override(wait_s),
+        ):
+            cache, backend, first, allocator = self._fixture(metrics=metrics)
+        cache.linker.running_chunk_tokens = chunk
+        reqs = [first] + [
+            self._request(rid, start=start)
+            for rid, start in (("second", 11), ("third", 21), ("fourth", 31))
+        ]
+        return cache, backend, reqs, allocator, metrics
+
+    def _scheduler(self, cache, waiting_queue=(), chunk=None):
+        return SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            enable_hierarchical_cache=False,
+            enable_hicache_storage=False,
+            enable_lmcache=False,
+            tree_cache=cache,
+            waiting_queue=list(waiting_queue),
+            chunked_prefill_size=chunk,
+        )
+
+    def _land(self, cache, backend, index=-1):
+        backend.prefetch_futures[index].set_result(True)
+        cache.check_hicache_events()
+
+    def _admit(self, cache, req):
+        """What admission does with a request it takes from the queue."""
+        request = req.cache_request_handle
+        assert cache.check_prefetch_progress(request)
+        cache.pop_prefetch_loaded_span(request)
+        req.init_next_round_input(cache)
+        cache.linker.revoke_deferred_prefetch(request)
+        cache.linker.record_admitted_prefix(request, req.prefix_len)
+        return req.prefix_len
+
+    def test_reserve_off_keeps_every_prefetch_unreserved(self):
+        metrics = _RecordingRadixCacheMetrics()
+        cache, backend, first, allocator = self._fixture(metrics=metrics)
+        linker = cache.linker
+        assert linker.prefetch_reserve_ratio == 0 and linker.full_pool_tokens == 0
+        reqs = [first] + [self._request(str(i), start=10 * i) for i in range(1, 6)]
+        for req in reqs:
+            self._enqueue(cache, req)
+        # Six reads of 6 tokens into a pool of 32: all issued on arrival, the
+        # last one refused for lack of slots, none waits for room.
+        assert len(backend.prefetch_futures) == 5
+        assert not linker.reserve_waiting
+        assert list(linker.rejected_prefetches) == [reqs[5].cache_request_handle]
+        assert cache.check_prefetch_progress(reqs[5].cache_request_handle)
+        for index in range(5):
+            self._land(cache, backend, index)
+        assert not linker.held_prefetches
+        assert not metrics.linker_prefetch_reservations.values
+        assert not metrics.linker_prefetch_reserved_tokens.values
+        # Unheld, a published prefix is plain cache: the retry evicts one.
+        linker.issue_deferred_prefetches(reqs)
+        assert len(backend.prefetch_futures) == 6
+        assert sum(self._match(cache, r).device_prefix_len == 6 for r in reqs) < 5
+
+    def test_reserve_defers_and_issues_by_first_deferral(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture()
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        first, second, third, fourth = reqs
+        handles = [r.cache_request_handle for r in reqs]
+        assert linker.full_pool_tokens == 32 and linker._reserve_budget() == 16
+        scheduler = self._scheduler(cache)
+        for req in reqs:
+            Scheduler._prefetch_kvcache(scheduler, req)
+        # Two reads of 6 fit the budget of 16; the others wait and read nothing.
+        assert len(backend.prefetch_futures) == 2
+        assert list(linker.reserve_waiting) == handles[2:]
+        assert linker.reserved_tokens() == 12
+        assert value(events, outcome="issued") == 2
+        assert value(events, outcome="deferred") == 2
+        assert value(metrics.linker_prefetch_reserved_tokens) == 12
+        assert value(metrics.linker_prefetch_reserve_waiting) == 2
+        # Admission leaves a waiting request queued rather than compute it.
+        assert not cache.check_prefetch_progress(handles[2])
+        assert handles[2] in linker.reserve_waiting
+
+        self._land(cache, backend, 0)
+        self._land(cache, backend, 1)
+        assert list(linker.held_prefetches) == handles[:2]
+        # A published read stays reserved: no room appears, no lookup is spent.
+        lookups = backend.lookup.call_count
+        scheduler.waiting_queue = [fourth, third, second, first]
+        for _ in range(3):
+            Scheduler._process_hicache_events(scheduler)
+        assert backend.lookup.call_count == lookups
+        assert len(backend.prefetch_futures) == 2
+
+        # The first request is admitted on its whole prefix; its room goes to
+        # the request that waited longest, wherever the policy put it in the queue.
+        assert self._admit(cache, first) == 6
+        assert value(events, outcome="used") == 1
+        scheduler.waiting_queue = [fourth, third, second]
+        Scheduler._process_hicache_events(scheduler)
+        assert len(backend.prefetch_futures) == 3
+        assert handles[2] in linker.prefetches
+        assert list(linker.reserve_waiting) == handles[3:]
+        self._land(cache, backend)
+        assert self._admit(cache, second) == 6
+        Scheduler._process_hicache_events(scheduler)
+        self._land(cache, backend)
+        assert self._admit(cache, third) == 6
+        assert self._admit(cache, fourth) == 6
+        assert value(events, outcome="used") == 4
+        assert value(events, outcome="issued") == 4
+        assert value(metrics.linker_prefetch_lost_tokens) == 0
+        assert value(metrics.linker_prefetch_reserved_tokens) == 0
+        assert value(metrics.linker_prefetch_reserve_waiting) == 0
+        assert not linker.reserve_waiting and not linker.held_prefetches
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
+
+    def test_reserve_arrival_queues_behind_waiting_requests(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture()
+        linker = cache.linker
+        first, second, third, fourth = reqs
+        for req in (first, second, third):
+            self._enqueue(cache, req)
+        self._land(cache, backend, 0)
+        self._admit(cache, first)
+        # Room for one read now exists, but the third request is first in line.
+        self._enqueue(cache, fourth)
+        assert len(backend.prefetch_futures) == 2
+        assert [w.order for w in linker.reserve_waiting.values()] == [1, 2]
+        # A request still bootstrapping is passed over, not jumped permanently.
+        linker.issue_deferred_prefetches([fourth])
+        assert fourth.cache_request_handle in linker.prefetches
+        assert list(linker.reserve_waiting) == [third.cache_request_handle]
+        # Its position survives a new attempt that still finds no room.
+        self._enqueue(cache, third)
+        assert linker.reserve_waiting[third.cache_request_handle].order == 1
+        assert (
+            metrics.value(metrics.linker_prefetch_reservations, outcome="deferred") == 2
+        )
+
+    def test_reserved_prefix_is_not_evicted_for_another_prefetch(self):
+        for ratio, survives in ((0.5, True), (0.0, False)):
+            with self.subTest(ratio=ratio):
+                cache, backend, reqs, allocator, _ = self._reserve_fixture(ratio)
+                linker = cache.linker
+                first, second, third, _ = reqs
+                for req in (first, second):
+                    self._enqueue(cache, req)
+                    self._land(cache, backend)
+                # A running request takes all the free slots.
+                running = allocator.alloc(allocator.available_size())
+                self._enqueue(cache, third)
+                kept = [
+                    self._match(cache, r).device_prefix_len for r in (first, second)
+                ]
+                if survives:
+                    assert kept == [6, 6]
+                    assert third.cache_request_handle in linker.reserve_waiting
+                    assert len(backend.prefetch_futures) == 2
+                else:
+                    # Today's behaviour: the read evicts a restored prefix.
+                    assert sorted(kept) == [0, 6]
+                    assert len(backend.prefetch_futures) == 3
+                    self._land(cache, backend)
+                allocator.free(running)
+                self._assert_balanced(cache, allocator)
+
+    def test_reserve_running_request_takes_latest_reservations_as_needed(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture(ratio=1.0)
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        first, second, third, fourth = reqs
+        handles = [r.cache_request_handle for r in reqs]
+        for req in (first, second, third):
+            self._enqueue(cache, req)
+            self._land(cache, backend)
+        self._enqueue(cache, fourth)
+        assert handles[3] in linker.prefetches and linker.reserved_tokens() == 24
+        running = allocator.alloc(allocator.available_size())
+        assert linker._kv_room() == 0
+
+        # A queued request refused for memory: the latest hold, and only it.
+        head = self._request("head", start=41)
+        head.init_next_round_input(cache)
+        scheduler = self._scheduler(cache, chunk=4)
+        assert Scheduler._next_chunk_tokens(scheduler, head) == 4
+        linker.yield_holds_for(head, scheduler.chunked_prefill_size)
+        assert list(linker.held_prefetches) == handles[:2]
+        assert value(events, outcome="yielded") == 1
+        taken = allocator.alloc(4)
+        assert taken is None
+        cache.evict(EvictParams(num_tokens=6))
+        taken = allocator.alloc(4)
+
+        # A parked continuation asks for its next chunk: one more hold covers
+        # it, so the read in flight and the earliest hold are left alone.
+        chunked = CacheRequestHandle("chunked", 0)
+        linker.report_continuation(
+            request=chunked, admitted=False, parked_for_memory=True, need_tokens=4
+        )
+        assert list(linker.held_prefetches) == handles[:1]
+        assert not linker.prefetches[handles[3]].discard
+        assert linker.protected_continuation == chunked
+        # Nothing reads ahead of a protected continuation.
+        fifth = self._request("fifth", start=51)
+        self._enqueue(cache, fifth)
+        assert fifth.cache_request_handle in linker.deferred_prefetches
+        assert len(backend.prefetch_futures) == 4
+
+        # Holds cannot cover the need: reads in flight are cancelled as before.
+        cache.evict(EvictParams(num_tokens=6))
+        taken2 = allocator.alloc(allocator.available_size())
+        linker.report_continuation(
+            request=chunked, admitted=False, parked_for_memory=True, need_tokens=10
+        )
+        assert not linker.held_prefetches
+        assert linker.prefetches[handles[3]].discard
+        assert value(events, outcome="yielded") == 3
+        # The cancelled read gives its slots back once every rank has stopped.
+        cache.check_hicache_events()
+        assert value(events, outcome="released") == 1
+        assert linker.reserved_tokens() == 0
+        for ids in (running, taken, taken2):
+            allocator.free(ids)
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
+
+    def test_reserve_ends_with_its_request(self):
+        for stage, leave in product(
+            ("waiting", "reading", "held"), ("released", "replaced")
+        ):
+            with self.subTest(stage=stage, leave=leave):
+                cache, backend, reqs, allocator, metrics = self._reserve_fixture()
+                linker, value = cache.linker, metrics.value
+                events = metrics.linker_prefetch_reservations
+                first, second, third, _ = reqs
+                for req in (first, second, third):
+                    self._enqueue(cache, req)
+                if stage == "held":
+                    self._land(cache, backend, 0)
+                victim = third if stage == "waiting" else first
+                if leave == "released":
+                    cache.finish(victim.cache_request_handle, CacheRequestOutcome.ABORT)
+                else:
+                    backend.restorable = []
+                    self._enqueue(cache, self._request(victim.rid, attempt=1))
+                    backend.restorable = [1, 2, 3]
+                if stage == "reading":
+                    assert backend.prefetch_futures[0].cancelled()
+                    cache.check_hicache_events()
+                assert victim.cache_request_handle not in linker.reserve_waiting
+                assert victim.cache_request_handle not in linker.held_prefetches
+                expected = 0 if stage == "waiting" else 1
+                assert value(events, outcome="released") == expected
+                assert value(events, outcome="used") == 0
+                if stage != "waiting":
+                    # The freed room goes to the request that was waiting.
+                    assert linker.reserved_tokens() == 6
+                    linker.issue_deferred_prefetches([third])
+                    assert third.cache_request_handle in linker.prefetches
+                for future in backend.prefetch_futures:
+                    if not future.done():
+                        future.set_result(True)
+                cache.check_hicache_events()
+                linker.reset()
+                self._assert_balanced(cache, allocator)
+
+    def test_reserve_prefix_that_never_fits_falls_back(self):
+        # A budget of 4 tokens can never hold the 6 the store offers.
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture(ratio=0.15)
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        first, second, _, _ = reqs
+        assert linker._reserve_budget() == 4
+        self._enqueue(cache, first)
+        assert value(events, outcome="fallback_partial") == 1
+        assert not linker.reserve_waiting
+        self._land(cache, backend)
+        assert self._admit(cache, first) == 4
+        assert value(metrics.linker_load_tokens, mode="prefetch") == 4
+        # Nothing shorter is restorable: the request computes, and is not held back.
+        backend.restorable = [3]
+        self._enqueue(cache, second)
+        assert value(events, outcome="fallback_compute") == 1
+        assert len(backend.prefetch_futures) == 1
+        assert not linker.reserve_waiting and not linker.prefetches
+        assert self._admit(cache, second) == 0
+        assert value(events, outcome="deferred") == 0
+        assert value(metrics.linker_prefetch_lost_tokens) == 0
+        self._assert_balanced(cache, allocator)
+
+    def test_reserve_wait_is_bounded(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture(wait_s=0.05)
+        linker, value = cache.linker, metrics.value
+        first, second, third, _ = reqs
+        for req in (first, second, third):
+            self._enqueue(cache, req)
+        request = third.cache_request_handle
+        assert not cache.check_prefetch_progress(request)
+        linker.reserve_waiting[request].since -= 1.0
+        # Past the wait the request is admitted without a prefetch and computes.
+        assert self._admit(cache, third) == 0
+        assert request not in linker.reserve_waiting
+        assert (
+            value(metrics.linker_prefetch_reservations, outcome="fallback_expired") == 1
+        )
+        assert value(metrics.linker_prefetch_reserve_waiting) == 0
+        linker.issue_deferred_prefetches([third])
+        assert len(backend.prefetch_futures) == 2
+
+    def test_reserve_refused_read_uses_the_retry_path(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture()
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        first = reqs[0]
+        request = first.cache_request_handle
+        with patch.object(backend, "prefetch", return_value=None):
+            self._enqueue(cache, first)
+        assert request in linker.rejected_prefetches
+        assert request not in linker.reserve_waiting
+        assert value(events, outcome="issued") == value(events, outcome="released") == 1
+        assert linker.reserved_tokens() == 0
+        linker.issue_deferred_prefetches([first])
+        self._land(cache, backend)
+        assert value(metrics.linker_prefetch_retries, outcome="published") == 1
+        assert self._admit(cache, first) == 6
+        assert value(events, outcome="used") == 1
+
+    def test_reserve_leaves_room_for_the_first_chunk(self):
+        cache, backend, reqs, allocator, _ = self._reserve_fixture(ratio=1.0, chunk=4)
+        linker = cache.linker
+        long = Req(
+            rid="long",
+            origin_input_text=None,
+            origin_input_ids=array("q", range(100, 117)),
+            sampling_params=SamplingParams(max_new_tokens=1),
+        )
+        long.cache_request_handle = CacheRequestHandle("long", 0)
+        # 6 restored and 11 to compute: room for the read and one chunk of 4.
+        running = allocator.alloc(23)
+        self._enqueue(cache, long)
+        assert linker.reserve_waiting[long.cache_request_handle].room_tokens == 10
+        allocator.free(running)
+        running = allocator.alloc(22)
+        linker.issue_deferred_prefetches([long])
+        assert long.cache_request_handle in linker.prefetches
+        self._land(cache, backend)
+        allocator.free(running)
+        self._assert_balanced(cache, allocator)
+
+    # ---- reserve mode through the scheduler's own admission pass ----
+
+    def _admission_pass(self, cache, allocator, waiting, *, refuse=(), parked=None):
+        """Run Scheduler._get_new_batch_prefill_raw over real requests and the
+        real cache; only the token budget (the adder) is scripted. Returns the
+        requests the pass admitted."""
+        refused = {req.rid for req in refuse}
+
+        class _Adder(PrefillAdder):
+            def __init__(self, *args, **kwargs):
+                self.can_run_list = []
+                self.preempt_list = []
+                self.new_chunked_req = None
+                self.rem_chunk_tokens = 4
+                self.continuation_parked_for_memory = False
+
+            def add_chunked_req(self, req):
+                self.continuation_parked_for_memory = True
+                return req
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def should_defer(self, req):
+                return False
+
+            def batch_is_full_after_rejection(self, req):
+                return False
+
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                if req.rid in refused:
+                    return AddReqResult.NO_TOKEN
+                self.can_run_list.append(req)
+                return AddReqResult.CONTINUE
+
+        s = Scheduler.__new__(Scheduler)
+        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+        s.enable_priority_preemption = False
+        s.is_hybrid_swa = False
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move(list(waiting), s.waiting_queue)
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        if parked is not None:
+            move([parked], s.chunked_reqs)
+        s.min_free_slots_delayer = None
+        s.invariant_checker = Mock()
+        s.policy = Mock(
+            _bounded_active=False,
+            calc_priority=lambda queue, *args, **kwargs: list(queue),
+            admission_candidates=lambda queue: iter(queue),
+        )
+        s.policy.shortest_prefill_chunk_limit.return_value = None
+        s.processed_tokens_counter = 0
+        s.chunked_prefill_size = 4
+        s.dynamic_chunk_sizer = None
+        s.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+        )
+        s.get_prefill_adder_class = lambda: _Adder
+        s.request_retirer = None
+        s.page_size = cache.page_size
+        s.tree_cache = cache
+        s.token_to_kv_pool_allocator = allocator
+        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+        s.max_prefill_tokens = 1 << 20
+        s.is_mixed_chunk = False
+        s.priority_scheduling_preemption_threshold = 0
+        s.max_prefill_bs = 0
+        s.max_running_requests = 16
+        s.dllm_config = None
+        s.enable_lora = False
+        s.disaggregation_mode = DisaggregationMode.NULL
+        s.disagg_prefill_bootstrap_queue = None
+        s.disagg_prefill_transfer_queue = []
+        s.enable_hicache_storage = False
+        s.enable_hierarchical_cache = False
+        s.enable_lmcache = False
+        s.enable_unified_cache_external_linker = True
+        s.truncation_align_size = None
+        s.model_config = None
+        s.enable_overlap = False
+        s.spec_algorithm = None
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 16)
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        s.running_reqs = KeyedReqList(ListKind.DECODING)
+        s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        s._drop_unadmitted_match = lambda req: None
+        s._maybe_log_schedule_decision = lambda **kwargs: None
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        Scheduler._process_hicache_events(s)
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=16),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            try:
+                batch, _ = s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+            except _BatchBuilt as built:
+                return built.args[0]
+        assert batch is None
+        return []
+
+    def test_reserve_admission_pass_waits_issues_and_admits_real_requests(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture()
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        first, second, third, fourth = reqs
+        for req in reqs:
+            self._enqueue(cache, req)
+        self._land(cache, backend, 0)
+        self._land(cache, backend, 1)
+
+        # The two restored requests are admitted on their whole prefix; the two
+        # waiting for room stay queued instead of computing theirs.
+        admitted = self._admission_pass(cache, allocator, reqs)
+        assert admitted == [first, second]
+        assert [r.prefix_len for r in admitted] == [6, 6]
+        assert value(events, outcome="used") == 2
+        # The pass after issues their reads, in line; nothing is admitted while
+        # those are in flight.
+        assert self._admission_pass(cache, allocator, [fourth, third]) == []
+        assert len(backend.prefetch_futures) == 4 and not linker.reserve_waiting
+        self._land(cache, backend, 2)
+        self._land(cache, backend, 3)
+        admitted = self._admission_pass(cache, allocator, [fourth, third])
+        assert admitted == [fourth, third]
+        assert [r.prefix_len for r in admitted] == [6, 6]
+        assert value(events, outcome="used") == 4
+        assert value(metrics.linker_prefetch_lost_tokens) == 0
+        assert not linker.held_prefetches and linker.reserved_tokens() == 0
+
+    def test_reserve_admission_pass_gives_back_only_what_a_refusal_needs(self):
+        cache, backend, reqs, allocator, metrics = self._reserve_fixture(ratio=1.0)
+        linker, value = cache.linker, metrics.value
+        events = metrics.linker_prefetch_reservations
+        first, second, third, fourth = reqs
+        handles = [r.cache_request_handle for r in reqs]
+        for req in (first, second, third):
+            self._enqueue(cache, req)
+            self._land(cache, backend)
+        running = allocator.alloc(allocator.available_size())
+
+        # Admission has no tokens for the first request: it keeps its own
+        # prefix, and the latest reservation alone covers its one token.
+        assert self._admission_pass(cache, allocator, reqs[:3], refuse=[first]) == []
+        assert list(linker.held_prefetches) == handles[:2]
+        assert value(events, outcome="yielded") == 1
+        assert first.prefix_len == 6
+
+        # A continuation parked for memory asks for one chunk of 4.
+        chunked = self._request("chunked", start=61)
+        chunked.init_next_round_input(cache)
+        cache.evict(EvictParams(num_tokens=6))
+        taken = allocator.alloc(allocator.available_size())
+        assert self._admission_pass(cache, allocator, reqs[:2], parked=chunked) == []
+        assert list(linker.held_prefetches) == handles[:1]
+        assert linker.protected_continuation == chunked.cache_request_handle
+        assert linker._kv_room() >= 4
+        assert value(events, outcome="yielded") == 2
+        for ids in (running, taken):
+            allocator.free(ids)
 
     def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
         cache, backend, req, allocator = self._fixture()
