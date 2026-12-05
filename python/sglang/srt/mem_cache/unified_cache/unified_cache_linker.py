@@ -429,6 +429,15 @@ class UnifiedCacheLinkerWrapper:
         self.full_pool_tokens = self._kv_room() if self.prefetch_reserve_ratio else 0
         # One prefill chunk, set by the scheduler; caps the first-chunk room.
         self.running_chunk_tokens: Optional[int] = None
+        if self.prefetch_reserve_ratio > 0:
+            logger.info(
+                "External linker prefetch reserve mode: pool=%d tokens, "
+                "budget=%d tokens (ratio %.2f), wait=%.1fs",
+                self.full_pool_tokens,
+                self._reserve_budget(),
+                self.prefetch_reserve_ratio,
+                self.prefetch_reserve_wait_s,
+            )
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
