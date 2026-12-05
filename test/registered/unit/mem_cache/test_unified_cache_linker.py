@@ -1041,12 +1041,16 @@ class TestPagePackedPrefetchPath(CustomTestCase):
     _enqueue = TestLinkerDevicePrefetch._enqueue
     _assert_balanced = TestLinkerDevicePrefetch._assert_balanced
 
-    def _stored_prefix(self, *, packed, metrics=None, hold_ratio=0.0):
+    def _stored_prefix(self, *, packed, split=False, metrics=None, hold_ratio=0.0):
         """A cache whose store holds the request's three prefix pages."""
         store = MemoryStore()
         # The fixture's token allocator numbers its slots from 1.
         backend = make_linker(
-            self, store, packed=packed, index_mapper=lambda indices: indices - 1
+            self,
+            store,
+            packed=packed,
+            split=split,
+            index_mapper=lambda indices: indices - 1,
         )
         with envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.override(hold_ratio):
             cache, backend, req, allocator = self._fixture(
@@ -1060,7 +1064,7 @@ class TestPagePackedPrefetchPath(CustomTestCase):
         assert len(keys) == 3
         want = page_bytes(backend, self.SCRATCH)
         assert offload(backend, keys, self.SCRATCH, index_base=1)
-        assert len(store.objects) == (3 if packed else 9)
+        assert len(store.objects) == (9 if not packed else 6 if split else 3)
         return SimpleNamespace(
             cache=cache,
             backend=backend,
@@ -1086,10 +1090,12 @@ class TestPagePackedPrefetchPath(CustomTestCase):
 
     def test_hit_restores_the_same_bytes_and_counts_in_both_layouts(self):
         counts = {}
-        for packed in (False, True):
+        for packed in (False, True, "split"):
             with self.subTest(packed=packed):
                 metrics = _RecordingRadixCacheMetrics()
-                env = self._stored_prefix(packed=packed, metrics=metrics)
+                env = self._stored_prefix(
+                    packed=bool(packed), split=packed == "split", metrics=metrics
+                )
                 self._enqueue(env.cache, env.req)
                 self._land(env)
                 self._assert_restored(env)
@@ -1103,7 +1109,7 @@ class TestPagePackedPrefetchPath(CustomTestCase):
                 self._assert_balanced(env.cache, env.allocator)
                 env.cache.sanity_check()
         # Two lookups of six tokens; the second hits and loads all of them.
-        assert counts[True] == counts[False] == (12, 6, 6, 1)
+        assert counts[True] == counts["split"] == counts[False] == (12, 6, 6, 1)
 
     def test_page_missing_in_the_middle_restores_the_pages_before_it(self):
         env = self._stored_prefix(packed=True)
@@ -1115,7 +1121,7 @@ class TestPagePackedPrefetchPath(CustomTestCase):
 
     def test_page_evicted_between_probe_and_read_publishes_nothing(self):
         metrics = _RecordingRadixCacheMetrics()
-        env = self._stored_prefix(packed=True, metrics=metrics)
+        env = self._stored_prefix(packed=True, split=True, metrics=metrics)
         lookup = env.backend.lookup
 
         def lookup_then_evict(rid, transfers):
@@ -1135,7 +1141,7 @@ class TestPagePackedPrefetchPath(CustomTestCase):
         env.cache.sanity_check()
 
     def test_refused_prefetch_reads_the_page_objects_on_its_retry(self):
-        env = self._stored_prefix(packed=True)
+        env = self._stored_prefix(packed=True, split=True)
         linker, request = env.cache.linker, env.req.cache_request_handle
         occupied = env.allocator.alloc(28)
         self._enqueue(env.cache, env.req)

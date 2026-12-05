@@ -35,6 +35,8 @@ PAGES = 16
 KV_BYTES, INDEXER_BYTES, DRAFT_BYTES = 5, 3, 2
 PAGE_BYTES = 2 * KV_BYTES + INDEXER_BYTES + PAGE * DRAFT_BYTES
 PACK_SUFFIX = "_cp0_pp0_pack1_k-indexer-draft"
+# Two objects per page: the 17 bytes cut at 16, inside the draft buffer.
+SPLIT_SUFFIX = "_cp0_pp0_pack1s16_k-indexer-draft"
 MISSING = -704
 
 
@@ -142,6 +144,7 @@ def make_linker(
     store,
     *,
     packed,
+    split=False,
     lease_on_put=False,
     groups=False,
     seed=0,
@@ -185,7 +188,12 @@ def make_linker(
         storage.page_pack_pools,
         storage.page_pack_suffix,
         linker.page_pack_offsets,
-    ) = _page_pack_layout(linker.pools, {}, "cp0_pp0") if packed else ((), "", {})
+        storage.page_pack_head,
+    ) = (
+        _page_pack_layout(linker.pools, {}, "cp0_pp0", split=split)
+        if packed
+        else ((), "", {}, 0)
+    )
 
     generator = torch.Generator().manual_seed(seed)
     for buffer in buffers(linker):
@@ -282,9 +290,9 @@ class TestPagePackedObjects(CustomTestCase):
     def test_restores_are_byte_identical_in_both_load_modes(self):
         for load in (prefetch, load_layer_wise):
             restored = {}
-            for packed in (False, True):
+            for packed in (False, True, "split"):
                 with self.subTest(load=load.__name__, packed=packed):
-                    _, linker = self._stored(packed)
+                    _, linker = self._stored(bool(packed), split=packed == "split")
                     want = snapshot(linker)
                     for buffer in buffers(linker):
                         buffer.zero_()
@@ -301,9 +309,13 @@ class TestPagePackedObjects(CustomTestCase):
                         rest = [p for p in range(PAGES) if p not in dst]
                         self.assertFalse(torch.any(view(pool_got)[rest]))
                     restored[packed] = got
-            self.assertTrue(
-                all(torch.equal(a, b) for a, b in zip(restored[False], restored[True]))
-            )
+            for layout in (True, "split"):
+                self.assertTrue(
+                    all(
+                        torch.equal(a, b)
+                        for a, b in zip(restored[False], restored[layout])
+                    )
+                )
 
     def test_layer_wise_load_opens_one_session_per_page(self):
         store, linker = self._stored(True)
@@ -395,10 +407,78 @@ class TestPagePackedObjects(CustomTestCase):
             linker.load_all_layers(expanded[1:])
 
 
+class TestPagePackedSplit(CustomTestCase):
+    """The packed page as two objects, cut on a size bin."""
+
+    KEYS = ["a", "b", "c"]
+    SRC = [3, 5, 1]
+
+    def _stored(self, **kwargs):
+        store = MemoryStore()
+        linker = make_linker(self, store, packed=True, split=True, **kwargs)
+        self.assertTrue(offload(linker, self.KEYS, self.SRC))
+        return store, linker
+
+    def test_two_objects_hold_the_page_cut_inside_a_buffer(self):
+        whole = MemoryStore()
+        self.assertTrue(
+            offload(make_linker(self, whole, packed=True), self.KEYS, self.SRC)
+        )
+        store, _ = self._stored()
+        self.assertEqual(len(store.objects), 6)
+        for key in self.KEYS:
+            head = store.objects[f"{key}{SPLIT_SUFFIX}_p0"]
+            tail = store.objects[f"{key}{SPLIT_SUFFIX}_p1"]
+            self.assertEqual((len(head), len(tail)), (16, 1))
+            self.assertEqual(head + tail, whole.objects[f"{key}{PACK_SUFFIX}"])
+        self.assertEqual([len(c) for c in store.exist_calls], [6])
+        self.assertEqual([len(c) for c in store.put_calls], [6])
+
+    def test_page_needs_both_objects(self):
+        for part in (0, 1):
+            with self.subTest(part=part):
+                store, linker = self._stored()
+                del store.objects[f"b{SPLIT_SUFFIX}_p{part}"]
+                self.assertEqual(linker.lookup("rid", page_transfer(self.KEYS)), [1])
+                self.assertFalse(prefetch(linker, self.KEYS, [0, 2, 4]))
+                with self.assertLogs(MooncakeDirectLinker.__module__, level="ERROR"):
+                    self.assertFalse(load_layer_wise(linker, self.KEYS, [0, 2, 4]))
+                    linker.load_queue.join()
+                # Only the lost object is written again.
+                store.put_calls.clear()
+                self.assertTrue(offload(linker, self.KEYS, self.SRC))
+                self.assertEqual(store.put_calls, [[f"b{SPLIT_SUFFIX}_p{part}"]])
+                want = snapshot(linker)
+                self.assertTrue(prefetch(linker, self.KEYS, self.SRC))
+                self.assertTrue(
+                    all(torch.equal(a, b) for a, b in zip(want, snapshot(linker)))
+                )
+
+    def test_sessions_leases_and_groups_cover_both_objects(self):
+        store, linker = self._stored(lease_on_put=True, groups=True)
+        objects = [f"{k}{SPLIT_SUFFIX}_p{i}" for k in self.KEYS for i in range(2)]
+        self.assertEqual(store.exist_calls, [objects, objects])
+        self.assertEqual(
+            store.put_configs[0].group_ids,
+            [f"sglang-hicache:{k}" for k in self.KEYS for _ in range(2)],
+        )
+        self.assertTrue(load_layer_wise(linker, self.KEYS, [0, 2, 4]))
+        self.assertEqual(store.session_starts, [objects])
+
+    def test_split_and_single_object_layouts_do_not_alias(self):
+        store, linker = self._stored()
+        single = make_linker(self, store, packed=True, seed=3)
+        self.assertEqual(single.lookup("rid", page_transfer(self.KEYS)), [])
+        self.assertTrue(offload(single, self.KEYS, self.SRC))
+        self.assertEqual(len(store.objects), 6 + 3)
+        self.assertEqual(linker.lookup("rid", page_transfer(self.KEYS)), [1, 2, 3])
+
+
 class TestPagePackLayout(CustomTestCase):
     def test_default_keyed_kv_pools_pack_in_pool_order(self):
         pools = {entry.name: entry for entry in make_pools()}
-        members, suffix, offsets = _page_pack_layout(pools, {}, "cp0_pp0")
+        members, suffix, offsets, head = _page_pack_layout(pools, {}, "cp0_pp0")
+        self.assertEqual(head, 0)
         self.assertEqual(members, (PoolName.KV, PoolName.INDEXER, PoolName.DRAFT))
         self.assertEqual(suffix, PACK_SUFFIX)
         self.assertEqual(
@@ -409,7 +489,7 @@ class TestPagePackLayout(CustomTestCase):
     def test_pool_with_its_own_key_or_writer_stays_separate(self):
         pools = {entry.name: entry for entry in make_pools()}
         shared = {PoolName.DRAFT: "tpshared_v1_cp0_pp0"}
-        members, suffix, offsets = _page_pack_layout(pools, shared, "tp1_cp0_pp0")
+        members, suffix, offsets, _ = _page_pack_layout(pools, shared, "tp1_cp0_pp0")
         self.assertEqual(members, (PoolName.KV, PoolName.INDEXER))
         self.assertEqual(suffix, "_tp1_cp0_pp0_pack1_k-indexer")
         self.assertEqual(offsets, {PoolName.KV: 0, PoolName.INDEXER: 10})
@@ -417,13 +497,27 @@ class TestPagePackLayout(CustomTestCase):
     def test_a_single_eligible_pool_keeps_today_s_keys(self):
         pools = {entry.name: entry for entry in make_pools()}
         shared = dict.fromkeys((PoolName.INDEXER, PoolName.DRAFT), "tpshared_v1")
-        self.assertEqual(_page_pack_layout(pools, shared, "cp0_pp0"), ((), "", {}))
+        self.assertEqual(_page_pack_layout(pools, shared, "cp0_pp0"), ((), "", {}, 0))
 
-    def test_config_key_is_a_boolean_and_reaches_the_backend(self):
-        _, _, backend = parse_linker_load_options({"pack_page_objects": True})
-        self.assertEqual(backend, {"pack_page_objects": True})
+    def test_split_cuts_the_page_at_the_largest_size_bin(self):
+        pools = {entry.name: entry for entry in make_pools()}
+        members, suffix, _, head = _page_pack_layout(pools, {}, "cp0_pp0", split=True)
+        self.assertEqual((len(members), suffix, head), (3, SPLIT_SUFFIX, 16))
+        # A page whose size is a bin already (10 + 3 + 1 bytes) stays one object.
+        pools[PoolName.DRAFT].buffer_meta[0][0] = (0, 0, 1)
+        _, suffix, _, head = _page_pack_layout(pools, {}, "cp0_pp0", split=True)
+        self.assertEqual((suffix, head), (PACK_SUFFIX, 0))
+
+    def test_config_keys_are_booleans_and_reach_the_backend(self):
+        config = {"pack_page_objects": True, "pack_page_split": True}
+        _, _, backend = parse_linker_load_options(config)
+        self.assertEqual(backend, config)
         with self.assertRaisesRegex(ValueError, "pack_page_objects"):
             parse_linker_load_options({"pack_page_objects": "yes"})
+        with self.assertRaisesRegex(ValueError, "pack_page_split"):
+            parse_linker_load_options({"pack_page_objects": True, "pack_page_split": 1})
+        with self.assertRaisesRegex(ValueError, "needs pack_page_objects"):
+            parse_linker_load_options({"pack_page_split": True})
 
 
 if __name__ == "__main__":

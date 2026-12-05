@@ -1181,9 +1181,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
             if transfer.name in getattr(self, "page_pack_pools", ()):
-                # Page packing: these pools share one object per page.
+                # Page packing: these pools share the page's object(s).
                 suffix = self.page_pack_suffix
-                return [f"{page_key}{suffix}" for page_key in page_keys], 1
+                if not getattr(self, "page_pack_head", 0):
+                    return [f"{page_key}{suffix}" for page_key in page_keys], 1
+                return [
+                    f"{page_key}{suffix}_p{part}"
+                    for page_key in page_keys
+                    for part in range(2)
+                ], 2
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
             pool_suffix = getattr(self, "pool_suffixes", {}).get(
                 transfer.name, self.mla_suffix
@@ -1417,6 +1423,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         is_set: bool,
         session_id: Optional[str] = None,
     ):
+        members = [
+            t for t in transfers if t.name in getattr(self, "page_pack_pools", ())
+        ]
+        if members:
+            # Page-packed pools travel as the page's object(s), on their own.
+            stored = self._page_pack_io(members, is_set, session_id)
+            rest = [t for t in transfers if t not in members]
+            results = self._batch_io_v2(rest, is_set, session_id) if rest else {}
+            results.update({t.name: list(stored) for t in members})
+            return results
+
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.
         prepared = []
@@ -1454,12 +1471,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not prepared:
             return {}
 
-        # Page-packed pools name the same object; each object takes one slot.
-        slots = None
-        if getattr(self, "page_pack_pools", ()):
-            self._check_page_pack_members(transfers)
-            unique_keys, slots = self._unique_keys(all_key_strs)
-        exist_result = self._batch_exist_unique(all_key_strs) if is_set else None
+        exist_result = self._batch_exist(all_key_strs) if is_set else None
         for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
                 host_pool=host_pool,
@@ -1483,29 +1495,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 list(size) if isinstance(size, Sequence) else [size]
                 for size in all_sizes
             ]
-
-        if slots is not None:
-            # Members land in the object in page_pack_pools order.
-            rank = {name: i for i, name in enumerate(self.page_pack_pools)}
-            object_ptrs = [[] for _ in unique_keys]
-            object_sizes = [[] for _ in unique_keys]
-            for _, _, start, end in sorted(
-                prepared, key=lambda item: rank.get(item[0], 0)
-            ):
-                for i in range(start, end):
-                    ptr, size = all_ptrs[i], all_sizes[i]
-                    many = isinstance(ptr, Sequence)
-                    object_ptrs[slots[i]].extend(ptr if many else [ptr])
-                    object_sizes[slots[i]].extend(size if many else [size])
-            # The first key of each object, in slot order.
-            picks = [0] * len(unique_keys)
-            for i in range(len(slots) - 1, -1, -1):
-                picks[slots[i]] = i
-            if exist_result is not None:
-                exist_result = [exist_result[i] for i in picks]
-            if all_group_ids:
-                all_group_ids = [all_group_ids[i] for i in picks]
-            all_key_strs, all_ptrs, all_sizes = unique_keys, object_ptrs, object_sizes
 
         if is_set:
             assert exist_result is not None
@@ -1540,8 +1529,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 all_key_strs, all_ptrs, all_sizes
             )
 
-        if slots is not None:
-            io_results = [io_results[slot] for slot in slots]
         results: dict = {}
         for name, key_multiplier, start, end in prepared:
             results[name] = self._batch_postprocess(
@@ -1582,30 +1569,102 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             raise ValueError("Page-packed Mooncake pools must transfer the same pages.")
 
     def page_pack_meta(
-        self, transfers: List[PoolTransfer]
-    ) -> Tuple[List[str], List[List[int]], List[List[int]]]:
-        """Object keys and per-object buffer lists for whole packed pages."""
+        self, transfers: List[PoolTransfer], pages: Optional[List[int]] = None
+    ) -> Tuple[List[List[int]], List[List[int]]]:
+        """Buffer lists of the page objects, object-major, for ``pages`` (all
+        pages by default). Every slice points into a pool buffer: no copy."""
         self._check_page_pack_members(transfers)
         by_name = {t.name: t for t in transfers}
-        keys = None
         ptrs: List[List[int]] = []
         sizes: List[List[int]] = []
         for name in self.page_pack_pools:
-            transfer = by_name[name]
-            if keys is None:
-                keys, _ = self._get_hybrid_page_component_keys(
-                    list(transfer.keys), transfer
+            pool, indices = self.registered_pools[name], by_name[name].host_indices
+            if pages is not None:
+                indices = indices.reshape(-1, l3_page_span(pool))[pages].reshape(-1)
+            pool_ptrs, pool_sizes = pool.get_page_buffer_meta(indices)
+            if not ptrs:
+                count = len(by_name[name].keys) if pages is None else len(pages)
+                ptrs = [[] for _ in range(count)]
+                sizes = [[] for _ in range(count)]
+            per_page = len(pool_ptrs) // len(ptrs)
+            for page in range(len(ptrs)):
+                ptrs[page].extend(pool_ptrs[page * per_page : (page + 1) * per_page])
+                sizes[page].extend(pool_sizes[page * per_page : (page + 1) * per_page])
+        head = getattr(self, "page_pack_head", 0)
+        if not head:
+            return ptrs, sizes
+        # Two objects per page: the first `head` bytes, then the rest. The cut
+        # may fall inside a buffer, which then contributes a slice to each.
+        part_ptrs, part_sizes = [], []
+        for page_ptrs, page_sizes in zip(ptrs, sizes):
+            parts = ([], []), ([], [])
+            used = 0
+            for ptr, size in zip(page_ptrs, page_sizes):
+                first = min(size, max(0, head - used))
+                if first:
+                    parts[0][0].append(ptr)
+                    parts[0][1].append(first)
+                if size > first:
+                    parts[1][0].append(ptr + first)
+                    parts[1][1].append(size - first)
+                used += size
+            for part in parts:
+                part_ptrs.append(part[0])
+                part_sizes.append(part[1])
+        return part_ptrs, part_sizes
+
+    def _page_pack_io(
+        self, members: List[PoolTransfer], is_set: bool, session_id: Optional[str]
+    ) -> List[bool]:
+        """Put or get whole packed pages; one verdict per page."""
+        self._check_page_pack_members(members)
+        page_keys = list(members[0].keys)
+        keys, parts = self._get_hybrid_page_component_keys(page_keys, members[0])
+        keys = self._tag_keys(keys)
+        if not is_set:
+            ptrs, sizes = self.page_pack_meta(members)
+            received = self._get_batch_zero_copy_impl(keys, ptrs, sizes)
+            done = [got == sum(want) for got, want in zip(received, sizes)]
+        else:
+            states = self._batch_exist(keys)
+            done = [state == 1 for state in states]
+            # Only pages with a missing object need per-layer addresses.
+            pages = [
+                page
+                for page in range(len(page_keys))
+                if not all(done[page * parts : (page + 1) * parts])
+            ]
+            if pages:
+                ptrs, sizes = self.page_pack_meta(members, pages)
+                objects = [
+                    page * parts + part for page in pages for part in range(parts)
+                ]
+                todo = [(i, o) for i, o in enumerate(objects) if not done[o]]
+                group_ids = None
+                if self._can_use_group_semantics():
+                    tagged = self._tag_keys(page_keys)
+                    group_ids = [
+                        self._make_group_id(tagged[o // parts]) for _, o in todo
+                    ]
+                put = self._put_batch_zero_copy_impl(
+                    [keys[o] for _, o in todo],
+                    [ptrs[i] for i, _ in todo],
+                    [sizes[i] for i, _ in todo],
+                    group_ids,
+                    session_ids=(
+                        [session_id] * len(todo)
+                        if session_id and self._supports_session_ids
+                        else None
+                    ),
                 )
-                keys = self._tag_keys(keys)
-                ptrs = [[] for _ in keys]
-                sizes = [[] for _ in keys]
-            pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
-                self.registered_pools[name], transfer.host_indices, keys, 1, None
-            )
-            for page, (ptr, size) in enumerate(zip(pool_ptrs, pool_sizes)):
-                ptrs[page].extend(ptr if isinstance(ptr, Sequence) else [ptr])
-                sizes[page].extend(size if isinstance(size, Sequence) else [size])
-        return keys, ptrs, sizes
+                for (_, o), result in zip(todo, put):
+                    done[o] = result == 0
+                if getattr(self, "lease_on_put", False):
+                    self._lease_stored([keys[o] for _, o in todo if done[o]])
+        return [
+            all(done[page * parts : (page + 1) * parts])
+            for page in range(len(page_keys))
+        ]
 
     def _lease_stored(self, key_strs: List[str]) -> None:
         """Give freshly stored objects a read lease.
