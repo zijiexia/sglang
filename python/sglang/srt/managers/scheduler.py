@@ -5107,7 +5107,7 @@ class Scheduler(
                 and self.disagg_prefill_bootstrap_queue.queue
             ):
                 reason = "bootstrap_pending"
-            owned.note_pass(adder.log_input_tokens, reason)
+            owned.note_pass(adder.log_input_tokens, reason, chunked_prefill_size)
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 

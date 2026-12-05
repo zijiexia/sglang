@@ -682,19 +682,26 @@ class OwnedLoads:
                 return reason
         return "queue_empty"
 
-    def note_pass(self, new_tokens: int, reason: Optional[str]) -> None:
-        """One forward pass was built with ``new_tokens`` prompt tokens;
-        ``reason`` says why not more while requests waited (None: none did)."""
+    def note_pass(
+        self, new_tokens: int, reason: Optional[str], budget: Optional[int] = None
+    ) -> None:
+        """One forward pass was built with ``new_tokens`` prompt tokens of a
+        chunk budget ``budget``; ``reason`` says why not more while requests
+        waited (None: none did). Counted twice: below the fixed threshold
+        (``underfill_*``) and below the pass's own budget (``notfull_*``)."""
         counters = self.counters
+        reason = reason or "queue_empty"
         counters["passes"] += 1
         counters["pass_tokens"] += new_tokens
         counters[f"pass_tokens_ge_{min(new_tokens // 2000, 8) * 2000}"] += 1
         if new_tokens >= self.full_pass_tokens:
             counters["passes_full"] += 1
-        elif reason is None:
-            counters["underfill_queue_empty"] += 1
         else:
             counters[f"underfill_{reason}"] += 1
+        if budget:
+            counters["pass_budget_tokens"] += budget
+            if new_tokens < 0.97 * budget:
+                counters[f"notfull_{reason}"] += 1
 
     def state(self) -> dict[str, int]:
         waiting = defaultdict(int)

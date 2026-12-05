@@ -11,7 +11,7 @@ import threading
 from array import array
 from concurrent.futures import Future
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import test_unified_cache_linker as linker_tests
@@ -19,9 +19,15 @@ import torch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    KeyedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
@@ -50,6 +56,10 @@ KV = 64
 # Prompt lengths: every page but the last partial one is in the store.
 SMALL = 7  # 3 stored pages: store part 6, tail 1 + 1 + 2 pages = 6
 BIG = 21  # 10 stored pages: store part 20, tail 6
+
+
+class _BatchBuilt(Exception):
+    pass
 
 
 class TestLinkerOwnedLoad(CustomTestCase):
@@ -176,6 +186,84 @@ class TestLinkerOwnedLoad(CustomTestCase):
             if res != AddReqResult.CONTINUE:
                 break
         return adder, results
+
+    def _scheduler_pass(self, cache, allocator, waiting, chunk=16):
+        """Run Scheduler._process_hicache_events and _get_new_batch_prefill_raw
+        as they are, over real requests, the real cache and the real
+        PrefillAdder, up to the point where the batch would be built. Returns
+        the requests the pass admitted."""
+        s = Scheduler.__new__(Scheduler)
+        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+        s.enable_priority_preemption = False
+        s.is_hybrid_swa = False
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move(list(waiting), s.waiting_queue)
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.min_free_slots_delayer = None
+        s.invariant_checker = Mock()
+        s.policy = Mock(
+            _bounded_active=False,
+            calc_priority=lambda queue, *args, **kwargs: list(queue),
+            admission_candidates=lambda queue: iter(queue),
+        )
+        s.policy.shortest_prefill_chunk_limit.return_value = None
+        s.processed_tokens_counter = 0
+        s.chunked_prefill_size = chunk
+        s.dynamic_chunk_sizer = None
+        s.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+        )
+        s.get_prefill_adder_class = lambda: PrefillAdder
+        s.request_retirer = None
+        s.page_size = cache.page_size
+        s.tree_cache = cache
+        s.token_to_kv_pool_allocator = allocator
+        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+        s.max_prefill_tokens = 1 << 20
+        s.is_mixed_chunk = False
+        s.priority_scheduling_preemption_threshold = 0
+        s.max_prefill_bs = 0
+        s.max_running_requests = 16
+        s.dllm_config = None
+        s.enable_lora = False
+        s.disaggregation_mode = DisaggregationMode.NULL
+        s.disagg_prefill_bootstrap_queue = None
+        s.disagg_prefill_transfer_queue = []
+        s.enable_hicache_storage = False
+        s.enable_hierarchical_cache = False
+        s.enable_lmcache = False
+        s.enable_unified_cache_external_linker = True
+        s.truncation_align_size = None
+        s.model_config = None
+        s.enable_overlap = False
+        s.spec_algorithm = None
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 16)
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        s.running_reqs = KeyedReqList(ListKind.DECODING)
+        s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        s._drop_unadmitted_match = lambda req: None
+        s._maybe_log_schedule_decision = lambda **kwargs: None
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        Scheduler._process_hicache_events(s)
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=16),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            try:
+                batch, _ = s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+            except _BatchBuilt as built:
+                return built.args[0]
+        assert batch is None
+        return []
 
     def _run_and_publish(self, cache, req):
         """What the batch does with an admitted request: build its prefix row,
@@ -759,6 +847,80 @@ class TestLinkerOwnedLoad(CustomTestCase):
         self._load_admission(cache, [retry])
         assert list(owned.loads) == [retry.cache_request_handle]
 
+    # ---- the scheduler's own pass ----
+
+    def test_scheduler_pass_reads_first_then_admits_holders_before_the_queue(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        backend.lookup.side_effect = lambda rid, transfers: (
+            []
+            if rid.startswith("plain")
+            else list(range(1, len(transfers[0].keys) + 1))
+        )
+        plain = self._request("plain", start=400)
+        a, b = self._request("a"), self._request("b", start=200)
+        self._enqueue(cache, plain, a, b)
+        # First pass: the reads are issued; only the request with nothing in
+        # the store runs. The other two wait for their loads, they do not compute.
+        assert self._scheduler_pass(cache, allocator, [plain, a, b]) == [plain]
+        assert [h.rid for h in owned.loads] == ["a", "b"]
+        assert owned.counters["underfill_loading"] == 1
+        assert plain.prefix_len == 0 and plain.extend_len == SMALL
+        cache.unlock(plain.lock)
+        # A later arrival with nothing in the store is behind the holders.
+        late = self._request("plain-late", start=600)
+        self._enqueue(cache, late)
+        backend.futures[1].set_result(True)
+        assert self._scheduler_pass(cache, allocator, [late, a, b]) == [b, late]
+        assert (b.prefix_len, b.extend_len) == (6, 1)
+        assert owned.counters["underfill_loading"] == 2
+        backend.futures[0].set_result(True)
+        assert self._scheduler_pass(cache, allocator, [a]) == [a]
+        assert (a.prefix_len, a.extend_len) == (6, 1)
+        assert not owned.loads and owned.ledger_tokens() == 0
+        assert owned.counters["passes"] == 3
+        assert owned.counters["pass_tokens"] == SMALL + 1 + SMALL + 1
+        assert owned.counters["underfill_queue_empty"] == 1
+        assert owned.counters["loaded_tokens"] == owned.counters["adopted_tokens"] == 12
+        assert owned.counters["lost_tokens"] == 0
+        for req in (a, b, late):
+            cache.unlock(req.lock)
+
+    def test_scheduler_pass_looks_past_a_request_the_budget_refuses(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        backend.lookup.side_effect = lambda rid, transfers: []
+        big = self._request("big", 41, start=100)
+        small = self._request("small", start=400)
+        self._enqueue(cache, big, small)
+        # 30 free: the big request (41 tokens, priced whole) is refused for
+        # memory; the small one behind it still runs in the same pass.
+        held = allocator.alloc(KV - 30)
+        assert self._scheduler_pass(cache, allocator, [big, small]) == [small]
+        assert owned.counters["underfill_adder_memory"] == 1
+        cache.unlock(small.lock)
+        allocator.free(held)
+
+    def test_scheduler_pass_sends_a_request_that_lost_its_prefix_back_to_the_gate(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._publish_prefix(cache, backend, allocator, req, 2, 4, 6)
+        self._enqueue(cache, req)
+        Scheduler._admit_owned_loads(self._scheduler(cache, [req]))
+        assert owned.plain[req.cache_request_handle] == 6
+        cache.evict(EvictParams(num_tokens=4))
+        # The pass that finds the prefix gone admits nothing and computes
+        # nothing; the next one has issued the read for what the store holds.
+        assert self._scheduler_pass(cache, allocator, [req]) == []
+        assert self._scheduler_pass(cache, allocator, [req]) == []
+        load = owned.loads[req.cache_request_handle]
+        assert (load.start, load.end) == (2, 6)
+        backend.futures[0].set_result(True)
+        assert self._scheduler_pass(cache, allocator, [req]) == [req]
+        assert (req.prefix_len, req.extend_len) == (6, 1)
+        cache.unlock(req.lock)
+
     # ---- scheduler hooks and counters ----
 
     def test_load_admission_reads_ahead_for_bootstrapping_requests(self):
@@ -771,10 +933,10 @@ class TestLinkerOwnedLoad(CustomTestCase):
     def test_pass_fill_counters_and_state_line(self):
         cache, backend, allocator = self._fixture()
         owned = cache.linker.owned
-        owned.note_pass(8192, "loading")
-        owned.note_pass(3000, "loading")
+        owned.note_pass(8192, "loading", 16384)
+        owned.note_pass(3000, "loading", 16384)
         owned.note_pass(100, None)
-        owned.note_pass(7999, "adder_memory")
+        owned.note_pass(7999, "adder_memory", 8192)
         counters = owned.counters
         assert counters["passes"] == 4 and counters["passes_full"] == 1
         assert counters["pass_tokens"] == 8192 + 3000 + 100 + 7999
@@ -783,6 +945,9 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert counters["underfill_adder_memory"] == 1
         assert counters["pass_tokens_ge_8000"] == 1
         assert counters["pass_tokens_ge_2000"] == 1
+        assert counters["notfull_loading"] == 2
+        assert "notfull_adder_memory" not in counters
+        assert counters["pass_budget_tokens"] == 16384 * 2 + 8192
         state = owned.state()
         assert state["ledger_tokens"] == 0 and state["loading"] == 0
         with self.assertLogs(
