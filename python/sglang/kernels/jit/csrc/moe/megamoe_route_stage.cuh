@@ -118,10 +118,12 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
     if (lane_id < K) {
       const bool padded = sp.num_non_padded != nullptr && token >= static_cast<uint32_t>(*sp.num_non_padded);
       const uint64_t off = static_cast<uint64_t>(token) * K + lane_id;
-      const int64_t physical = sp.dispatch != nullptr ? sp.dispatch[expert] : static_cast<int64_t>(expert);
+      // The tables are [E]: an id outside them (no valid expert left) is stored as it is.
+      const bool in_table = static_cast<uint32_t>(expert) < E;
+      const int64_t physical = sp.dispatch != nullptr && in_table ? sp.dispatch[expert] : static_cast<int64_t>(expert);
       sp.buf_topk_idx[off] = padded ? -1 : physical;
       sp.buf_topk_weights[off] = w;
-      if (sp.load != nullptr && !padded && *sp.record != 0) atomicAdd(sp.load + expert, 1);
+      if (sp.load != nullptr && in_table && !padded && *sp.record != 0) atomicAdd(sp.load + expert, 1);
     }
     return;
   }
