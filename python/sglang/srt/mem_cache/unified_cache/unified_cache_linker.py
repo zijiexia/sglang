@@ -239,6 +239,8 @@ class UnifiedCacheLinker(ABC):
         """
 
     renew_prefix_on_lookup = False
+    # With it: device-held pages a renewal finds missing are written back.
+    heal_prefix_on_renew = False
 
     def renew(self, transfers: list[PoolTransfer]) -> None:
         """Renew the store leases of pages this rank already holds on device."""
@@ -343,6 +345,9 @@ class _PendingOffload(NamedTuple):
     lock_params: DecLockRefParams
     publish_node_ids: list[NodeId]
     queued_at: float
+    # A repair of device-held pages the store had lost: the tree already
+    # counts them as stored, so its offload state is not touched.
+    heal: bool = False
 
 
 class UnifiedCacheLinkerWrapper:
@@ -1012,20 +1017,75 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(t is None for t in transfers):
             return
+        present = None
         try:
             present = self.cache_linker.renew(transfers)
         except Exception:
             logger.warning("External linker prefix renewal failed", exc_info=True)
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("renew")
-            return
+        if not isinstance(present, int):
+            present = device_pages
+        if self.cache_linker.heal_prefix_on_renew:
+            # A repair takes a tree lock and an offload slot, so every rank of
+            # the attention group acts on the same answer.
+            agreed = torch.tensor([present], dtype=torch.int)
+            cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+            present = int(agreed.item())
         # How much of what the device holds the store has lost: the part a
         # later lookup from the head of the chain could not restore.
         self.renew_stats["requests"] += 1
         self.renew_stats["pages"] += device_pages
-        if isinstance(present, int) and present < device_pages:
+        if present < device_pages:
             self.renew_stats["broken_requests"] += 1
             self.renew_stats["missing_pages"] += device_pages - present
+            if self.cache_linker.heal_prefix_on_renew:
+                self._heal_device_prefix(req, hashes, present, device_pages)
+
+    def _heal_device_prefix(
+        self, req: Req, hashes: Sequence[str], present: int, device_pages: int
+    ) -> None:
+        """Write back the device-held pages from ``present`` on that the store
+        no longer has. The tree marks a stored node once and never offers it
+        again, so the write is built from the request's own prefix; the put
+        path skips every page the store still holds."""
+        if len(self._components) != 1:
+            # Window and state pools keep their own slots; not covered.
+            return
+        cache = self.cache
+        page = cache.page_size
+        indices = cache.path_device_indices(req.last_node)
+        if len(indices) < device_pages * page:
+            return
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            device_indices=indices[present * page : device_pages * page].to(
+                torch.int64
+            ),
+            keys=list(hashes[present:device_pages]),
+        )
+        # The pages stay on the device until the write has been acknowledged.
+        lock_params = cache.inc_lock_ref(req.last_node).to_dec_params()
+        try:
+            queued = self.cache_linker.offload([transfer])
+        except BaseException:
+            cache.dec_lock_ref(req.last_node, lock_params)
+            raise
+        if not queued:
+            cache.dec_lock_ref(req.last_node, lock_params)
+            return
+        self.pending_offloads.append(
+            _PendingOffload(
+                req.last_node, lock_params, [], time.perf_counter(), heal=True
+            )
+        )
+        self.renew_stats["heal_writes"] += 1
+        self.renew_stats["heal_pages"] += device_pages - present
+        if self.metrics is not None:
+            self.metrics.increment_linker_offload_tokens(
+                (device_pages - present) * page
+            )
+            self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
@@ -1266,7 +1326,7 @@ class UnifiedCacheLinkerWrapper:
         self, ack_id: NodeId, old_node_id: NodeId, new_node_ids: list[NodeId]
     ) -> None:
         for index, pending in enumerate(self.pending_offloads):
-            if pending.lock_node_id != ack_id:
+            if pending.lock_node_id != ack_id or pending.heal:
                 continue
             publish_node_ids = []
             for node_id in pending.publish_node_ids:
@@ -1293,9 +1353,12 @@ class UnifiedCacheLinkerWrapper:
         now = time.perf_counter()
         for success in successes:
             pending = self.pending_offloads.pop(0)
-            self.cache.tree_core.finish_external_linker_offload(
-                pending.publish_node_ids, pending.lock_node_id, success
-            )
+            if pending.heal:
+                self.renew_stats["heal_done" if success else "heal_failed"] += 1
+            else:
+                self.cache.tree_core.finish_external_linker_offload(
+                    pending.publish_node_ids, pending.lock_node_id, success
+                )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
             if self.metrics is not None:
                 self.metrics.observe_linker_offload_duration(now - pending.queued_at)
@@ -1380,9 +1443,10 @@ class UnifiedCacheLinkerWrapper:
         self.private_load_indices.clear()
         self.inflight_load_index = -1
         for pending in self.pending_offloads:
-            self.cache.tree_core.finish_external_linker_offload(
-                pending.publish_node_ids, pending.lock_node_id, False
-            )
+            if not pending.heal:
+                self.cache.tree_core.finish_external_linker_offload(
+                    pending.publish_node_ids, pending.lock_node_id, False
+                )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
         self.pending_offloads.clear()
         if self.metrics is not None:

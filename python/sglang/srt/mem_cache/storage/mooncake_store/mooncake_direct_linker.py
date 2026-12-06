@@ -229,6 +229,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.renew_prefix_on_lookup = bool(
             extra_config.pop("renew_prefix_on_lookup", False)
         )
+        # With it: write back device-held pages a renewal finds missing.
+        self.heal_prefix_on_renew = bool(
+            extra_config.pop("heal_prefix_on_renew", False)
+        )
         # Store the pools of a page as one object instead of one per pool.
         pack_page_objects = bool(extra_config.pop("pack_page_objects", False))
         # With it: two objects per page, cut where the allocator wastes least.

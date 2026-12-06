@@ -897,6 +897,76 @@ class TestLinkerOwnedLoad(CustomTestCase):
                 cache.linker.release_request(hit.cache_request_handle)
                 assert hit.cache_request_handle not in cache.linker.owned.renewed
 
+    def test_renewal_writes_back_device_pages_the_store_lost(self):
+        cache, backend, allocator = self._fixture()
+        backend.renew_prefix_on_lookup = True
+        backend.heal_prefix_on_renew = True
+        # The store has only the first of the two pages the device holds.
+        backend.renew = MagicMock(return_value=1)
+        backend.offload = MagicMock(return_value=True)
+        hit = self._request("h", 5, start=400)
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        backend.offload.reset_mock()
+        self._enqueue(cache, hit)
+        ops = []
+        reduce = cache._all_reduce_attn_groups
+        cache._all_reduce_attn_groups = lambda value, op: (
+            ops.append(op),
+            reduce(value, op),
+        )[1]
+        self._load_admission(cache, [hit])
+        linker = cache.linker
+        # One write of the missing page, built from the device copy, agreed
+        # across ranks first.
+        assert torch.distributed.ReduceOp.MIN in ops
+        (transfers,), _ = backend.offload.call_args
+        assert len(transfers) == 1 and transfers[0].name == PoolName.KV
+        assert len(transfers[0].keys) == 1
+        assert len(transfers[0].device_indices) == PAGE
+        expected = cache.path_device_indices(hit.last_node)[PAGE : 2 * PAGE]
+        assert torch.equal(transfers[0].device_indices, expected.to(torch.int64))
+        assert linker.pending_offloads[-1].heal
+        assert linker.renew_stats["heal_writes"] == 1
+        assert linker.renew_stats["heal_pages"] == 1
+        # The pages cannot leave the device before the write is acknowledged.
+        cache.evict(EvictParams(num_tokens=KV))
+        assert self._device_prefix(cache, hit) == 4
+        assert sum(p.heal for p in linker.pending_offloads) == 1
+        linker.commit_completed_offloads([True] * len(linker.pending_offloads))
+        assert not linker.pending_offloads and linker.renew_stats["heal_done"] == 1
+        cache.linker.release_request(hit.cache_request_handle)
+        cache.evict(EvictParams(num_tokens=KV))
+        assert self._device_prefix(cache, hit) == 0
+        self._assert_balanced(cache, allocator)
+
+    def test_repair_is_off_by_default_and_reset_releases_it(self):
+        cache, backend, allocator = self._fixture()
+        backend.renew_prefix_on_lookup = True
+        backend.renew = MagicMock(return_value=0)
+        backend.offload = MagicMock(return_value=True)
+        hit = self._request("h", 5, start=400)
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        backend.offload.reset_mock()
+        self._enqueue(cache, hit)
+        self._load_admission(cache, [hit])
+        backend.offload.assert_not_called()
+        assert cache.linker.renew_stats["missing_pages"] == 2
+
+        backend.heal_prefix_on_renew = True
+        other = self._request("o", 5, start=400)
+        self._enqueue(cache, other)
+        self._load_admission(cache, [other])
+        assert cache.linker.pending_offloads[-1].heal
+        # A refused write takes no lock and leaves nothing pending.
+        backend.offload = MagicMock(return_value=False)
+        third = self._request("t", 5, start=400)
+        self._enqueue(cache, third)
+        pending = len(cache.linker.pending_offloads)
+        self._load_admission(cache, [third])
+        assert len(cache.linker.pending_offloads) == pending
+        cache.reset()
+        assert not cache.linker.pending_offloads
+
     def test_device_prefix_that_grew_during_the_read_trims_the_load(self):
         for grown, swa in ((2, False), (4, True), (6, False)):
             with self.subTest(grown=grown, swa=swa):
