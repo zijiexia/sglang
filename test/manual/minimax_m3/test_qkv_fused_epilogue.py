@@ -19,8 +19,8 @@ import torch
 D, PAGE, ROT, K = 128, 128, 64, 6144
 MAX_POS, PAGES, EPS = 4096, 8, 1e-6
 GEOMETRIES = {"attn_dp": (64, 4, 4), "tp4": (16, 1, 1)}
-# both tile configurations (<= 64 rows, more), a single row, odd counts
-ROWS = [1, 8, 33, 64, 65, 96, 128]
+# every row geometry (64 to 256 rows a CTA, then a CTA per 128 rows), odd counts
+ROWS = [1, 8, 33, 64, 65, 96, 128, 129, 136, 192, 200, 256, 257, 384]
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10),

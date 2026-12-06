@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM vllm/models/minimax_m3/nvidia/ops/qkv_index_fused_epilogue.py
-"""The MiniMax-M3 QKV + index projection of 1-128 decode rows with the head
+"""The MiniMax-M3 QKV + index projection of 1-384 decode rows with the head
 norms, RoPE, FP8 queries and the NVFP4 cache writes as its epilogue.
 
 One SM100 MXFP8 GEMM (tcgen05, accumulator in tensor memory) over the fused
 projection weight ``[Q | K | V | index-Q | index-K]``. A 128 x 128 output tile
-is one head of every row, so the grid is one CTA per head and a thread of the
+is one head of 128 rows. Up to 256 rows the grid is one CTA per head: it reads
+the head's weight once and multiplies it into one accumulator per 128 rows. (A
+CTA holds all of an SM's tensor memory, and a CTA per tile would be more CTAs
+than the device has SMs: the extra ones run as a second pass, which costs more
+than the second accumulator.) A larger batch is a CTA per head and 128 rows:
+three tiles do not fit one CTA's thread and register budget. A thread of the
 epilogue owns one row of one head: it never writes the projection itself.
 
 Unlike the kernel it is adapted from, the epilogue reproduces SGLang's
@@ -20,9 +25,9 @@ multiply into the next add), the NVFP4 scale without a floor. The caches are
 SGLang's: main ``[page, kv head, row, .]`` payload and scale buffers for K and
 for V, index ``[page, row, .]``.
 
-Warps: 4 epilogue, one MMA, one TMA. ``small_m`` (up to
-64 rows) keeps only 64 rows of the activation per pipeline stage, which buys
-two more weight stages, and puts the first weight stages in flight before the
+Warps: 4 epilogue per 128 rows, one MMA, one TMA. A pipeline stage holds the
+activation rows in steps of 64 (``a_rows``); fewer rows are more weight stages.
+Every geometry but 128 rows puts the first weight stages in flight before the
 PDL wait.
 """
 
@@ -51,8 +56,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from sglang.kernels.ops.attention.cute_utils import _tcgen05, simple_tma_copy
 
 HEAD_DIM = 128
-MAX_ROWS = 128  # one M tile
-SMALL_M_ROWS = 64
+TILE_ROWS = 128  # one M tile
+# 48 requests (the decode CUDA graph limit of the recipes) x 8 target-verify rows
+MAX_ROWS = 3 * TILE_ROWS
+A_ROWS_STEP = 64
 PAGE_SIZE = 128
 _PAYLOAD = HEAD_DIM // 2  # bytes of one head row
 _SCALE = HEAD_DIM // 16
@@ -468,7 +475,8 @@ class QkvFusedEpilogueKernel:
         nq: int,
         nkv: int,
         niq: int,
-        small_m: bool = False,
+        a_rows: int = TILE_ROWS,
+        n_heads: int = 1,
         use_pdl: bool = True,
         raw: bool = False,
         f32: bool = False,
@@ -480,39 +488,57 @@ class QkvFusedEpilogueKernel:
         self.iq_start = nq + 2 * nkv
         self.ik_start = nq + 2 * nkv + niq
         self.heads = self.ik_start + 1
-        self.small_m = small_m
         self.use_pdl = use_pdl
         self.raw = raw
-        self.num_warps = 6
-        BM, BN, BK = 128, HEAD_DIM, 128
+        BM, BN, BK = TILE_ROWS, HEAD_DIM, 128
         self.cta_tile = (BM, BN, BK)
-        # activation rows one pipeline stage holds (and its TMA box)
-        self.a_rows = SMALL_M_ROWS if small_m else BM
-        # per stage: A + B + their scale atoms
-        self.stage_size = (self.a_rows + BN) * BK + (BM + BN) * (BK // 32)
+        assert 0 < a_rows <= 2 * BM and a_rows % A_ROWS_STEP == 0, a_rows
+        # activation rows one pipeline stage holds, and the M tiles they are
+        self.a_rows = a_rows
+        self.tiles = -(-a_rows // BM)
+        # rows the last tile's MMA reads past the stage
+        self.pad_rows = self.tiles * BM - a_rows
+        # the stage's activation comes as TMA boxes of this many rows
+        self.a_box = BM if self.pad_rows == 0 else A_ROWS_STEP
+        self.a_chunks = a_rows // self.a_box
+        # heads (N tiles) of one CTA: one accumulator of n_heads x 128 columns
+        self.n_heads = n_heads
+        assert n_heads == 1 or (n_heads == 2 and self.tiles == 1)
+        # accumulator blocks of 128 x 128, each with four epilogue warps
+        self.blocks = self.tiles * n_heads
+        self.prefetch = a_rows != BM or n_heads > 1
+        self.epi_threads = self.blocks * BM
+        self.num_warps = 4 * self.blocks + 2
+        # per stage: A + B + their scale atoms (512 B per 128 rows)
+        self.stage_size = (a_rows + n_heads * BN) * BK + (self.tiles + n_heads) * 512
         smem_bytes = cutlass.memory.SmemAllocator.capacity_in_bytes()
-        if small_m:
-            # less the spare A stage, the norm weights, barriers and alignment
-            smem_bytes -= (BM - self.a_rows) * BK + 2048 + (2048 if f32 else 0)
+        # less the spare A rows, the norm weights, barriers and alignment
+        smem_bytes -= self.pad_rows * BK + 2048 + (2048 if f32 else 0)
         self.num_stages = smem_bytes // self.stage_size
+        # the exact epilogue parks 512 B per row in the idle A and B stages
+        self.park_rows = a_rows * n_heads
+        parked = self.num_stages * (a_rows + n_heads * BN) * BK
+        assert f32 or self.park_rows * 512 <= parked
 
     @cute.jit
-    def _tma_ab(self, A: cute.Tensor, rows: int, BK: int) -> cpasync.TmaInfo:
+    def _tma_ab(
+        self, A: cute.Tensor, rows: int, BK: int, count: int
+    ) -> cpasync.TmaInfo:
         op = cpasync.CopyBulkTensorTileG2SOp(cta_group=tcgen05.CtaGroup.ONE)
-        layout = cute.make_layout(
-            (rows, BK, self.num_stages), stride=(BK, 1, rows * BK)
-        )
+        layout = cute.make_layout((rows, BK, count), stride=(BK, 1, rows * BK))
         layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, layout)
         return cpasync.make_tiled_tma_atom(op, A, layout, (rows, BK))
 
     @cute.jit
-    def _tma_sf(self, SF: cute.Tensor, R: Int32, Ksf: Int32) -> cpasync.TmaInfo:
+    def _tma_sf(
+        self, SF: cute.Tensor, R: Int32, Ksf: Int32, count: int
+    ) -> cpasync.TmaInfo:
         # 128x4-swizzled scales of an [R, Ksf] grid: one 512-byte atom per 128
         # rows and 4 K groups, taken as 64 Int64.
         op = cpasync.CopyBulkTensorTileG2SOp(cta_group=tcgen05.CtaGroup.ONE)
         g_layout = cute.make_layout((Ksf * 128, cute.ceil_div(R, 128)))
         sf_i64 = cute.recast_tensor(cute.make_tensor(SF.iterator, g_layout), Int64)
-        s_layout = cute.make_layout((64, 1, self.num_stages))
+        s_layout = cute.make_layout((64, 1, count))
         return cpasync.make_tiled_tma_atom(op, sf_i64, s_layout, (64, 1))
 
     @cute.jit
@@ -546,10 +572,10 @@ class QkvFusedEpilogueKernel:
         N, _ = B.shape
         BM, BN, BK = self.cta_tile
         self.kernel(
-            self._tma_ab(A, self.a_rows, BK),
-            self._tma_ab(B, BN, BK),
-            self._tma_sf(SFA, M, K // 32),
-            self._tma_sf(SFB, N, K // 32),
+            self._tma_ab(A, self.a_box, BK, self.a_chunks * self.num_stages),
+            self._tma_ab(B, self.n_heads * BN, BK, self.num_stages),
+            self._tma_sf(SFA, M, K // 32, self.tiles * self.num_stages),
+            self._tma_sf(SFB, N, K // 32, self.n_heads * self.num_stages),
             WQ,
             WK,
             WIQ,
@@ -569,7 +595,11 @@ class QkvFusedEpilogueKernel:
             GS,
             eps,
         ).launch(
-            grid=(self.heads, 1, 1),
+            grid=(
+                cute.ceil_div(self.heads, self.n_heads),
+                cute.ceil_div(M, self.a_rows),
+                1,
+            ),
             block=(self.num_warps * 32, 1, 1),
             cluster=(1, 1, 1),
             min_blocks_per_mp=1,
@@ -604,14 +634,20 @@ class QkvFusedEpilogueKernel:
         eps: Float32,
     ) -> None:
         tid, _, _ = cute.arch.thread_idx()
-        head, _, _ = cute.arch.block_idx()  # this CTA's N tile
+        # this CTA's N tile (n_heads heads), and which a_rows rows of the
+        # batch it takes
+        n_part, m_part, _ = cute.arch.block_idx()
         warp_id = cute.arch.make_warp_uniform(tid // 32)
+        n_heads = self.n_heads
 
         BM, BN, BK = self.cta_tile
         num_stages = self.num_stages
-        MMA_WARP, TMA_WARP = 4, 5
+        tiles, a_chunks = self.tiles, self.a_chunks
+        MMA_WARP, TMA_WARP = 4 * self.blocks, 4 * self.blocks + 1
         BAR_EPI, BAR_TMEM_ALLOC = 1, 2
-        # tensor memory (512 columns): the accumulator, then the scale atoms
+        # tensor memory (512 columns): the accumulator blocks from column 0,
+        # the scale atoms from the top (M tile t's activation scales at
+        # sfa_tmem - 4 t, head j's weight scales at sfb_tmem + 4 j)
         sfa_tmem, sfb_tmem = 496, 500
 
         smem = cutlass.memory.SmemAllocator()
@@ -621,11 +657,11 @@ class QkvFusedEpilogueKernel:
             byte_alignment=128,
             swizzle=A_tma.smem_layout.inner,
         )
-        if cutlass.const_expr(self.small_m):
-            # The MMA reads BM rows: the rest are the next stage's, or this
-            # spare stage after the last one. Those output rows are >= M and
-            # never stored.
-            smem.allocate_array(Uint8, (BM - self.a_rows) * BK)
+        if cutlass.const_expr(self.pad_rows > 0):
+            # The last tile's MMA reads BM rows: the rest are the next
+            # stage's, or these spare rows after the last one. Those output
+            # rows are >= M and never stored.
+            smem.allocate_array(Uint8, self.pad_rows * BK)
         sB = smem.allocate_tensor(
             Uint8,
             B_tma.smem_layout.outer,
@@ -650,8 +686,10 @@ class QkvFusedEpilogueKernel:
         tmem_full = smem.allocate_array(Int64, 1)
         taddr = smem.allocate(Int32, 4)
 
-        M, K = A_tma.tma_tensor.shape
+        M_all, K = A_tma.tma_tensor.shape
         num_k = cute.ceil_div(K, BK)
+        row_base = m_part * self.a_rows
+        M = M_all - row_base  # rows of this CTA and after
 
         if warp_id == 0:
             with cute.arch.elect_one():
@@ -688,7 +726,7 @@ class QkvFusedEpilogueKernel:
         cute.arch.sync_threads()
 
         if cutlass.const_expr(self.use_pdl):
-            if cutlass.const_expr(self.small_m):
+            if cutlass.const_expr(self.prefetch):
                 # the TMA warp waits once the weights are in flight
                 if warp_id != TMA_WARP:
                     cute.arch.griddepcontrol_wait()
@@ -696,12 +734,12 @@ class QkvFusedEpilogueKernel:
                 cute.arch.griddepcontrol_wait()
 
         if warp_id == TMA_WARP:
-            gA = cute.zipped_divide(A_tma.tma_tensor, (self.a_rows, BK))
-            gB = cute.zipped_divide(B_tma.tma_tensor, (BN, BK))
+            gA = cute.zipped_divide(A_tma.tma_tensor, (self.a_box, BK))
+            gB = cute.zipped_divide(B_tma.tma_tensor, (n_heads * BN, BK))
             gSFA = cute.zipped_divide(SFA_tma.tma_tensor, (64, 1))
             gSFB = cute.zipped_divide(SFB_tma.tma_tensor, (64, 1))
             num_prefetch = 0
-            if cutlass.const_expr(self.small_m):
+            if cutlass.const_expr(self.prefetch):
                 # The weight does not depend on the previous kernel: its first
                 # stages go out now, the activation after the PDL wait.
                 num_prefetch = cutlass.min(num_stages, num_k)
@@ -711,16 +749,17 @@ class QkvFusedEpilogueKernel:
                         _arrive_expect_tx(mbar, self.stage_size)
                     simple_tma_copy(
                         B_tma.atom,
-                        gB[None, (head, iter_k)],
+                        gB[None, (n_part, iter_k)],
                         sB[None, None, iter_k],
                         mbar,
                     )
-                    simple_tma_copy(
-                        SFB_tma.atom,
-                        gSFB[None, (iter_k, head)],
-                        sSFB[None, None, iter_k],
-                        mbar,
-                    )
+                    for j in cutlass.range_constexpr(n_heads):
+                        simple_tma_copy(
+                            SFB_tma.atom,
+                            gSFB[None, (iter_k, n_part * n_heads + j)],
+                            sSFB[None, None, iter_k * n_heads + j],
+                            mbar,
+                        )
                 if cutlass.const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_wait()
 
@@ -733,25 +772,34 @@ class QkvFusedEpilogueKernel:
                     cute.arch.mbarrier_wait(tma_empty + stage, empty_parity)
                     with cute.arch.elect_one():
                         _arrive_expect_tx(mbar, self.stage_size)
-                simple_tma_copy(
-                    A_tma.atom, gA[None, (0, iter_k)], sA[None, None, stage], mbar
-                )
-                simple_tma_copy(
-                    SFA_tma.atom, gSFA[None, (iter_k, 0)], sSFA[None, None, stage], mbar
-                )
+                for c in cutlass.range_constexpr(a_chunks):
+                    simple_tma_copy(
+                        A_tma.atom,
+                        gA[None, (m_part * a_chunks + c, iter_k)],
+                        sA[None, None, stage * a_chunks + c],
+                        mbar,
+                    )
+                for t in cutlass.range_constexpr(tiles):
+                    simple_tma_copy(
+                        SFA_tma.atom,
+                        gSFA[None, (iter_k, m_part * tiles + t)],
+                        sSFA[None, None, stage * tiles + t],
+                        mbar,
+                    )
                 if fresh:
                     simple_tma_copy(
                         B_tma.atom,
-                        gB[None, (head, iter_k)],
+                        gB[None, (n_part, iter_k)],
                         sB[None, None, stage],
                         mbar,
                     )
-                    simple_tma_copy(
-                        SFB_tma.atom,
-                        gSFB[None, (iter_k, head)],
-                        sSFB[None, None, stage],
-                        mbar,
-                    )
+                    for j in cutlass.range_constexpr(n_heads):
+                        simple_tma_copy(
+                            SFB_tma.atom,
+                            gSFB[None, (iter_k, n_part * n_heads + j)],
+                            sSFB[None, None, stage * n_heads + j],
+                            mbar,
+                        )
                 stage = (stage + 1) % num_stages
                 if stage == 0:
                     empty_parity ^= 1
@@ -765,26 +813,37 @@ class QkvFusedEpilogueKernel:
             sdesc = _tcgen05.make_sdesc_128B_swizzle(0)
             # scale atoms in shared memory: no swizzle, SBO = 8 * 16 bytes
             sdesc_sf = Uint64((8 << 32) | (1 << 46))
-            idesc = _mxfp8_idesc(BM, BN)
+            idesc = _mxfp8_idesc(BM, n_heads * BN)
             stage = 0
             full_parity = 0
             for iter_k in cutlass.range(num_k, unroll=1):
-                a_desc = sdesc | (sA[None, None, stage].iterator.toint() >> 4)
+                a_desc = sdesc | (
+                    sA[None, None, stage * a_chunks].iterator.toint() >> 4
+                )
                 b_desc = sdesc | (sB[None, None, stage].iterator.toint() >> 4)
-                sfa_desc = sdesc_sf | (sSFA[None, None, stage].iterator.toint() >> 4)
-                sfb_desc = sdesc_sf | (sSFB[None, None, stage].iterator.toint() >> 4)
 
                 cute.arch.mbarrier_wait(tma_full + stage, full_parity)
                 _tcgen05.fence_after_thread_sync()
-                _cp_scales(sfa_tmem, sfa_desc)
-                _cp_scales(sfb_tmem, sfb_desc)
+                for t in cutlass.range_constexpr(tiles):
+                    sfa_at = sSFA[None, None, stage * tiles + t].iterator.toint()
+                    _cp_scales(sfa_tmem - 4 * t, sdesc_sf | (sfa_at >> 4))
+                for j in cutlass.range_constexpr(n_heads):
+                    sfb_at = sSFB[None, None, stage * n_heads + j].iterator.toint()
+                    _cp_scales(sfb_tmem + 4 * j, sdesc_sf | (sfb_at >> 4))
                 for k in cutlass.range_constexpr(BK // 32):
                     # this K block's scale byte inside the staged 4-column atoms
                     idesc_k = idesc + ((k << 4) | (k << 29))
                     accumulate = iter_k > 0 or k > 0
-                    _mma_mxfp8(
-                        0, a_desc, b_desc, idesc_k, sfa_tmem, sfb_tmem, accumulate
-                    )
+                    for t in cutlass.range_constexpr(tiles):
+                        _mma_mxfp8(
+                            t * BN,
+                            a_desc + (t * BM * BK >> 4),
+                            b_desc,
+                            idesc_k,
+                            sfa_tmem - 4 * t,
+                            sfb_tmem,
+                            accumulate,
+                        )
                     a_desc += 32 >> 4
                     b_desc += 32 >> 4
                 _commit(tma_empty + stage)
@@ -793,14 +852,22 @@ class QkvFusedEpilogueKernel:
                     full_parity ^= 1
             _commit(tmem_full)
 
-        elif warp_id < 4:
+        else:
             if warp_id == 0:
                 _tcgen05.alloc(taddr, cta_group=1)
                 cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
             # While the GEMM runs, thread t fetches row t's cache slot and RoPE
             # entries: the row loop below must not chase them through global
             # memory one row after the other.
-            own = cutlass.min(tid, M - 1)
+            # its accumulator block: an M tile, or one of the CTA's heads
+            block = warp_id // 4
+            head = n_part
+            row_t = tid
+            if cutlass.const_expr(n_heads > 1):
+                head = n_part * n_heads + block
+                row_t = tid % BM
+            live = row_t < M and head < self.heads
+            own = row_base + cutlass.min(row_t, M - 1)
             own_slot = SLOT[own].to(Int32)
             own_pos = POS[own].to(Int32)
             cs = cute.make_rmem_tensor(64, Float32)
@@ -808,22 +875,22 @@ class QkvFusedEpilogueKernel:
                 cs[i] = COS_SIN[own_pos, i]
             if warp_id == 0:
                 cute.arch.mbarrier_wait(tmem_full, 0)
-            cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
+            cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=self.epi_threads)
             _tcgen05.fence_after_thread_sync()
 
-            # Drain: thread t owns row t of this head and parks it, rounded to
-            # BF16 (what the plain GEMM stores), in shared memory with the
-            # row's metadata. The pipeline stages are idle once the accumulator
-            # is complete: rows take 32 KB of the activation stages, the RoPE
-            # entries the next 32 KB.
+            # Drain: thread t owns row t of this head (warps 4 i to 4 i + 3
+            # the accumulator of tile i) and parks it, rounded to BF16 (what
+            # the plain GEMM stores), in shared memory with the row's metadata.
+            # The pipeline stages are idle once the accumulators are complete:
+            # rows take 256 B each from the start of the stages, the RoPE
+            # entries the same after them.
             acc = cute.make_rmem_tensor((32, 4), Float32)  # 4 x 32 columns
-            acc.store(_tcgen05.ld(warp_id * 32, 0, "32x32b", HEAD_DIM))
+            acc.store(_tcgen05.ld((warp_id % 4) * 32, block * BN, "32x32b", HEAD_DIM))
             _tcgen05.wait_ld()
             _tcgen05.fence_before_thread_sync()
             if cutlass.const_expr(self.f32):
                 # f32 epilogue: this thread finishes its row from the accumulator
                 v = cute.make_tensor(acc.iterator, cute.make_layout(HEAD_DIM))
-                live = tid < M
                 page = own_slot // PAGE_SIZE
                 row = own_slot % PAGE_SIZE
                 global_scale = GS[0]
@@ -868,31 +935,35 @@ class QkvFusedEpilogueKernel:
                     )  # fmt: skip
             else:
                 v = cute.make_tensor(acc.iterator, cute.make_layout(HEAD_DIM))
+                PR = self.park_rows  # rows parked: the others are never live
                 rows32 = cute.make_tensor(
                     cute.recast_ptr(sA.iterator, dtype=Uint32),
-                    cute.make_layout((HEAD_DIM // 2, BM)),
+                    cute.make_layout((HEAD_DIM // 2, PR)),
                 )
-                for j in cutlass.range_constexpr(HEAD_DIM // 2):
-                    rows32[j, tid] = _pack(v[2 * j], v[2 * j + 1])
                 CS = cute.make_tensor(
-                    cute.recast_ptr(sA.iterator, dtype=Float32) + BM * HEAD_DIM // 2,
-                    cute.make_layout((64, BM)),
+                    cute.recast_ptr(sA.iterator, dtype=Float32) + PR * HEAD_DIM // 2,
+                    cute.make_layout((64, PR)),
                 )
-                for i in cutlass.range_constexpr(64):
-                    CS[i, tid] = cs[i]
+                if tid < PR:
+                    for j in cutlass.range_constexpr(HEAD_DIM // 2):
+                        rows32[j, tid] = _pack(v[2 * j], v[2 * j + 1])
+                    for i in cutlass.range_constexpr(64):
+                        CS[i, tid] = cs[i]
                 if cutlass.const_expr(self.raw):
                     halves = cute.make_tensor(acc.iterator, cute.make_layout((64, 2)))
                     for h in cutlass.range_constexpr(2):
                         x = halves[None, h].load().to(BFloat16)
-                        if tid < M:
-                            dst = RAW[tid, None].iterator + (HEAD_DIM * head + 64 * h)
+                        if live:
+                            dst = RAW[own, None].iterator + (HEAD_DIM * head + 64 * h)
                             cute.arch.store(dst, x, **_NO_L1_ALLOC)
-                cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
+                cute.arch.barrier(
+                    barrier_id=BAR_EPI, number_of_threads=self.epi_threads
+                )
 
-                # Rows: warp w takes rows w, w + 4, ... below M.
+                # Rows: warp w takes rows w, w + 4, ... of its tile below M.
                 R = cute.make_tensor(
                     cute.recast_ptr(sA.iterator, dtype=Uint16),
-                    cute.make_layout((HEAD_DIM, BM)),
+                    cute.make_layout((HEAD_DIM, PR)),
                 )
                 W16 = cute.recast_tensor(
                     cute.make_tensor(sW.iterator, cute.make_layout((HEAD_DIM, 4))),
@@ -901,11 +972,17 @@ class QkvFusedEpilogueKernel:
                 # a row's output overwrites the row: a warp has read it by then
                 OUT = cute.make_tensor(
                     cute.recast_ptr(sA.iterator, dtype=Uint8),
-                    cute.make_layout((2 * HEAD_DIM, BM)),
+                    cute.make_layout((2 * HEAD_DIM, PR)),
                 )
                 lane = tid % 32
                 global_scale = GS[0]
-                num_rows = (M - warp_id + 3) // 4
+                # the warp's first parked row, and how many of its block's
+                # rows are below M
+                row0 = block * BM + warp_id % 4
+                in_block = cutlass.min(M, BM)
+                if cutlass.const_expr(n_heads == 1):
+                    in_block = cutlass.min(M - block * BM, BM)
+                num_rows = (in_block - warp_id % 4 + 3) // 4
 
                 if head < self.k_start or (
                     head >= self.iq_start and head < self.ik_start
@@ -916,7 +993,7 @@ class QkvFusedEpilogueKernel:
                         wt = 2
                     w0, w1, w2, w3 = _load4(W16, wt, lane)
                     for it in cutlass.range(num_rows, unroll=1):
-                        r = warp_id + 4 * it
+                        r = row0 + 4 * it
                         o0, o1, o2, o3 = _norm_rope4(
                             _load4(R, r, lane),
                             (w0, w1, w2, w3),
@@ -932,7 +1009,7 @@ class QkvFusedEpilogueKernel:
                         wt = 3
                     w0, w1, w2, w3 = _load4(W16, wt, lane)
                     for it in cutlass.range(num_rows, unroll=1):
-                        r = warp_id + 4 * it
+                        r = row0 + 4 * it
                         o0, o1, o2, o3 = _norm_rope4(
                             _load4(R, r, lane),
                             (w0, w1, w2, w3),
@@ -944,29 +1021,31 @@ class QkvFusedEpilogueKernel:
                 else:
                     # V: NVFP4 of the projection as it is
                     for it in cutlass.range(num_rows, unroll=1):
-                        r = warp_id + 4 * it
+                        r = row0 + 4 * it
                         x0, x1, x2, x3 = _load4(R, r, lane)
                         _put_nvfp4(x0, x1, x2, x3, lane, global_scale, OUT, r)
 
                 # Thread t writes row t's finished output with whole-line stores.
-                cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
+                cute.arch.barrier(
+                    barrier_id=BAR_EPI, number_of_threads=self.epi_threads
+                )
                 OUT32 = cute.make_tensor(
                     cute.recast_ptr(sA.iterator, dtype=Uint32),
-                    cute.make_layout((16, 4, BM)),
+                    cute.make_layout((16, 4, PR)),
                 )
                 OUT_SF = cute.make_tensor(
                     cute.recast_ptr(sA.iterator, dtype=Uint8) + _PAYLOAD,
-                    cute.make_layout((_SCALE, BM), stride=(1, 2 * HEAD_DIM)),
+                    cute.make_layout((_SCALE, PR), stride=(1, 2 * HEAD_DIM)),
                 )
                 page = own_slot // PAGE_SIZE
                 row = own_slot % PAGE_SIZE
-                if tid < M:
+                if live:
                     if head < self.k_start or (
                         head >= self.iq_start and head < self.ik_start
                     ):
-                        dst = QFP8[tid, None].iterator + HEAD_DIM * head
+                        dst = QFP8[own, None].iterator + HEAD_DIM * head
                         if head >= self.iq_start:
-                            dst = IQFP8[tid, None].iterator + HEAD_DIM * (
+                            dst = IQFP8[own, None].iterator + HEAD_DIM * (
                                 head - self.iq_start
                             )
                         dst32 = cute.recast_ptr(dst, dtype=Uint32)
@@ -994,7 +1073,7 @@ class QkvFusedEpilogueKernel:
                         )
                         cute.arch.store(scale, OUT_SF[None, tid].load(), **_NO_L1_ALLOC)
 
-            cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
+            cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=self.epi_threads)
             if warp_id == 0:
                 _tcgen05.dealloc(cta_group=1)
 
@@ -1003,11 +1082,27 @@ def _fake(dtype, shape, stride, align=16):
     return cute.runtime.make_fake_tensor(dtype, shape, stride, assumed_align=align)
 
 
+def geometry(M: int):
+    """(rows, heads) of one CTA for a batch of ``M`` rows: up to two M tiles
+    in steps of 64 rows for one head; a larger batch is 128 rows of two heads
+    per CTA, which still fits one pass over the SMs."""
+    if M > 2 * TILE_ROWS:
+        return TILE_ROWS, 2
+    return -(-M // A_ROWS_STEP) * A_ROWS_STEP, 1
+
+
 @functools.cache
 def _compiled(
-    nq: int, nkv: int, niq: int, small_m: bool, use_pdl: bool, raw: bool, f32: bool
+    nq: int,
+    nkv: int,
+    niq: int,
+    a_rows: int,
+    n_heads: int,
+    use_pdl: bool,
+    raw: bool,
+    f32: bool,
 ):
-    kernel = QkvFusedEpilogueKernel(nq, nkv, niq, small_m, use_pdl, raw, f32)
+    kernel = QkvFusedEpilogueKernel(nq, nkv, niq, a_rows, n_heads, use_pdl, raw, f32)
     M, N, K, P = (cute.sym_int() for _ in range(4))
     row = lambda: cute.sym_int64(divisibility=16)  # noqa: E731
     page = lambda: cute.sym_int64(divisibility=32)  # noqa: E731
@@ -1050,9 +1145,10 @@ def _compiled(
 def precompile(
     nq: int, nkv: int, niq: int, f32: bool = False, use_pdl: bool = True
 ) -> None:
-    """Build both tile configurations; raises when they cannot be."""
-    for small_m in (False, True):
-        _compiled(nq, nkv, niq, small_m, use_pdl, False, f32)
+    """Build every row geometry; raises when one cannot be."""
+    for a_rows in range(A_ROWS_STEP, 2 * TILE_ROWS + 1, A_ROWS_STEP):
+        _compiled(nq, nkv, niq, a_rows, 1, use_pdl, False, f32)
+    _compiled(nq, nkv, niq, TILE_ROWS, 2, use_pdl, False, f32)
 
 
 def _pages(buf: torch.Tensor, nbytes: int) -> torch.Tensor:
@@ -1107,7 +1203,7 @@ def minimax_qkv_fused_epilogue(
     raw_out: torch.Tensor | None = None,
     f32: bool = False,
 ) -> None:
-    """Project 1-128 MXFP8 rows ``x`` (E4M3 ``[M, K]`` with 128x4-swizzled
+    """Project 1-384 MXFP8 rows ``x`` (E4M3 ``[M, K]`` with 128x4-swizzled
     UE8M0 ``x_scales``) through the fused ``[Q | K | V | index-Q | index-K]``
     MXFP8 ``weight`` (``[N, K]``, swizzled ``weight_scales``) and finish every
     head in the epilogue: ``fp8_q`` ``[M, nq, 128]`` and ``fp8_idx_q``
@@ -1135,7 +1231,8 @@ def minimax_qkv_fused_epilogue(
     assert positions.dtype == indices.dtype == torch.int64
     assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.shape[1] == 64
     raw = raw_out is not None
-    kernel = _compiled(nq, nkv, niq, M <= SMALL_M_ROWS, use_pdl, raw, f32)
+    a_rows, n_heads = geometry(M)
+    kernel = _compiled(nq, nkv, niq, a_rows, n_heads, use_pdl, raw, f32)
     u8 = torch.uint8
     kernel(
         x.view(u8),

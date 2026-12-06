@@ -19,8 +19,8 @@ import torch
 H = 6144
 EPS = 1e-6
 # One row, both rows of a CTA, an odd tail, each scale row group (32, 64, 96)
-# and the 128-row ceiling.
-ROWS = [1, 2, 3, 8, 31, 32, 33, 64, 65, 97, 127, 128]
+# a full 128-row scale tile, and two and three tiles.
+ROWS = [1, 2, 3, 8, 31, 32, 33, 64, 65, 97, 127, 128, 129, 192, 300, 384]
 # FlashInfer's own geometry, then one row per CTA.
 WIDTHS = [0, 128, 256]
 

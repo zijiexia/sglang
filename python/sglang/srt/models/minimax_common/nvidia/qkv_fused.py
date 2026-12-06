@@ -8,7 +8,8 @@ GEMM whose epilogue norms and rotates the heads, writes the FP8 queries and
 stores K, V and index-K into the NVFP4 cache. It replaces the plain GEMM, the
 grouped head norm + RoPE kernel and the cache store (or their merge,
 ``SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE``, which stays the path of the batches
-this declines). Decode and target-verify, 1-128 rows.
+this declines). Decode and target-verify, 1-384 rows (48 requests of 8
+target-verify rows).
 
 ``exact`` leaves the bytes of that chain: the epilogue first rounds the
 projection to BF16, as the plain GEMM stores it. ``f32`` norms and quantizes
@@ -29,6 +30,8 @@ import torch
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
+
+MAX_ROWS = 384  # the kernel's; its module imports the DSL, so not read here
 
 _declined: set = set()
 _compare_calls = 0
@@ -63,6 +66,7 @@ def _setup(attn, pool):
     the reason it cannot run, or the constants it runs with."""
     from sglang.kernels.ops.attention import minimax_qkv_fused_epilogue as kernel
 
+    assert kernel.MAX_ROWS == MAX_ROWS
     nq, nkv, niq = attn.num_heads, attn.num_kv_heads, attn.num_idx_heads
     proj = attn._fused_qkv_index
     if not (attn._combined_qknorm_ok and attn._fp8_q_epilogue_ok):
@@ -122,8 +126,10 @@ def try_run(attn, x, positions, forward_batch):
     launched) for the unfused path. Every check reads host state only."""
     mode = forward_batch.forward_mode
     rows = x.data.shape[0]
-    if not (mode.is_decode() or mode.is_target_verify()) or not 0 < rows <= 128:
+    if not (mode.is_decode() or mode.is_target_verify()) or rows == 0:
         return None
+    if rows > MAX_ROWS:
+        return _decline(f"more than {MAX_ROWS} rows")
     from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
     from sglang.srt.models.minimax_common.nvidia.low_batch_front.layer import (
         sparse_kv_pool,
@@ -207,7 +213,9 @@ def _log_compare(attn, x, positions, fp8_q, fp8_idx_q, slots, state) -> None:
     ref_q, ref_iq, ref = qknorm_store.reference(
         attn, qkv, attn._qknorm_groups(), positions, main.global_scale, main.page_size
     )
-    page, row = slots // main.page_size, slots % main.page_size
+    ps = main.page_size
+    page, row = slots // ps, slots % ps
+    at = torch.arange(rows, device=slots.device)  # the reference's slots
 
     def same(a, b):
         return (a.view(torch.uint8) == b.view(torch.uint8)).float().mean().item()
@@ -220,9 +228,9 @@ def _log_compare(attn, x, positions, fp8_q, fp8_idx_q, slots, state) -> None:
     )  # fmt: skip
     for name, got, want in zip(("K", "K_sf", "V", "V_sf", "iK", "iK_sf"), got_all, ref):
         if got.dim() == 4:  # [rows, kv heads, bytes]
-            g, w = got[page, :, row], want[0, :, :rows].transpose(0, 1)
+            g, w = got[page, :, row], want[at // ps, :, at % ps]
         else:
-            g, w = got[page, row], want[0, :rows]
+            g, w = got[page, row], want[at // ps, at % ps]
         parts.append(f"{name}={same(g, w):.6f}")
     logger.info(
         "m3_qkv_fused compare mode=%s layer=%s rows=%d bytes same: %s",

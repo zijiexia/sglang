@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Residual add + RMSNorm for 1-128 decode rows, as BF16 or as the MXFP8
+"""Residual add + RMSNorm for 1-384 decode rows, as BF16 or as the MXFP8
 input of the next GEMM.
 
 ``residual = bf16(x + residual)`` in place, then the norm of the unrounded sum
 rounded to BF16. Either that is written over ``x``, or it is quantized: E4M3
-values ``[rows, hidden]`` and UE8M0 scales in FlashInfer's 128x4 swizzle (one
-128-row tile, padding scales zeroed), and no BF16 norm is written.
+values ``[rows, hidden]`` and UE8M0 scales in FlashInfer's 128x4 swizzle (whole
+128-row tiles, padding scales zeroed), and no BF16 norm is written.
 
 The bytes are those of FlashInfer's CuTe DSL ``FusedAddRMSNormKernel``
 (followed by ``mxfp8_quantize``) for whichever FlashInfer is installed. With
@@ -42,7 +42,9 @@ from flashinfer.norm.utils import (
 )
 from flashinfer.utils import device_support_pdl
 
-MAX_ROWS = 128  # the scales address one 128-row tile
+TILE_ROWS = 128  # rows of one tile of the scale swizzle
+# 48 requests (the decode CUDA graph limit of the recipes) x 8 target-verify rows
+MAX_ROWS = 3 * TILE_ROWS
 _GROUP = 32  # elements per MXFP8 scale
 _VEC = 8  # elements a thread holds per pass
 THREADS_PER_ROW = (64, 128, 256)
@@ -139,7 +141,7 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
             and self.use_async_copy
             and self.vec_size == _VEC
             and self.threads_per_row % 32 == 0
-            and self.num_threads == MAX_ROWS
+            and self.num_threads == TILE_ROWS
             and self.cols_per_tile == H
             and H % 128 == 0
         )
@@ -363,9 +365,13 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
 
         lane_in_row = tidx % threads_per_row
         row = Int64(bidx) * rows_per_block + tidx // threads_per_row
-        # 128x4 swizzle of a row inside its tile; a group's four scales are
-        # contiguous, and so are the 128 rows of a group quad.
-        row_slot = ((row % 32) * 4 + (row // 32) % 4) * 4
+        # 128x4 swizzle: a tile of 128 rows after the other; inside it a
+        # group's four scales are contiguous, and so are the 128 rows of a
+        # group quad.
+        tile_bytes = H // _GROUP * TILE_ROWS
+        row_slot = (
+            row // TILE_ROWS * tile_bytes + ((row % 32) * 4 + (row // 32) % 4) * 4
+        )
         for v in cutlass.range_constexpr(num_vec_blocks):
             base = v * _VEC
             amax = Float32(0.0)
@@ -413,14 +419,15 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
                     ),
                 )
 
-        # The extra CTA: thread t owns scale slot t of every group quad.
+        # The extra CTA: thread t owns scale slot t of every group quad of the
+        # last tile.
         if Int64(bidx) == (M + rows_per_block - 1) // rows_per_block:
-            pad_row = Int64(tidx // 4 + 32 * (tidx % 4))
-            if tidx < MAX_ROWS and pad_row >= M:
+            last = (M - 1) // TILE_ROWS
+            pad_row = last * TILE_ROWS + Int64(tidx // 4 + 32 * (tidx % 4))
+            if tidx < TILE_ROWS and pad_row >= M:
                 for quad in cutlass.range_constexpr(H // (4 * _GROUP)):
-                    _store_u32(
-                        Int32(0), get_ptr_as_int64(mS, Int64(quad * 512 + tidx * 4))
-                    )
+                    at = last * tile_bytes + Int64(quad * 512 + tidx * 4)
+                    _store_u32(Int32(0), get_ptr_as_int64(mS, at))
 
 
 @functools.cache
@@ -521,8 +528,9 @@ def add_rmsnorm_mxfp8(
     launch must then wait (PDL) before it reads anything written here."""
     rows, hidden = x.shape
     q = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
+    tiles = (rows + TILE_ROWS - 1) // TILE_ROWS
     scales = torch.empty(
-        (hidden // _GROUP) * MAX_ROWS, dtype=torch.uint8, device=x.device
+        (hidden // _GROUP) * TILE_ROWS * tiles, dtype=torch.uint8, device=x.device
     )
     kernel = _compiled(
         hidden,
