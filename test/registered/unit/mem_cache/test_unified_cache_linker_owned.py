@@ -979,6 +979,42 @@ class TestLinkerOwnedLoad(CustomTestCase):
         cache.unlock(small.lock)
         allocator.free(held)
 
+    def _pass_reasons(self, cache, allocator, waiting):
+        """The pass-fill reason the scheduler records for one real pass."""
+        recorded = []
+
+        def record(scheduler, pass_fill, adder):
+            tokens = 0 if adder is None else adder.log_input_tokens
+            recorded.append(pass_fill.reason(tokens))
+
+        with patch.object(Scheduler, "_record_prefill_pass", record):
+            ran = self._scheduler_pass(cache, allocator, waiting)
+        return ran, recorded
+
+    def test_pass_fill_reason_names_the_refused_request_and_the_pending_load(self):
+        cache, backend, allocator = self._fixture()
+        backend.lookup.side_effect = lambda rid, transfers: (
+            list(range(1, len(transfers[0].keys) + 1)) if rid == "loader" else []
+        )
+        big = self._request("big", 41, start=100)
+        small = self._request("small", start=400)
+        self._enqueue(cache, big, small)
+        held = allocator.alloc(KV - 30)
+        ran, reasons = self._pass_reasons(cache, allocator, [big, small])
+        assert ran == [small] and reasons == ["memory"]
+        cache.unlock(small.lock)
+        allocator.free(held)
+
+        cache, backend, allocator = self._fixture()
+        loader = self._request("loader", start=700)
+        self._enqueue(cache, loader)
+        # Its read is issued and has not landed: the pass admits no one.
+        ran, reasons = self._pass_reasons(cache, allocator, [loader])
+        assert ran == [] and reasons == ["loading"]
+        assert cache.linker.owned.pending_reason(loader.cache_request_handle) == (
+            "loading"
+        )
+
     def test_scheduler_pass_sends_a_request_that_lost_its_prefix_back_to_the_gate(self):
         cache, backend, allocator = self._fixture()
         owned = cache.linker.owned

@@ -701,6 +701,16 @@ class OwnedLoads:
 
     # ---- pass fill ----
 
+    def pending_reason(self, request: CacheRequestHandle) -> str:
+        """Why prefill admission may not take ``request`` yet, as a pass-fill
+        reason (`sglang:prefill_pass_underfill_total`)."""
+        if request in self.loads:
+            return "loading"
+        reason = self.waiting.get(request, ("", None))[0]
+        if reason in ("load_cap", "drain"):
+            return reason
+        return "load_gate" if reason else "lookup_pending"
+
     def waiting_reason(self, waiting_queue: Iterable[Req]) -> str:
         """Why the requests left in the queue are not admissible, by priority."""
         seen = set()

@@ -374,6 +374,7 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
 )
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+from sglang.srt.observability.prefill_pass_fill import PrefillPassFill
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
     set_schedule_time_batch,
@@ -2207,6 +2208,24 @@ class Scheduler(
     def increment_scheduler_iterations(self) -> None:
         if get_observability().enable_metrics:
             self.metrics_collector.increment_scheduler_iterations()
+
+    def _record_prefill_pass(
+        self, pass_fill: PrefillPassFill, adder: Optional[PrefillAdder]
+    ) -> None:
+        """Pass-fill metrics of one admission pass; `adder` is None for a pass
+        that admitted no one while requests wait."""
+        if not get_observability().enable_metrics:
+            return
+        if adder is None:
+            self.metrics_collector.increment_prefill_pass_empty(
+                pass_fill.reason(0) or "queue_empty"
+            )
+        else:
+            # The count the prefill log line prints as #new-token.
+            new_tokens = adder.log_input_tokens
+            self.metrics_collector.observe_prefill_pass(
+                new_tokens, pass_fill.reason(new_tokens)
+            )
 
     @DynamicGradMode()
     def event_loop_normal(self):
@@ -4786,6 +4805,7 @@ class Scheduler(
             request_retirer=self.request_retirer,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
+        pass_fill = PrefillPassFill(chunked_prefill_size)
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -4872,14 +4892,17 @@ class Scheduler(
             candidates = owned.ready_first(candidates)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
+                pass_fill.stopped("policy_window")
                 break
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                pass_fill.stopped("chunk_parked" if chunk_parked else "budget_spent")
                 if chunk_parked:
                     owned_stop = owned_stop or "chunk_parked"
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                pass_fill.skipped("other_skip")
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
                 continue
@@ -4891,6 +4914,7 @@ class Scheduler(
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
             ):
+                pass_fill.skipped("other_skip")
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
                 continue
@@ -4913,6 +4937,7 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    pass_fill.stopped("rows")
                     owned_stop = owned_stop or "batch_full"
                     break
 
@@ -4927,6 +4952,11 @@ class Scheduler(
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
+                    pass_fill.skipped(
+                        "prefetch_pending"
+                        if owned is None
+                        else owned.pending_reason(req.cache_request_handle)
+                    )
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
@@ -4952,6 +4982,7 @@ class Scheduler(
                 if not owned.plain_prefix_kept(req):
                     # Its device prefix was evicted while it queued: back to
                     # load admission, which reads what the store has.
+                    pass_fill.skipped("lookup_pending")
                     if defer_cow_slot:
                         self._drop_unadmitted_match(req)
                     if bounded_active:
@@ -4968,10 +4999,12 @@ class Scheduler(
                     adder.memory_budget.total_offset += owned_tail + drain_reserve
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
+                pass_fill.stopped("defer")
                 break
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
+                pass_fill.skipped("other_skip")
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 if bounded_active:
@@ -4981,6 +5014,7 @@ class Scheduler(
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
+                    pass_fill.skipped("staging_pending")
                     if defer_cow_slot:
                         self._drop_unadmitted_match(req)
                     if bounded_active:
@@ -5016,7 +5050,11 @@ class Scheduler(
                     ):
                         # Budget is left and only this request was refused:
                         # look further down the queue instead of ending the
-                        # pass part empty.
+                        # pass part empty. The first request refused this way
+                        # is the pass's reason if it ends short.
+                        pass_fill.stopped(
+                            "memory" if res == AddReqResult.NO_TOKEN else "budget_spent"
+                        )
                         owned_skips += 1
                         self._drop_unadmitted_match(req)
                         if bounded_active:
@@ -5042,6 +5080,11 @@ class Scheduler(
                     # keep the request queued forever.
                     unschedulable.append(req)
                     continue
+                pass_fill.stopped(
+                    "memory"
+                    if res == AddReqResult.NO_TOKEN and not added
+                    else "budget_spent"
+                )
                 break
 
         for req in unschedulable:
@@ -5067,6 +5110,8 @@ class Scheduler(
             # though the request they made room for was not admitted.
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
+            if self.waiting_queue:
+                self._record_prefill_pass(pass_fill, None)
             # Empty passes are the key signal for head-of-line blocking.
             self._maybe_log_schedule_decision(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
@@ -5114,6 +5159,7 @@ class Scheduler(
                 reason = "bootstrap_pending"
             owned.note_pass(adder.log_input_tokens, reason, chunked_prefill_size)
 
+        self._record_prefill_pass(pass_fill, adder)
         set_time_batch(can_run_list, "set_forward_entry_time")
 
         # Create a new batch
