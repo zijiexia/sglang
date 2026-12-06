@@ -266,6 +266,195 @@ class TestLayerMove(CustomTestCase):
         self._check(self._run(list(range(E)), new, 8), new)
 
 
+class _Mode:
+    def __init__(self, kind):
+        self.kind = kind
+
+    def is_decode(self):
+        return self.kind == "decode"
+
+    def is_target_verify(self):
+        return self.kind == "verify"
+
+    def is_extend_or_draft_extend_or_mixed(self):
+        return self.kind == "extend"
+
+
+class TestManagerAcrossRanks(CustomTestCase):
+    """All ranks of one process group in one thread: the window, the guard, and
+    the per-layer commit with a forward pass between launch and commit."""
+
+    LAYERS = 3
+
+    def _manager(self, rank, weights, **overrides):
+        identity = torch.arange(E).repeat(self.LAYERS, 1)
+        l2p_all = torch.full((self.LAYERS, E, E), -1, dtype=torch.int64)
+        l2p_all[:, :, 0] = identity
+        metadata = SimpleNamespace(
+            physical_to_logical_map=identity.clone(),
+            physical_to_logical_map_cpu=identity.clone(),
+            logical_to_all_physical_map=l2p_all.clone(),
+            logical_to_all_physical_map_cpu=l2p_all.clone(),
+            logical_to_rank_dispatch_physical_map=identity.clone(),
+            num_local_physical_experts=PER,
+            _mega_gate_maps={},
+        )
+        manager = fp.FittedPlacementManager.__new__(fp.FittedPlacementManager)
+        model = SimpleNamespace(routed_experts_weights_of_layer=weights)
+        manager.__dict__.update(
+            _get_model=lambda: model,
+            _metadata=metadata,
+            _ep_size=EP,
+            _num_layers=self.LAYERS,
+            _num_experts=E,
+            _rank=rank,
+            _min_gain=0.03,
+            _min_decode_fraction=0.5,
+            _min_pairs=1,
+            _async_move=True,
+            _freeze=False,
+            _fit_layers_per_step=1,
+            _schedule=fp.WindowSchedule(interval=20, window=5),
+            counts=torch.zeros((self.LAYERS, E), dtype=torch.int32),
+            record_flag=torch.zeros(1, dtype=torch.int32),
+            _flag_value=False,
+            _decode_passes=0,
+            _prefill_passes=0,
+            _group=None,
+            _mover=fp.LayerMover(rank=rank, per_rank=PER, group=None, chunk=8),
+            _pipeline=None,
+            _disabled_reason=None,
+            _warned_fallback=False,
+            num_rebalances=0,
+        )
+        manager.__dict__.update(overrides)
+        return manager
+
+    def _run(self, kinds, passes, load, **overrides):
+        """``kinds[rank]`` is the forward mode of that rank's passes; ``load`` the
+        logical pairs one recorded pass adds per layer on each rank."""
+        ids = torch.arange(E, dtype=torch.float32)
+        weights = [
+            {
+                layer: [(100 * layer + ids[r * PER : (r + 1) * PER]).clone()]
+                for layer in range(self.LAYERS)
+            }
+            for r in range(EP)
+        ]
+        managers = [self._manager(r, weights[r], **overrides) for r in range(EP)]
+        transport = _FakeTransport()
+        recorded_passes = [0] * EP
+
+        def all_reduce(tensor, group=None):
+            # Every rank holds the same counts in this test, plus its own two pass counters.
+            total = sum(
+                torch.cat(
+                    [
+                        m.counts.to(torch.int64).flatten(),
+                        torch.tensor([m._decode_passes, m._prefill_passes]),
+                    ]
+                )
+                for m in managers
+            )
+            tensor.copy_(total)
+
+        mid_move_checked = False
+        with (
+            mock.patch.object(
+                fp.dist, "batch_isend_irecv", transport.batch_isend_irecv
+            ),
+            mock.patch.object(fp.dist, "all_reduce", all_reduce),
+            mock.patch.object(
+                fp,
+                "P2POp",
+                lambda op, tensor, peer, group=None: SimpleNamespace(
+                    op=op, tensor=tensor, peer=peer
+                ),
+            ),
+        ):
+            for _ in range(passes):
+                for r, manager in enumerate(managers):
+                    transport.rank = r
+                    manager.on_forward_pass_start(
+                        SimpleNamespace(forward_mode=_Mode(kinds[r]))
+                    )
+                # The forward pass: the kernel counts where the flag is set, and
+                # every layer of every rank must be consistent with its own map.
+                for r, manager in enumerate(managers):
+                    if int(manager.record_flag) == 1:
+                        manager.counts += load.to(torch.int32)
+                        recorded_passes[r] += 1
+                    for layer in range(self.LAYERS):
+                        mine = manager._metadata.physical_to_logical_map[layer][
+                            r * PER : (r + 1) * PER
+                        ]
+                        self.assertTrue(
+                            torch.equal(
+                                weights[r][layer][0], 100 * layer + mine.float()
+                            )
+                        )
+                    mid_move_checked |= manager._pipeline is not None
+                for r, manager in enumerate(managers):
+                    transport.rank = r
+                    manager.on_forward_pass_end()
+        maps = [m._metadata.physical_to_logical_map for m in managers]
+        for other in maps[1:]:
+            self.assertTrue(torch.equal(other, maps[0]))
+        return managers, recorded_passes, mid_move_checked
+
+    def _hot_load(self):
+        load = torch.ones((self.LAYERS, E), dtype=torch.int64)
+        load[0, :4] = 500  # layer 0: four hot experts on rank 0
+        load[2, 8:10] = 300  # layer 2: two hot experts on rank 1
+        return load
+
+    def test_window_fit_and_commit(self):
+        managers, recorded, mid_move = self._run(["decode"] * EP, 66, self._hot_load())
+        self.assertTrue(mid_move, "forward passes ran while layers were moving")
+        # Passes 16..20 of each interval record; the first interval fits layers 0 and 2.
+        self.assertEqual(recorded, [15] * EP)
+        placement = managers[0]._metadata.physical_to_logical_map
+        self.assertFalse(torch.equal(placement[0], torch.arange(E)))
+        self.assertTrue(torch.equal(placement[1], torch.arange(E)))
+        self.assertFalse(torch.equal(placement[2], torch.arange(E)))
+        hot_ranks = {int((placement[0] == e).nonzero()) // PER for e in range(4)}
+        self.assertEqual(len(hot_ranks), 4, "one hot expert per rank")
+        # Fitted after the first window: the later windows move nothing.
+        self.assertEqual([m.num_rebalances for m in managers], [3] * EP)
+        dispatch = managers[1]._metadata.logical_to_rank_dispatch_physical_map
+        for layer in range(self.LAYERS):
+            self.assertTrue(
+                torch.equal(placement[layer][dispatch[layer]], torch.arange(E))
+            )
+
+    def test_prefill_dominated_window_is_not_used(self):
+        # Three of four ranks prefill: nothing they route is counted, and the
+        # window (25% decode passes) is below the 50% guard.
+        kinds = ["decode", "extend", "extend", "extend"]
+        managers, recorded, _ = self._run(kinds, 30, self._hot_load())
+        self.assertEqual(recorded, [5, 0, 0, 0])
+        self.assertEqual([m.num_rebalances for m in managers], [0] * EP)
+        self.assertTrue(
+            torch.equal(
+                managers[0]._metadata.physical_to_logical_map,
+                torch.arange(E).repeat(self.LAYERS, 1),
+            )
+        )
+
+    def test_verify_passes_count_as_decode_and_idle_as_neither(self):
+        kinds = ["verify", "verify", "idle", "idle"]
+        managers, recorded, _ = self._run(kinds, 30, self._hot_load())
+        self.assertEqual(recorded, [5, 5, 0, 0])
+        self.assertEqual([m.num_rebalances for m in managers], [1] * EP)
+
+    def test_freeze_records_but_never_moves(self):
+        managers, recorded, _ = self._run(
+            ["decode"] * EP, 30, self._hot_load(), _freeze=True
+        )
+        self.assertEqual(recorded, [5] * EP)
+        self.assertEqual([m.num_rebalances for m in managers], [0] * EP)
+
+
 class TestWriteLayerPlacement(CustomTestCase):
     def test_rows_of_one_layer_are_replaced_in_place(self):
         layers = 3
