@@ -1032,6 +1032,9 @@ class Envs:
     SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS = EnvInt(32)
     # A request the load gate has refused this long computes instead.
     SGLANG_LINKER_OWNED_GATE_WAIT_S = EnvFloat(30.0)
+    # Seconds a gate-refused request waits before the pool drains towards it
+    # (later arrivals stop loading, its need is reserved). Negative disables.
+    SGLANG_LINKER_OWNED_DRAIN_AFTER_S = EnvFloat(3.0)
     # A read not landed this long after it was issued is cancelled.
     SGLANG_LINKER_OWNED_READ_TIMEOUT_S = EnvFloat(60.0)
     # A pass below this many new tokens is counted as underfilled, by reason.

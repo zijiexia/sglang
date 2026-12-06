@@ -134,6 +134,13 @@ class OwnedLoads:
         self.scan = max(1, envs.SGLANG_LINKER_OWNED_SCAN.get())
         self.max_lookups = max(1, envs.SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS.get())
         self.gate_wait_s = envs.SGLANG_LINKER_OWNED_GATE_WAIT_S.get()
+        # Drain rule: the gate-refused request that has waited this long (the
+        # earliest arrival among them) stops later arrivals from loading and
+        # reserves its need against requests without a load, so the pool
+        # empties towards it. Negative disables.
+        self.drain_after_s = envs.SGLANG_LINKER_OWNED_DRAIN_AFTER_S.get()
+        self.draining: Optional[CacheRequestHandle] = None
+        self.drain_need = 0
         self.read_timeout_s = envs.SGLANG_LINKER_OWNED_READ_TIMEOUT_S.get()
         self.full_pass_tokens = envs.SGLANG_LINKER_OWNED_FULL_PASS_TOKENS.get()
         self.log_interval_s = envs.SGLANG_LINKER_OWNED_LOG_INTERVAL_S.get()
@@ -168,6 +175,7 @@ class OwnedLoads:
 
     def release(self, request: CacheRequestHandle) -> None:
         """The request left (finished, aborted, or its attempt was abandoned)."""
+        self._end_drain(request)
         self.arrival.pop(request, None)
         self.plain.pop(request, None)
         self.waiting.pop(request, None)
@@ -198,6 +206,8 @@ class OwnedLoads:
             self._drop(request, "reset")
         self.plain.clear()
         self.waiting.clear()
+        self.draining = None
+        self.drain_need = 0
         self.lookups.clear()
         self.arrival.clear()
         self.adopted.clear()
@@ -317,6 +327,12 @@ class OwnedLoads:
                 # No pool state admits it: it computes from its device prefix.
                 self._set_plain(request, _PLAIN_FINAL, "oversize")
                 continue
+            if (
+                self.draining is not None
+                and self.arrival[request] > self.arrival[self.draining]
+            ):
+                self._set_waiting(request, "drain")
+                continue
             if closed:
                 self._set_waiting(request, "scan_closed")
                 continue
@@ -330,6 +346,8 @@ class OwnedLoads:
             room = self.wrapper._kv_room() - self.ledger_tokens() - running_need
             if room < need:
                 self.cache.dec_lock_ref(req.last_node, anchor_lock)
+                if request == self.draining:
+                    self.drain_need = need
                 self._set_waiting(request, "gate")
                 self.counters["gate_refusals"] += 1
                 refused += 1
@@ -459,6 +477,7 @@ class OwnedLoads:
                 self._drop(request, "submit_refused")
                 self.plain[request] = _PLAIN_FINAL
             return False
+        self._end_drain(request)
         self.waiting.pop(request, None)
         self.counters["loads_admitted"] += 1
         self.counters["admitted_tokens"] += end - start
@@ -476,16 +495,36 @@ class OwnedLoads:
         if not gated:
             return
         now = time.perf_counter()
-        expired = torch.tensor(
-            [now - self.waiting[r][1] > self.gate_wait_s for r in gated],
+        waited = [now - self.waiting[r][1] for r in gated]
+        # One row per request: [gave up waiting, due to drain the pool].
+        flags = torch.tensor(
+            [
+                [wait > self.gate_wait_s, 0 <= self.drain_after_s < wait]
+                for wait in waited
+            ],
             dtype=torch.int,
         )
-        self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
-        for request, timed_out in zip(gated, expired.tolist()):
+        self.cache._all_reduce_attn_groups(flags, torch.distributed.ReduceOp.MAX)
+        for request, (timed_out, drain_due) in zip(gated, flags.tolist()):
             if timed_out:
                 self._set_plain(request, _PLAIN_FINAL, "gate_timeout")
+            elif drain_due and self.draining is None:
+                # `gated` is in arrival order: the earliest due request drains.
+                self.draining = request
+                self.drain_need = 0
+                self.counters["drains_started"] += 1
+
+    def drain_reserve(self) -> int:
+        """Tokens the draining request waits for; 0 when no request drains."""
+        return self.drain_need if self.draining is not None else 0
+
+    def _end_drain(self, request: CacheRequestHandle) -> None:
+        if request == self.draining:
+            self.draining = None
+            self.drain_need = 0
 
     def _set_plain(self, request: CacheRequestHandle, start: int, reason: str) -> None:
+        self._end_drain(request)
         self.waiting.pop(request, None)
         self.plain[request] = start
         self.counters[f"plain_{reason}"] += 1
@@ -672,7 +711,7 @@ class OwnedLoads:
                 seen.add("ready_left" if load.ready else "loading")
             elif request in self.waiting:
                 reason = self.waiting[request][0]
-                seen.add("load_gate" if reason != "load_cap" else "load_cap")
+                seen.add(reason if reason in ("load_cap", "drain") else "load_gate")
             elif request in self.plain or request not in self.arrival:
                 seen.add("plain_left")
             else:
@@ -680,6 +719,7 @@ class OwnedLoads:
         for reason in (
             "loading",
             "load_gate",
+            "drain",
             "load_cap",
             "lookup_pending",
             "ready_left",

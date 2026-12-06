@@ -4865,7 +4865,10 @@ class Scheduler(
         if owned is not None:
             # Tails of loads in flight are reserved against everyone else, and
             # requests whose load has landed go first.
-            adder.memory_budget.total_offset += owned.ledger_tokens()
+            # While a request drains the pool for its load, the room it waits
+            # for is reserved as well, against requests that hold no load.
+            drain_reserve = owned.drain_reserve()
+            adder.memory_budget.total_offset += owned.ledger_tokens() + drain_reserve
             candidates = owned.ready_first(candidates)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
@@ -4958,11 +4961,11 @@ class Scheduler(
                 # the reservation it is about to be priced against.
                 owned_tail = owned.adopt(req)
                 if owned_tail is not None:
-                    adder.memory_budget.total_offset -= owned_tail
+                    adder.memory_budget.total_offset -= owned_tail + drain_reserve
             if adder.should_defer(req):
                 if owned_tail is not None:
                     owned.unadopt(req)
-                    adder.memory_budget.total_offset += owned_tail
+                    adder.memory_budget.total_offset += owned_tail + drain_reserve
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 break
@@ -4995,10 +4998,12 @@ class Scheduler(
             if owned is not None:
                 if adder.can_run_list and req is adder.can_run_list[-1]:
                     owned.commit(req)
+                    if owned_tail is not None:
+                        adder.memory_budget.total_offset += drain_reserve
                 else:
                     if owned_tail is not None:
                         owned.unadopt(req)
-                        adder.memory_budget.total_offset += owned_tail
+                        adder.memory_budget.total_offset += owned_tail + drain_reserve
                     owned_stop = owned_stop or (
                         "adder_memory"
                         if res == AddReqResult.NO_TOKEN

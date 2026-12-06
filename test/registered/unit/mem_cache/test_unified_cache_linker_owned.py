@@ -527,6 +527,78 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert cache.check_prefetch_progress(handle) and not backend.prefetch.called
         allocator.free(held)
 
+    def test_drain_stops_later_loads_until_the_refused_request_fits(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_DRAIN_AFTER_S=0.0, SGLANG_LINKER_OWNED_GATE_WAIT_S=1e9
+        )
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 20)
+        big = self._request("big", BIG, start=100)
+        early = self._request("early", start=400)
+        late = self._request("late", start=500)
+        self._enqueue(cache, big, early)
+        # 20 free: big needs 26 and is refused; nothing drains yet, so the
+        # request behind it loads (12).
+        self._load_admission(cache, [big, early])
+        assert [h.rid for h in owned.loads] == ["early"] and owned.draining is None
+        self._enqueue(cache, late)
+        ops = []
+        cache._all_reduce_attn_groups = lambda value, op: ops.append(op)
+        self._load_admission(cache, [late, early, big])
+        assert torch.distributed.ReduceOp.MAX in ops
+        assert owned.draining == big.cache_request_handle
+        assert owned.drain_reserve() == 26
+        assert owned.waiting[late.cache_request_handle][0] == "drain"
+        assert owned.waiting_reason([late]) == "drain"
+        assert [h.rid for h in owned.loads] == ["early"]
+        assert owned.counters["drains_started"] == 1
+        # Room appears: big loads, the drain ends, and the pass goes on to late.
+        allocator.free(held)
+        self._load_admission(cache, [late, early, big])
+        assert [h.rid for h in owned.loads] == ["early", "big", "late"]
+        assert owned.draining is None and owned.drain_reserve() == 0
+
+    def test_drain_ends_when_its_request_leaves(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_DRAIN_AFTER_S=0.0, SGLANG_LINKER_OWNED_GATE_WAIT_S=1e9
+        )
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 20)
+        big = self._request("big", BIG, start=100)
+        late = self._request("late", start=500)
+        self._enqueue(cache, big, late)
+        self._load_admission(cache, [big])
+        self._load_admission(cache, [big, late])
+        assert owned.draining == big.cache_request_handle and not owned.loads
+        cache.linker.release_request(big.cache_request_handle)
+        assert owned.draining is None and owned.drain_reserve() == 0
+        self._load_admission(cache, [late])
+        assert [h.rid for h in owned.loads] == ["late"]
+        allocator.free(held)
+
+    def test_drain_reserve_keeps_requests_without_a_load_out_of_the_room(self):
+        for drain_after, admitted in ((0.0, []), (-1.0, ["plain"])):
+            with self.subTest(drain_after=drain_after):
+                cache, backend, allocator = self._fixture(
+                    SGLANG_LINKER_OWNED_DRAIN_AFTER_S=drain_after,
+                    SGLANG_LINKER_OWNED_GATE_WAIT_S=1e9,
+                )
+                owned = cache.linker.owned
+                backend.lookup.side_effect = lambda rid, transfers: (
+                    [] if rid == "plain" else list(range(1, len(transfers[0].keys) + 1))
+                )
+                held = allocator.alloc(KV - 20)
+                big = self._request("big", BIG, start=100)
+                plain = self._request("plain", start=400)
+                self._enqueue(cache, big, plain)
+                self._load_admission(cache, [big])
+                ran = self._scheduler_pass(cache, allocator, [big, plain])
+                assert [r.rid for r in ran] == admitted
+                assert (owned.draining is not None) == (drain_after >= 0)
+                for req in ran:
+                    cache.unlock(req.lock)
+                allocator.free(held)
+
     # ---- failure, timeout, abort ----
 
     def test_failed_read_frees_slots_ledger_and_lock_and_the_request_computes(self):
