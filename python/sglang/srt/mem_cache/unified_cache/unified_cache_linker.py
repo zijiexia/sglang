@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -368,6 +369,7 @@ class UnifiedCacheLinkerWrapper:
                 f"components; unsupported: {names}"
             )
 
+        self.renew_stats: Counter = Counter()
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
@@ -1011,11 +1013,19 @@ class UnifiedCacheLinkerWrapper:
         if any(t is None for t in transfers):
             return
         try:
-            self.cache_linker.renew(transfers)
+            present = self.cache_linker.renew(transfers)
         except Exception:
             logger.warning("External linker prefix renewal failed", exc_info=True)
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("renew")
+            return
+        # How much of what the device holds the store has lost: the part a
+        # later lookup from the head of the chain could not restore.
+        self.renew_stats["requests"] += 1
+        self.renew_stats["pages"] += device_pages
+        if isinstance(present, int) and present < device_pages:
+            self.renew_stats["broken_requests"] += 1
+            self.renew_stats["missing_pages"] += device_pages - present
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:

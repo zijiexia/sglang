@@ -446,13 +446,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.lookup_queue.put((future, rid, list(transfers)))
         return future
 
-    def renew(self, transfers: list[PoolTransfer]) -> None:
+    def renew(self, transfers: list[PoolTransfer]) -> int | None:
+        """Renew the leases of these pages; returns how many leading pages the
+        store still holds (None when nothing was asked)."""
         expanded = self.pool_group.resolve_transfers(transfers)
         kv = next((t for t in transfers if t.name == PoolName.KV), None)
         if not expanded or kv is None or not kv.keys:
-            return
-        self.storage.batch_exists_v2(list(kv.keys), expanded)
+            return None
+        result = self.storage.batch_exists_v2(list(kv.keys), expanded)
         self.stats["renew"] += 1
+        if result is None:
+            return None
+        return max(result.restorable_prefix_pages or [0])
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;

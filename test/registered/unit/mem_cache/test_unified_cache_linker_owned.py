@@ -865,7 +865,10 @@ class TestLinkerOwnedLoad(CustomTestCase):
             with self.subTest(enabled=enabled):
                 cache, backend, allocator = self._fixture()
                 backend.renew_prefix_on_lookup = enabled
-                backend.renew = MagicMock()
+                # The store has lost one page of what the device holds.
+                backend.renew = MagicMock(
+                    side_effect=lambda transfers: len(transfers[0].keys) - 1
+                )
                 loader = self._request("a")  # 2 tokens on the device, 4 in the store
                 self._publish_prefix(cache, backend, allocator, loader, 2)
                 hit = self._request("h", 5, start=400)  # every full page on the device
@@ -884,6 +887,13 @@ class TestLinkerOwnedLoad(CustomTestCase):
                     len(call.args[0][0].keys) for call in backend.renew.call_args_list
                 )
                 assert pages == [1, 2]
+                assert dict(cache.linker.renew_stats) == {
+                    "requests": 2,
+                    "pages": 3,
+                    "broken_requests": 2,
+                    "missing_pages": 2,
+                }
+                assert cache.linker.owned.state()["renew_missing_pages"] == 2
                 cache.linker.release_request(hit.cache_request_handle)
                 assert hit.cache_request_handle not in cache.linker.owned.renewed
 

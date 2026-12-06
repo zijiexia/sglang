@@ -871,9 +871,13 @@ class OwnedLoads:
             "owned_tokens": self.size(PoolName.KV),
             "waiting_gate": waiting["gate"],
             "waiting_cap": waiting["load_cap"] + waiting["scan_closed"],
+            "waiting_drain": waiting["drain"],
             "plain": len(self.plain),
             "known": len(self.arrival),
             **dict(sorted(self.counters.items())),
+            # Device-held prefixes renewed in the store, and how much of them
+            # the store no longer had.
+            **{f"renew_{k}": v for k, v in sorted(self.wrapper.renew_stats.items())},
         }
 
     def _maybe_log(self) -> None:
