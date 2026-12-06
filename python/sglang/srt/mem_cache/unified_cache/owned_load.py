@@ -120,6 +120,13 @@ class OwnedLoads:
         # why, and when the memory gate first refused them (None: never).
         self.waiting: dict[CacheRequestHandle, tuple[str, float | None]] = {}
         self.lookups: dict[CacheRequestHandle, _Lookup] = {}
+        # Linker option prefetch_async_lookup: the store is asked on the
+        # linker's lookup thread; (future, device prefix it starts from, page
+        # hashes, submit time) until every rank has its answer.
+        self.async_lookup = bool(getattr(wrapper, "prefetch_async_lookup", False))
+        self.pending_lookups: dict[
+            CacheRequestHandle, tuple[Future, int, list[str], float]
+        ] = {}
         # Arrival order; load admission serves requests in it.
         self.arrival: dict[CacheRequestHandle, int] = {}
         self._seq = 0
@@ -176,6 +183,10 @@ class OwnedLoads:
     def release(self, request: CacheRequestHandle) -> None:
         """The request left (finished, aborted, or its attempt was abandoned)."""
         self._end_drain(request)
+        lookup = self.pending_lookups.pop(request, None)
+        if lookup is not None:
+            # A lookup writes no device memory: nothing to wait for.
+            lookup[0].cancel()
         self.arrival.pop(request, None)
         self.plain.pop(request, None)
         self.waiting.pop(request, None)
@@ -208,6 +219,9 @@ class OwnedLoads:
         self.waiting.clear()
         self.draining = None
         self.drain_need = 0
+        for future, _, _, _ in self.pending_lookups.values():
+            future.cancel()
+        self.pending_lookups.clear()
         self.lookups.clear()
         self.arrival.clear()
         self.adopted.clear()
@@ -229,7 +243,7 @@ class OwnedLoads:
         )
 
     def busy(self) -> bool:
-        return bool(self.loads)
+        return bool(self.loads) or bool(self.pending_lookups)
 
     def num_loading(self) -> int:
         return sum(1 for load in self.loads.values() if not load.ready)
@@ -240,6 +254,7 @@ class OwnedLoads:
     # ---- poll: reads that ended ----
 
     def poll(self) -> None:
+        self._poll_lookups()
         pending = [(r, load) for r, load in self.loads.items() if not load.ready]
         if not pending:
             self._maybe_log()
@@ -383,18 +398,25 @@ class OwnedLoads:
         if memo is None or start < memo.start:
             # First look, or the device prefix shrank below what the last
             # lookup covered: the split is taken again from where it is now.
+            if request in self.pending_lookups:
+                return None, lookups_left
             if lookups_left <= 0:
                 self.counters["lookups_deferred"] += 1
                 return None, lookups_left
             lookups_left -= 1
             memo = self._lookup(req, key, start)
+            if memo is None:
+                # Asked on the lookup thread; poll() brings the answer.
+                return None, lookups_left
             self.lookups[request] = memo
         if memo.end <= start:
             self._set_plain(request, start, "no_store_part")
             return None, lookups_left
         return (start, memo.hashes[(start - memo.start) // page :]), lookups_left
 
-    def _lookup(self, req: Req, key: RadixKey, start: int) -> _Lookup:
+    def _lookup(self, req: Req, key: RadixKey, start: int) -> Optional[_Lookup]:
+        """The store's answer for ``req`` beyond ``start``; None when it was
+        asked asynchronously and has not answered yet."""
         cache, wrapper = self.cache, self.wrapper
         page = cache.page_size
         last_hash = cache.get_last_hash_value(req.last_node)
@@ -407,6 +429,27 @@ class OwnedLoads:
         ]
         if any(t is None for t in lookups):
             return _Lookup(start, start, [])
+        if self.async_lookup:
+            future = None
+            try:
+                future = wrapper.cache_linker.submit_lookup(req.rid, lookups)
+            except Exception:
+                logger.warning("External linker owned lookup failed", exc_info=True)
+                if wrapper.metrics is not None:
+                    wrapper.metrics.increment_linker_failures("lookup")
+            accepted = torch.tensor([future is not None], dtype=torch.int)
+            cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+            if not accepted.item():
+                if future is not None:
+                    future.cancel()
+                return _Lookup(start, start, [])
+            self.pending_lookups[req.cache_request_handle] = (
+                future,
+                start,
+                list(hashes),
+                time.perf_counter(),
+            )
+            return None
         try:
             restorable = wrapper.cache_linker.lookup(req.rid, lookups)
         except Exception:
@@ -414,12 +457,57 @@ class OwnedLoads:
             if wrapper.metrics is not None:
                 wrapper.metrics.increment_linker_failures("lookup")
             restorable = []
-        pages = wrapper._sync_restorable_prefix(
+        return self._agreed_lookup(start, list(hashes), restorable)
+
+    def _agreed_lookup(
+        self, start: int, hashes: list[str], restorable: list[int]
+    ) -> _Lookup:
+        """Intersect this rank's answer with its peers' (a collective)."""
+        page = self.cache.page_size
+        pages = self.wrapper._sync_restorable_prefix(
             restorable, num_pages=len(hashes), device_hit_pages=0
         )
-        wrapper._record_lookup(len(hashes) * page, pages * page)
+        self.wrapper._record_lookup(len(hashes) * page, pages * page)
         self.counters["lookups"] += 1
-        return _Lookup(start, start + pages * page, list(hashes[:pages]))
+        return _Lookup(start, start + pages * page, hashes[:pages])
+
+    def _poll_lookups(self) -> None:
+        """Take the answers every rank has. The pending lookups and their
+        order are rank-identical; a rank's own progress enters only through
+        the two reduces."""
+        if not self.pending_lookups:
+            return
+        pending = list(self.pending_lookups.items())
+        now = time.perf_counter()
+        done = torch.tensor(
+            [future.done() for _, (future, _, _, _) in pending], dtype=torch.int
+        )
+        self.cache._all_reduce_attn_groups(done, torch.distributed.ReduceOp.MIN)
+        late = torch.tensor(
+            [now - asked > self.read_timeout_s for _, (_, _, _, asked) in pending],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(late, torch.distributed.ReduceOp.MAX)
+        for (request, (future, start, hashes, _)), is_done, is_late in zip(
+            pending, done.tolist(), late.tolist()
+        ):
+            if not is_done and not is_late:
+                continue
+            del self.pending_lookups[request]
+            restorable: list[int] = []
+            if is_done:
+                try:
+                    if not future.cancelled():
+                        restorable = future.result()
+                except Exception:
+                    logger.warning("External linker owned lookup failed", exc_info=True)
+                    if self.wrapper.metrics is not None:
+                        self.wrapper.metrics.increment_linker_failures("lookup")
+            else:
+                # Some rank has no answer in time: every rank computes.
+                future.cancel()
+                self.counters["lookups_timed_out"] += 1
+            self.lookups[request] = self._agreed_lookup(start, hashes, restorable)
 
     def _tail(self, req: Req, end: int) -> int:
         page = self.cache.page_size

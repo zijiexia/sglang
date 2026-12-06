@@ -290,7 +290,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
         self.lookup_thread: threading.Thread | None = None
-        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+        if self.load_mode in ("prefetch", "owned") and self.prefetch_async_lookup:
             self.lookup_thread = threading.Thread(
                 target=self.lookup_thread_func,
                 daemon=True,

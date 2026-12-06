@@ -66,7 +66,7 @@ class _BatchBuilt(Exception):
 
 
 class TestLinkerOwnedLoad(CustomTestCase):
-    def _fixture(self, *, swa=False, metrics=None, **env):
+    def _fixture(self, *, swa=False, metrics=None, async_lookup=False, **env):
         cfg = CacheConfig(
             page_size=PAGE,
             components=(ComponentType.FULL,) + ((ComponentType.SWA,) if swa else ()),
@@ -83,6 +83,17 @@ class TestLinkerOwnedLoad(CustomTestCase):
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = "owned"
         backend.futures = []
+        backend.lookup_futures = []
+        if async_lookup:
+            backend.prefetch_async_lookup = True
+
+            def submit_lookup(rid, transfers):
+                future = Future()
+                future.pages = len(transfers[0].keys)
+                backend.lookup_futures.append(future)
+                return future
+
+            backend.submit_lookup = MagicMock(side_effect=submit_lookup)
 
         def submit(transfers):
             future = Future()
@@ -598,6 +609,85 @@ class TestLinkerOwnedLoad(CustomTestCase):
                 for req in ran:
                     cache.unlock(req.lock)
                 allocator.free(held)
+
+    def test_async_lookup_keeps_the_store_call_off_the_scheduling_pass(self):
+        cache, backend, allocator = self._fixture(async_lookup=True)
+        owned = cache.linker.owned
+        req = self._request("a")
+        handle = req.cache_request_handle
+        self._enqueue(cache, req)
+        ops = []
+        reduce = cache._all_reduce_attn_groups
+        cache._all_reduce_attn_groups = lambda value, op: (
+            ops.append(op),
+            reduce(value, op),
+        )[1]
+        self._load_admission(cache, [req])
+        # Asked, not answered: no synchronous lookup, no slots, no read, and
+        # admission does not take the request.
+        assert backend.submit_lookup.call_count == 1 and not backend.lookup.called
+        assert handle in owned.pending_lookups and not owned.loads
+        assert owned.pending_reason(handle) == "lookup_pending"
+        assert not cache.check_prefetch_progress(handle)
+        assert owned.busy()
+        self._load_admission(cache, [req])
+        assert backend.submit_lookup.call_count == 1 and not owned.loads
+        # The answer is taken through a MIN reduce, then the gate runs.
+        ops.clear()
+        future = backend.lookup_futures[0]
+        future.set_result(list(range(1, future.pages + 1)))
+        self._load_admission(cache, [req])
+        assert torch.distributed.ReduceOp.MIN in ops
+        assert not owned.pending_lookups and [h.rid for h in owned.loads] == ["a"]
+        assert owned.counters["lookups"] == 1
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        adder, _ = self._admission_pass(cache, allocator, [req])
+        assert adder.can_run_list == [req] and req.storage_hit_length == 6
+        cache.unlock(req.lock)
+        cache.linker.private_load_indices.pop(req.rid)
+
+    def test_async_lookup_that_fails_is_late_or_is_refused_computes(self):
+        for case in ("raises", "late", "refused"):
+            with self.subTest(case=case):
+                env = (
+                    {"SGLANG_LINKER_OWNED_READ_TIMEOUT_S": 0.0}
+                    if case == "late"
+                    else {}
+                )
+                cache, backend, allocator = self._fixture(async_lookup=True, **env)
+                owned = cache.linker.owned
+                if case == "refused":
+                    backend.submit_lookup = MagicMock(return_value=None)
+                req = self._request("a")
+                handle = req.cache_request_handle
+                self._enqueue(cache, req)
+                self._load_admission(cache, [req])
+                if case == "raises":
+                    backend.lookup_futures[0].set_exception(RuntimeError("store"))
+                self._load_admission(cache, [req])
+                assert not owned.pending_lookups and not owned.loads
+                assert owned.plain[handle] == 0
+                assert cache.check_prefetch_progress(handle)
+                assert not backend.prefetch.called
+                if case == "late":
+                    assert backend.lookup_futures[0].cancelled()
+                    assert owned.counters["lookups_timed_out"] == 1
+
+    def test_async_lookup_is_dropped_with_its_request(self):
+        cache, backend, allocator = self._fixture(async_lookup=True)
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        cache.linker.release_request(req.cache_request_handle)
+        assert not owned.pending_lookups and backend.lookup_futures[0].cancelled()
+        assert not owned.busy()
+        other = self._request("b", start=400)
+        self._enqueue(cache, other)
+        self._load_admission(cache, [other])
+        cache.reset()
+        assert not owned.pending_lookups and backend.lookup_futures[1].cancelled()
 
     # ---- failure, timeout, abort ----
 
