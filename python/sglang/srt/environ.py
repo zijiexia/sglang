@@ -1025,6 +1025,9 @@ class Envs:
     # device scratch buffer each landed read is read into again, one at a time,
     # and compared byte for byte. A difference fails the read. 0 disables.
     SGLANG_LINKER_READ_VERIFY_MB = EnvInt(0)
+    # Debug fault injection for the Mooncake linker's whole-prefix reads, a JSON
+    # object such as {"refuse": 0.02, "fail": 0.05, "delay": 0.02, "delay_s": 8}.
+    SGLANG_LINKER_READ_FAULTS = EnvStr("")
     # Requests a pass may refuse (load gate, then prefill admission) before it
     # stops looking further down the queue.
     SGLANG_LINKER_OWNED_SCAN = EnvInt(16)

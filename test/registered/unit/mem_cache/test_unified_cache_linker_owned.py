@@ -1359,6 +1359,26 @@ class TestMooncakeParallelReads(CustomTestCase):
         assert linker.stats["verify_failed"] == 1 and not linker.stats["verify_ok"]
         assert self._read(linker, "k", self.PAGES[1]).result(timeout=5)
 
+    def test_injected_faults_refuse_fail_and_delay_reads(self):
+        def read(keys, pointers, sizes):
+            return [sum(sizes[0])]
+
+        linker, _ = self._linker(read, workers=2)
+        linker._verify_lock = threading.Lock()
+        linker._fault_rng = random.Random(0)
+        linker.stats = {"fault_refuse": 0, "fault_fail": 0, "fault_delay": 0}
+        linker.read_faults = {"refuse": 1.0}
+        assert self._read(linker, "k", self.PAGES[0]) is None
+        linker.read_faults = {"fail": 1.0}
+        assert not self._read(linker, "k", self.PAGES[0]).result(timeout=5)
+        linker.read_faults = {"delay": 1.0, "delay_s": 0.05}
+        started = time.perf_counter()
+        assert self._read(linker, "k", self.PAGES[0]).result(timeout=5)
+        assert time.perf_counter() - started >= 0.05
+        assert linker.stats == {"fault_refuse": 1, "fault_fail": 1, "fault_delay": 1}
+        linker.read_faults = {}
+        assert self._read(linker, "k", self.PAGES[0]).result(timeout=5)
+
     def test_dead_reader_refuses_new_reads(self):
         linker, _ = self._linker(lambda *args: [0], workers=2)
         linker.read_queue.put(None)

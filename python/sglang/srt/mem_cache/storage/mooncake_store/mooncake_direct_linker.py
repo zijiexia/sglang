@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import logging
+import random
 import threading
 import time
 from collections.abc import Iterator
@@ -142,6 +144,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     # Without read workers `prefetch()` reads run on the load thread.
     read_threads = 1
     read_verify_bytes = 0
+    read_faults: dict = {}
     _verify_scratch: torch.Tensor | None = None
     _verify_lock = threading.Lock()
     read_workers: tuple[threading.Thread, ...] | list[threading.Thread] = ()
@@ -282,6 +285,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        # Debug: make whole-prefix reads fail on purpose, see `_fault`.
+        self.read_faults = json.loads(envs.SGLANG_LINKER_READ_FAULTS.get() or "{}")
+        self._fault_rng = random.Random(tp_rank)
+        if self.read_faults:
+            logger.warning("Mooncake linker read faults ON: %s", self.read_faults)
+            self.stats.update(
+                {f"fault_{name}": 0 for name in ("refuse", "fail", "delay")}
+            )
         # Debug: compare every whole-prefix read with a second, serial read.
         self.read_verify_bytes = envs.SGLANG_LINKER_READ_VERIFY_MB.get() << 20
         if self.read_verify_bytes:
@@ -391,6 +402,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         readers = self.read_workers or [self.load_thread]
         if not all(reader.is_alive() for reader in readers):
             return None
+        if self._fault("refuse"):
+            return None
         expanded = self.pool_group.resolve_transfers(
             transfers, allow_partial=True, allow_missing_kv=True
         )
@@ -403,7 +416,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         queue.put((future, expanded, ready))
         return future
 
+    def _fault(self, name: str) -> bool:
+        """Fault injection for tests on hardware (SGLANG_LINKER_READ_FAULTS, a
+        JSON object): "refuse" = share of reads `prefetch()` refuses, "fail" =
+        share that end as failed, "delay" = share that sleep "delay_s" seconds
+        before reading. Each rank draws on its own."""
+        share = self.read_faults.get(name, 0) if self.read_faults else 0
+        if not share:
+            return False
+        with self._verify_lock:
+            hit = self._fault_rng.random() < share
+            if hit:
+                self.stats[f"fault_{name}"] += 1
+        return hit
+
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
+        if self._fault("delay"):
+            time.sleep(float(self.read_faults.get("delay_s", 5.0)))
+        if self._fault("fail"):
+            return False
         for transfer in transfers:
             keys, multiplier = self.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
