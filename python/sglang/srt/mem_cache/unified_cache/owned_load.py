@@ -120,6 +120,8 @@ class OwnedLoads:
         # why, and when the memory gate first refused them (None: never).
         self.waiting: dict[CacheRequestHandle, tuple[str, float | None]] = {}
         self.lookups: dict[CacheRequestHandle, _Lookup] = {}
+        # Requests whose device-held prefix had its store leases renewed.
+        self.renewed: set[CacheRequestHandle] = set()
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
         # hashes, submit time) until every rank has its answer.
@@ -183,6 +185,7 @@ class OwnedLoads:
     def release(self, request: CacheRequestHandle) -> None:
         """The request left (finished, aborted, or its attempt was abandoned)."""
         self._end_drain(request)
+        self.renewed.discard(request)
         lookup = self.pending_lookups.pop(request, None)
         if lookup is not None:
             # A lookup writes no device memory: nothing to wait for.
@@ -222,6 +225,7 @@ class OwnedLoads:
         for future, _, _, _ in self.pending_lookups.values():
             future.cancel()
         self.pending_lookups.clear()
+        self.renewed.clear()
         self.lookups.clear()
         self.arrival.clear()
         self.adopted.clear()
@@ -391,6 +395,14 @@ class OwnedLoads:
             is_bigram=cache.tree_core.is_eagle,
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
+        if start >= page and request not in self.renewed:
+            # The store is never asked about pages the device holds, so their
+            # leases age while the conversation is served from the device and
+            # the store drops the head of its chain. With the linker option
+            # renew_prefix_on_lookup each request renews them once, device
+            # hits included.
+            self.renewed.add(request)
+            self.wrapper._renew_device_prefix(req, start // page)
         if start % page or len(key) <= start:
             self._set_plain(request, start, "device_hit")
             return None, lookups_left

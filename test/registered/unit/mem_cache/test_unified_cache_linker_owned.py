@@ -860,6 +860,33 @@ class TestLinkerOwnedLoad(CustomTestCase):
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
 
+    def test_device_held_prefix_is_renewed_once_per_request_when_enabled(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                cache, backend, allocator = self._fixture()
+                backend.renew_prefix_on_lookup = enabled
+                backend.renew = MagicMock()
+                loader = self._request("a")  # 2 tokens on the device, 4 in the store
+                self._publish_prefix(cache, backend, allocator, loader, 2)
+                hit = self._request("h", 5, start=400)  # every full page on the device
+                self._publish_prefix(cache, backend, allocator, hit, 4)
+                self._enqueue(cache, loader, hit)
+                self._load_admission(cache, [loader, hit])
+                self._load_admission(cache, [loader, hit])
+                assert cache.linker.owned.plain[hit.cache_request_handle] == 4
+                assert loader.cache_request_handle in cache.linker.owned.loads
+                if not enabled:
+                    backend.renew.assert_not_called()
+                    continue
+                # One renewal per request, over the pages the device holds:
+                # one page for the loader, two for the device hit.
+                pages = sorted(
+                    len(call.args[0][0].keys) for call in backend.renew.call_args_list
+                )
+                assert pages == [1, 2]
+                cache.linker.release_request(hit.cache_request_handle)
+                assert hit.cache_request_handle not in cache.linker.owned.renewed
+
     def test_device_prefix_that_grew_during_the_read_trims_the_load(self):
         for grown, swa in ((2, False), (4, True), (6, False)):
             with self.subTest(grown=grown, swa=swa):
