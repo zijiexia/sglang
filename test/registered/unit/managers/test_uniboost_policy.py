@@ -13,7 +13,6 @@ from sglang.srt.managers.schedule_policy import (
     UNIBOOST_MATCH_WINDOW_SIZE,
     CacheAgnosticPolicy,
     CacheAwarePolicy,
-    PrefillAdder,
     SchedulePolicy,
 )
 from sglang.srt.managers.uniboost_gamma_ada import (
@@ -59,6 +58,7 @@ class FakeReq:
         self.cache_request_handle = None
         self.last_node = None
         self.uniboost_first_seen_step = None
+        self.external_hit_end = None
         self.finished_reason = None
         self.extra_key = None
         self.cache_salt = None
@@ -70,6 +70,9 @@ class FakeTreeCache:
         self.disable = disable
 
     def supports_fast_match_prefix(self):
+        return False
+
+    def probes_external_store(self):
         return False
 
     def supports_prefix_sharing(self):
@@ -222,7 +225,7 @@ class TestUniboostMatching(UniboostTestBase):
     def run_pass(self, policy, queue):
         matched = []
 
-        def fake_match(req, tree_cache, token_ids=None):
+        def fake_match(req, tree_cache, token_ids=None, **kwargs):
             matched.append(req.rid)
             req.last_node = object()
 
@@ -273,20 +276,19 @@ class TestUniboostMatching(UniboostTestBase):
         self.assertEqual(self.run_pass(policy, queue), [])
 
 
-class TestUniboostChunkLimit(UniboostTestBase):
-    def chunk_limit(self, policy, waiting_queue):
+class TestUniboostChunkSplit(UniboostTestBase):
+    def split_ahead(self, policy, waiting_queue):
         chunked = FakeReq("chunked", 0)
         chunked.full_untruncated_fill_ids = list(range(30000))
         chunked.prefix_len = 0
-        with patch.object(PrefillAdder, "_replay_len", return_value=0):
-            return policy.shortest_prefill_chunk_limit(
-                chunked, waiting_queue, 8192, 16, processed_tokens=0
-            )
+        return policy.split_ahead_of_chunked(waiting_queue, chunked, processed_tokens=0)
 
-    def test_reserves_budget_for_requests_ranked_ahead(self):
-        self.assertEqual(
-            self.chunk_limit(make_policy(), [FakeReq("short", 1000)]), 8192 - 1008
-        )
+    def test_splits_requests_ranked_ahead_of_continuation(self):
+        short = FakeReq("short", 1000)
+        longer = FakeReq("longer", 40000)
+        ahead, behind = self.split_ahead(make_policy(), [short, longer])
+        self.assertEqual(ahead, [short])
+        self.assertEqual(behind, [longer])
 
 
 if __name__ == "__main__":
