@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import logging
 import threading
@@ -12,6 +13,7 @@ from queue import Empty, Queue
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -117,9 +119,31 @@ def _storage_sharing(
     return suffixes, offload_pools, tp_shared
 
 
+class _DeviceBytes:
+    """A device address range as a `__cuda_array_interface__` object."""
+
+    def __init__(self, ptr: int, size: int):
+        self.__cuda_array_interface__ = {
+            "shape": (size,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 2,
+        }
+
+
+def _bytes_at(ptr: int, size: int, device: torch.device) -> torch.Tensor:
+    """The `size` bytes at address `ptr` of `device`, without a copy on a GPU."""
+    if device.type == "cuda":
+        return torch.as_tensor(_DeviceBytes(ptr, size), device=device)
+    return torch.frombuffer(ctypes.string_at(ptr, size), dtype=torch.uint8)
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
     # Without read workers `prefetch()` reads run on the load thread.
     read_threads = 1
+    read_verify_bytes = 0
+    _verify_scratch: torch.Tensor | None = None
+    _verify_lock = threading.Lock()
     read_workers: tuple[threading.Thread, ...] | list[threading.Thread] = ()
 
     def __init__(
@@ -254,6 +278,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        # Debug: compare every whole-prefix read with a second, serial read.
+        self.read_verify_bytes = envs.SGLANG_LINKER_READ_VERIFY_MB.get() << 20
+        if self.read_verify_bytes:
+            self.stats.update(verify_ok=0, verify_failed=0, verify_bytes=0)
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
@@ -371,6 +399,82 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             # Require every byte of every layer, including short reads.
             if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
                 return False
+            if self.read_verify_bytes and not self._verify_read(
+                transfer.name, keys, ptrs, sizes
+            ):
+                return False
+        return True
+
+    def _verify_read(self, name: PoolName, keys, ptrs, sizes) -> bool:
+        """Debug check for reads that run at once: read the same objects
+        again, one read at a time, into a scratch buffer and compare every byte
+        with what the first read left in the request's slots."""
+        device = self.pools[name].components[0][0].device
+        with self._verify_lock:
+            if self._verify_scratch is None:
+                self._verify_scratch = torch.empty(
+                    self.read_verify_bytes, dtype=torch.uint8, device=device
+                )
+                self.storage.register_buffer(self._verify_scratch)
+            scratch = self._verify_scratch
+            base = scratch.data_ptr()
+            start = 0
+            while start < len(keys):
+                # As many objects as fit the scratch buffer per store call.
+                end, used, scratch_ptrs = start, 0, []
+                while end < len(keys):
+                    parts = sizes[end] if isinstance(sizes[end], list) else [sizes[end]]
+                    if used + sum(parts) > scratch.numel() and end > start:
+                        break
+                    if sum(parts) > scratch.numel():
+                        raise RuntimeError(
+                            "SGLANG_LINKER_READ_VERIFY_MB is smaller than one object"
+                        )
+                    offsets = []
+                    for part in parts:
+                        offsets.append(base + used)
+                        used += part
+                    scratch_ptrs.append(
+                        offsets if isinstance(sizes[end], list) else offsets[0]
+                    )
+                    end += 1
+                chunk_sizes = sizes[start:end]
+                received = self.storage._get_batch_zero_copy_impl(
+                    keys[start:end], scratch_ptrs, chunk_sizes
+                )
+                expected = [sum(x) if isinstance(x, list) else x for x in chunk_sizes]
+                if list(received) != expected:
+                    logger.error("Mooncake read verify: the second read was short")
+                    self.stats["verify_failed"] += 1
+                    return False
+                differing = torch.zeros((), dtype=torch.int64, device=device)
+                for key_ptrs, key_scratch, key_sizes in zip(
+                    ptrs[start:end], scratch_ptrs, chunk_sizes
+                ):
+                    if not isinstance(key_sizes, list):
+                        key_ptrs, key_scratch, key_sizes = (
+                            [key_ptrs],
+                            [key_scratch],
+                            [key_sizes],
+                        )
+                    for ptr, scratch_ptr, size in zip(key_ptrs, key_scratch, key_sizes):
+                        landed = _bytes_at(ptr, size, device)
+                        offset = scratch_ptr - base
+                        differing += (landed != scratch[offset : offset + size]).sum()
+                if differing.item():
+                    logger.error(
+                        "Mooncake read verify: %d bytes differ in %d objects of pool %s",
+                        differing.item(),
+                        end - start,
+                        name,
+                    )
+                    self.stats["verify_failed"] += 1
+                    return False
+                self.stats["verify_bytes"] += used
+                start = end
+            self.stats["verify_ok"] += 1
+            if self.stats["verify_ok"] % 20 == 1:
+                logger.info("Mooncake read verify: %s", self.stats)
         return True
 
     def cancel_queued_load(self, rid: str) -> bool:

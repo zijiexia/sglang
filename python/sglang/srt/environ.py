@@ -1021,6 +1021,10 @@ class Envs:
     # concept). Reads issued but not landed at once per rank; 0 lifts the cap,
     # -1 is one more than the linker's read threads (one queued behind them).
     SGLANG_LINKER_OWNED_MAX_LOADING = EnvInt(-1)
+    # Debug check of the Mooncake linker's whole-prefix reads: size in MiB of a
+    # device scratch buffer each landed read is read into again, one at a time,
+    # and compared byte for byte. A difference fails the read. 0 disables.
+    SGLANG_LINKER_READ_VERIFY_MB = EnvInt(0)
     # Requests a pass may refuse (load gate, then prefill admission) before it
     # stops looking further down the queue.
     SGLANG_LINKER_OWNED_SCAN = EnvInt(16)

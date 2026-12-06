@@ -1123,6 +1123,44 @@ class TestMooncakeParallelReads(CustomTestCase):
         assert len(seen) == 1 and "first" in seen[0]
         assert not torch.any(buffers[0][2:4])
 
+    def _verifying(self, read, workers=2):
+        linker, buffers = self._linker(read, workers=workers)
+        linker.read_verify_bytes = 16
+        linker._verify_lock = threading.Lock()
+        linker.stats = {"verify_ok": 0, "verify_failed": 0, "verify_bytes": 0}
+        linker.storage.store.register_buffer = lambda ptr, size: 0
+        return linker, buffers
+
+    def test_verify_passes_reads_that_match_a_second_read(self):
+        def read(keys, pointers, sizes):
+            for layer, (pointer, size) in enumerate(zip(pointers[0], sizes[0])):
+                ctypes.memset(pointer, self._byte(keys[0], layer), size)
+            return [sum(sizes[0])]
+
+        linker, buffers = self._verifying(read)
+        futures = [self._read(linker, f"k{i}", self.PAGES[i]) for i in range(4)]
+        assert all(future.result(timeout=5) for future in futures)
+        assert linker.stats["verify_ok"] == 4 and not linker.stats["verify_failed"]
+        assert linker.stats["verify_bytes"] == 4 * 8
+        assert bool(torch.all(buffers[0] != 0))
+
+    def test_verify_fails_a_read_whose_bytes_differ_from_a_second_read(self):
+        calls = []
+
+        def read(keys, pointers, sizes):
+            calls.append(keys[0])
+            for pointer, size in zip(pointers[0], sizes[0]):
+                # The first read of the object leaves one wrong byte behind.
+                ctypes.memset(pointer, 5, size)
+                if len(calls) == 1:
+                    ctypes.memset(pointer, 6, 1)
+            return [sum(sizes[0])]
+
+        linker, _ = self._verifying(read, workers=1)
+        assert not self._read(linker, "k", self.PAGES[0]).result(timeout=5)
+        assert linker.stats["verify_failed"] == 1 and not linker.stats["verify_ok"]
+        assert self._read(linker, "k", self.PAGES[1]).result(timeout=5)
+
     def test_dead_reader_refuses_new_reads(self):
         linker, _ = self._linker(lambda *args: [0], workers=2)
         linker.read_queue.put(None)
