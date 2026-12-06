@@ -646,6 +646,7 @@ class MiniMaxM3MoE(nn.Module):
         if not envs.SGLANG_OPT_MEGAMOE_FUSED_ROUTING.get():
             return False
         from sglang.kernels.ops.moe import megamoe_route_stage
+        from sglang.srt.eplb.fitted_placement import get_fitted_placement
         from sglang.srt.layers.moe.mega_moe import (
             _mega_moe_mma_type,
             mega_moe_symm_buffer,
@@ -659,6 +660,9 @@ class MiniMaxM3MoE(nn.Module):
         )
 
         config = self.topk.topk_config
+        # Placement-only EPLB keeps its map and its counts in this launch.
+        fitted = None if self.topk.is_draft else get_fitted_placement()
+        fold_map = fitted is not None or envs.SGLANG_OPT_MEGAMOE_FUSED_ROUTING_MAP.get()
         if (
             self.e_score_correction_bias is None
             or _mega_moe_mma_type(self.experts) != "nvfp4xnvfp4"
@@ -669,7 +673,7 @@ class MiniMaxM3MoE(nn.Module):
             or config.custom_routing_function is not None
             or config.torch_native
             or getattr(self.topk, "enable_waterfill", False)
-            or get_exec().moe.enable_eplb
+            or (get_exec().moe.enable_eplb and not fold_map)
             or routing_simulation_enabled()
             or (
                 config.allow_routed_experts_capture
@@ -683,10 +687,30 @@ class MiniMaxM3MoE(nn.Module):
             num_token_non_padded=forward_batch.num_token_non_padded,
         )
         bias = self.e_score_correction_bias.data
-        if dispatch_info is not None or not megamoe_route_stage.covered(
+        dispatch = None
+        if dispatch_info is not None:
+            # One physical slot per logical expert for this rank: a table lookup.
+            dispatch = dispatch_info.partial_logical_to_rank_dispatch_physical_map
+            if (
+                not fold_map
+                or dispatch_info.ep_dispatch_algorithm != "static"
+                or dispatch is None
+                or dispatch.dtype != torch.int64
+                or dispatch.shape != (router_logits.shape[1],)
+                or not dispatch.is_contiguous()
+            ):
+                if fitted is not None:
+                    fitted.warn_fallback_once(self.layer_id, "dispatch table")
+                return False
+        if not megamoe_route_stage.covered(
             router_logits, bias, hidden_states, config.top_k
         ):
+            if fitted is not None:
+                fitted.warn_fallback_once(self.layer_id, "inputs not covered")
             return False
+        load, record = (
+            fitted.layer_buffers(self.layer_id) if fitted is not None else (None, None)
+        )
         buf = mega_moe_symm_buffer(
             self.experts,
             hidden_size=self.config.hidden_size,
@@ -708,10 +732,14 @@ class MiniMaxM3MoE(nn.Module):
             ),
             apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
             num_token_non_padded=num_token_non_padded,
+            dispatch=dispatch,
+            load=load,
+            record=record,
         )
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=buf.topk_idx[: hidden_states.shape[0]]
-        )
+        if fitted is None:
+            get_global_expert_distribution_recorder().on_select_experts(
+                topk_ids=buf.topk_idx[: hidden_states.shape[0]]
+            )
         return True
 
     def _forward_trtllm_decode(

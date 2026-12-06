@@ -79,6 +79,11 @@ from sglang.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.eplb.fitted_placement import (
+    FittedPlacementManager,
+    fitted_placement_requested,
+    set_fitted_placement,
+)
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
@@ -822,6 +827,14 @@ class ModelRunner:
                 "Initial expert_location_metadata:\n%s",
                 format_expert_location_layout(get_global_expert_location_metadata()),
             )
+        if (
+            get_exec().moe.enable_eplb
+            and fitted_placement_requested()
+            and get_exec().moe.expert_balancedness_report_mode == "off"
+        ):
+            # Placement-only EPLB counts inside the routing kernel; the stock
+            # recorder would only add its histogram kernel to captured graphs.
+            return
         set_global_expert_distribution_recorder(
             ExpertDistributionRecorder.init_new(
                 get_global_expert_location_metadata(),
@@ -834,6 +847,15 @@ class ModelRunner:
             init_lplb_solvers(model_config=self.model_config)
 
     def maybe_init_eplb_manager(self):
+        if (
+            get_exec().moe.enable_eplb
+            and not self.is_draft_worker
+            and fitted_placement_requested()
+        ):
+            # Placement-only EPLB: its own recording and rebalance, see the module.
+            self.eplb_manager = FittedPlacementManager(get_model=lambda: self.model)
+            set_fitted_placement(self.eplb_manager)
+            return
         self.eplb_manager = (
             EPLBManager(
                 model_config=self.model_config,
@@ -1945,6 +1967,13 @@ class ModelRunner:
             if not self.is_draft_worker and ((c := self.canary_manager) is not None)
             else contextlib.nullcontext()
         )
+
+        if (
+            self.eplb_manager is not None
+            and (on_start := getattr(self.eplb_manager, "on_forward_pass_start", None))
+            is not None
+        ):
+            on_start(forward_batch)
 
         recorder = get_global_expert_distribution_recorder()
         # Draft batches can also use TARGET_VERIFY; ownership comes from the runner.

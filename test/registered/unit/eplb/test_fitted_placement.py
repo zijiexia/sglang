@@ -1,0 +1,312 @@
+"""Placement-only EPLB (eplb/fitted_placement.py): the fit, the recording
+window, and the two-phase move of one layer across simulated ranks."""
+
+import unittest
+from collections import defaultdict, deque
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from sglang.srt.eplb import fitted_placement as fp
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+EP, PER, E = 4, 8, 32
+
+
+def _skewed_load(seed, num_experts=E):
+    rng = np.random.default_rng(seed)
+    load = (rng.pareto(1.2, num_experts) * 100).astype(np.int64) + 1
+    return load
+
+
+def _max_rank(load, placement, ep_size=EP):
+    return int(fp.rank_loads(np.asarray(load), np.asarray(placement), ep_size).max())
+
+
+class TestFitLayer(CustomTestCase):
+    def test_result_is_a_permutation_and_lowers_the_busiest_rank(self):
+        for seed in range(20):
+            load = _skewed_load(seed)
+            current = list(range(E))
+            new = fp.fit_layer(load, current, EP, min_gain=0.0)
+            if new is None:
+                continue
+            self.assertEqual(sorted(new), current)
+            self.assertLess(_max_rank(load, new), _max_rank(load, current))
+
+    def test_reaches_the_bound_when_it_is_reachable(self):
+        # 4 heavy experts on one rank, the rest equal: one heavy expert per rank is optimal.
+        load = np.full(E, 10, dtype=np.int64)
+        load[:4] = 1000
+        new = fp.fit_layer(load, list(range(E)), EP, min_gain=0.0)
+        self.assertEqual(_max_rank(load, new), 1000 + 7 * 10)
+
+    def test_fitted_placement_is_kept(self):
+        for seed in range(10):
+            load = _skewed_load(seed)
+            first = fp.fit_layer(load, list(range(E)), EP, min_gain=0.0)
+            if first is None:
+                continue
+            self.assertIsNone(fp.fit_layer(load, first, EP, min_gain=0.03))
+
+    def test_min_gain_blocks_small_improvements(self):
+        load = np.full(E, 100, dtype=np.int64)
+        load[0] = 104  # rank 0 is 0.5% above the others
+        load[8] = 96
+        self.assertIsNone(fp.fit_layer(load, list(range(E)), EP, min_gain=0.03))
+        self.assertIsNotNone(fp.fit_layer(load, list(range(E)), EP, min_gain=0.0))
+
+    def test_no_traffic_keeps_the_layer(self):
+        self.assertIsNone(fp.fit_layer(np.zeros(E, dtype=np.int64), list(range(E)), EP))
+
+    def test_small_drift_moves_few_experts(self):
+        load = _skewed_load(3)
+        fitted = fp.fit_layer(load, list(range(E)), EP, min_gain=0.0)
+        drifted = load.copy()
+        hot = int(np.argsort(load)[-2])
+        drifted[hot] = drifted[hot] * 3
+        again = fp.fit_layer(drifted, fitted, EP, min_gain=0.0)
+        if again is not None:
+            moved = sum(a != b for a, b in zip(again, fitted))
+            self.assertLessEqual(moved, E // 2)
+            self.assertLess(_max_rank(drifted, again), _max_rank(drifted, fitted))
+
+    def test_deterministic(self):
+        load = _skewed_load(7)
+        a = fp.fit_layer(load, list(range(E)), EP, min_gain=0.0)
+        b = fp.fit_layer(load.copy(), list(range(E)), EP, min_gain=0.0)
+        self.assertEqual(a, b)
+
+    def test_align_keeps_staying_experts_in_their_slots(self):
+        current = np.arange(E)
+        groups = current.reshape(EP, PER).copy()
+        groups[0, 0], groups[1, 0] = groups[1, 0], groups[0, 0]
+        groups = groups[[2, 0, 3, 1]]  # groups come back in another order
+        aligned = fp._align_to_current(groups, current, EP)
+        self.assertEqual(int((aligned != current).sum()), 2)
+
+    def test_balancedness(self):
+        loads = np.array([[4, 0, 0, 0], [1, 1, 1, 1]], dtype=np.int64)
+        maps = np.array([[0, 1, 2, 3], [0, 1, 2, 3]])
+        # layer 0: mean 2, max 4; layer 1: mean 2, max 2.
+        self.assertAlmostEqual(fp.balancedness(loads, maps, 2), 4 / 6)
+
+
+class TestWindowSchedule(CustomTestCase):
+    def test_records_the_tail_of_each_interval(self):
+        schedule = fp.WindowSchedule(interval=10, window=3)
+        recorded, events = [], []
+        for step in range(30):
+            recorded.append(schedule.recording)  # state seen by this pass
+            event = schedule.advance(busy=False)
+            if event:
+                events.append((step, event))
+        self.assertEqual(
+            events,
+            [
+                (6, "start"),
+                (9, "end"),
+                (16, "start"),
+                (19, "end"),
+                (26, "start"),
+                (29, "end"),
+            ],
+        )
+        self.assertEqual(
+            [i for i, r in enumerate(recorded) if r], [7, 8, 9, 17, 18, 19, 27, 28, 29]
+        )
+
+    def test_window_waits_for_a_running_rebalance(self):
+        schedule = fp.WindowSchedule(interval=6, window=4)
+        events = []
+        for step in range(12):
+            event = schedule.advance(busy=step < 5)
+            if event:
+                events.append((step, event))
+        # The window would start after pass 1; the rebalance runs until pass 4.
+        self.assertEqual(events, [(5, "start"), (9, "end"), (11, "start")])
+
+    def test_window_is_clamped_to_the_interval(self):
+        schedule = fp.WindowSchedule(interval=5, window=100)
+        self.assertEqual(schedule.window, 5)
+
+
+class _FakeWork:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def wait(self):
+        self._fn()
+
+
+class _FakeTransport:
+    """FIFO per ordered rank pair, like a P2P communicator. ``rank`` is set by
+    the test before each rank's calls."""
+
+    def __init__(self):
+        self.rank = None
+        self.queues = defaultdict(deque)
+
+    def batch_isend_irecv(self, ops):
+        works = []
+        for op in ops:
+            if op.op is dist.isend:
+                self.queues[(self.rank, op.peer)].append(op.tensor.clone())
+                works.append(_FakeWork(lambda: None))
+            else:
+                key = (op.peer, self.rank)
+                works.append(
+                    _FakeWork(
+                        lambda key=key, t=op.tensor: t.copy_(self.queues[key].popleft())
+                    )
+                )
+        return works
+
+
+class TestLayerMove(CustomTestCase):
+    def _weights(self):
+        # Two tensors per expert; the value encodes (tensor, logical expert).
+        ids = torch.arange(E, dtype=torch.float32)
+        return [
+            [
+                ids[r * PER : (r + 1) * PER, None].repeat(1, 3).clone(),
+                (1000 + ids[r * PER : (r + 1) * PER]).clone(),
+            ]
+            for r in range(EP)
+        ]
+
+    def _run(self, old, new, chunk):
+        weights = self._weights()  # the layout `old` = identity is assumed below
+        transport = _FakeTransport()
+        movers = [
+            fp.LayerMover(rank=r, per_rank=PER, group=None, chunk=chunk)
+            for r in range(EP)
+        ]
+        plans = [fp.plan_layer_move(old, new, rank=r, per_rank=PER) for r in range(EP)]
+        with (
+            mock.patch.object(
+                fp.dist, "batch_isend_irecv", transport.batch_isend_irecv
+            ),
+            mock.patch.object(
+                fp,
+                "P2POp",
+                lambda op, tensor, peer, group=None: SimpleNamespace(
+                    op=op, tensor=tensor, peer=peer
+                ),
+            ),
+        ):
+            batches = [movers[r].batches(plans[r]) for r in range(EP)]
+            num_batches = {len(b) for b in batches}
+            self.assertEqual(len(num_batches), 1, "every rank takes the same steps")
+            for r in range(EP):
+                movers[r].stage_local(weights[r], plans[r])
+            # Every rank launches a batch, a forward pass may run, then every rank waits.
+            for i in range(max(num_batches, default=0)):
+                handles = []
+                for r in range(EP):
+                    transport.rank = r
+                    handles.append(movers[r].launch(weights[r], batches[r][i]))
+                # Weights are untouched until the commit.
+                for r in range(EP):
+                    self.assertTrue(
+                        torch.equal(
+                            weights[r][1], 1000 + torch.arange(r * PER, (r + 1) * PER)
+                        )
+                    )
+                for r in range(EP):
+                    transport.rank = r
+                    movers[r].wait(handles[r])
+            for r in range(EP):
+                movers[r].commit(weights[r], plans[r])
+        self.assertTrue(all(len(q) == 0 for q in transport.queues.values()))
+        return weights
+
+    def _check(self, weights, new):
+        for r in range(EP):
+            expect = torch.tensor(new[r * PER : (r + 1) * PER], dtype=torch.float32)
+            self.assertTrue(torch.equal(weights[r][0], expect[:, None].repeat(1, 3)))
+            self.assertTrue(torch.equal(weights[r][1], 1000 + expect))
+
+    def test_random_permutations(self):
+        old = list(range(E))
+        for seed in range(8):
+            new = np.random.default_rng(seed).permutation(E).tolist()
+            for chunk in (4, 32):
+                with self.subTest(seed=seed, chunk=chunk):
+                    self._check(self._run(old, new, chunk), new)
+
+    def test_swap_within_a_rank_and_across_ranks(self):
+        new = list(range(E))
+        new[0], new[1] = new[1], new[0]  # same rank
+        new[2], new[30] = new[30], new[2]  # rank 0 <-> rank 3
+        self._check(self._run(list(range(E)), new, 32), new)
+
+    def test_unchanged_layer_plans_nothing(self):
+        plan = fp.plan_layer_move(list(range(E)), list(range(E)), rank=1, per_rank=PER)
+        self.assertEqual(
+            (
+                plan.local_copies,
+                plan.recvs,
+                plan.sends,
+                plan.dst_slots,
+                plan.cross_rank,
+            ),
+            ([], [], [], [], []),
+        )
+
+    def test_fit_then_move(self):
+        load = _skewed_load(11)
+        new = fp.fit_layer(load, list(range(E)), EP, min_gain=0.0)
+        self._check(self._run(list(range(E)), new, 8), new)
+
+
+class TestWriteLayerPlacement(CustomTestCase):
+    def test_rows_of_one_layer_are_replaced_in_place(self):
+        layers = 3
+        identity = torch.arange(E).repeat(layers, 1)
+        l2p_all = torch.full((layers, E, E), -1, dtype=torch.int64)
+        l2p_all[:, :, 0] = identity
+        metadata = SimpleNamespace(
+            physical_to_logical_map=identity.clone(),
+            physical_to_logical_map_cpu=identity.clone(),
+            logical_to_all_physical_map=l2p_all.clone(),
+            logical_to_all_physical_map_cpu=l2p_all.clone(),
+            logical_to_rank_dispatch_physical_map=identity.clone(),
+            _mega_gate_maps={},
+        )
+        dispatch_row = metadata.logical_to_rank_dispatch_physical_map[1]
+        address = dispatch_row.data_ptr()
+        new = np.random.default_rng(0).permutation(E).tolist()
+        fp.write_layer_placement(metadata, 1, new)
+        self.assertEqual(
+            metadata.logical_to_rank_dispatch_physical_map[1].data_ptr(), address
+        )
+        self.assertEqual(metadata.physical_to_logical_map[1].tolist(), new)
+        self.assertEqual(metadata.physical_to_logical_map_cpu[1].tolist(), new)
+        # dispatch[logical] is the slot that now holds it.
+        for logical in range(E):
+            self.assertEqual(new[int(dispatch_row[logical])], logical)
+        self.assertTrue(
+            torch.equal(metadata.logical_to_all_physical_map[1, :, 0], dispatch_row)
+        )
+        self.assertTrue(torch.all(metadata.logical_to_all_physical_map[1, :, 1:] == -1))
+        for other in (0, 2):
+            self.assertTrue(
+                torch.equal(metadata.physical_to_logical_map[other], identity[other])
+            )
+            self.assertTrue(
+                torch.equal(
+                    metadata.logical_to_rank_dispatch_physical_map[other],
+                    identity[other],
+                )
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

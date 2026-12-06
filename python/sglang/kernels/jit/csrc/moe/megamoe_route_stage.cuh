@@ -14,6 +14,12 @@
 //     same expressions, IEEE division and reciprocal as the pre-dispatch build
 //     (checked byte for byte; this TU has no fast-math, which route_warp needs);
 //   - trailing CTAs fill topk rows [num_tokens, pad_rows) with (-1, 0).
+//
+// Expert placement (EPLB, optional, both null by default): `dispatch` maps the
+// routed logical id to this rank's physical slot before it is stored, and
+// `load` gets one atomic add per valid (token, logical expert) pair while the
+// device flag `record` is non-zero. Both ride in the routing warp: no extra
+// launch, and with the flag clear the cost of recording is one load per token.
 
 #pragma once
 
@@ -42,6 +48,9 @@ struct StageParams {
   int64_t* __restrict__ buf_topk_idx;          // [P, K]
   float* __restrict__ buf_topk_weights;        // [P, K]
   const int32_t* __restrict__ num_non_padded;  // optional device scalar
+  const int64_t* __restrict__ dispatch;        // optional [E]: logical expert -> physical slot
+  int32_t* __restrict__ load;                  // optional [E]: routed pairs per logical expert
+  const int32_t* __restrict__ record;          // device flag gating `load` (required with it)
   int64_t x_stride;
   uint32_t num_tokens;
   uint32_t pad_rows;  // topk rows to fill with (-1, 0) past num_tokens
@@ -109,8 +118,10 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
     if (lane_id < K) {
       const bool padded = sp.num_non_padded != nullptr && token >= static_cast<uint32_t>(*sp.num_non_padded);
       const uint64_t off = static_cast<uint64_t>(token) * K + lane_id;
-      sp.buf_topk_idx[off] = padded ? -1 : static_cast<int64_t>(expert);
+      const int64_t physical = sp.dispatch != nullptr ? sp.dispatch[expert] : static_cast<int64_t>(expert);
+      sp.buf_topk_idx[off] = padded ? -1 : physical;
       sp.buf_topk_weights[off] = w;
+      if (sp.load != nullptr && !padded && *sp.record != 0) atomicAdd(sp.load + expert, 1);
     }
     return;
   }
@@ -167,7 +178,10 @@ struct RouteStageKernel {
       const int64_t pad_rows,
       const double routed_scaling_factor,
       const bool renormalize,
-      const bool apply_scale) {
+      const bool apply_scale,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> dispatch,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> load,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> record) {
     using namespace host;
     auto T_ = SymbolicSize{"num_tokens"};
     auto P_ = SymbolicSize{"buffer_rows"};
@@ -224,6 +238,26 @@ struct RouteStageKernel {
       const auto& n = num_non_padded.value();
       CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1 && n.device().device_type == kDLCUDA);
       sp.num_non_padded = static_cast<const int32_t*>(n.data_ptr());
+    }
+    if (dispatch.has_value()) {
+      const auto& d = dispatch.value();
+      CHECK_HOST(
+          is_type<int64_t>(d.dtype()) && d.ndim() == 1 && d.size(0) == E && d.stride(0) == 1 &&
+          d.device().device_type == kDLCUDA)
+          << "megamoe_route_stage: dispatch must be a contiguous int64 [num_experts] CUDA tensor";
+      sp.dispatch = static_cast<const int64_t*>(d.data_ptr());
+    }
+    CHECK_HOST(load.has_value() == record.has_value()) << "megamoe_route_stage: load and record come together";
+    if (load.has_value()) {
+      const auto& l = load.value();
+      const auto& r = record.value();
+      CHECK_HOST(
+          is_type<int32_t>(l.dtype()) && l.ndim() == 1 && l.size(0) == E && l.stride(0) == 1 &&
+          l.device().device_type == kDLCUDA)
+          << "megamoe_route_stage: load must be a contiguous int32 [num_experts] CUDA tensor";
+      CHECK_HOST(is_type<int32_t>(r.dtype()) && r.numel() == 1 && r.device().device_type == kDLCUDA);
+      sp.load = static_cast<int32_t*>(l.data_ptr());
+      sp.record = static_cast<const int32_t*>(r.data_ptr());
     }
     sp.x_stride = x.stride(0);
     sp.num_tokens = num_tokens;
