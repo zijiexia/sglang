@@ -140,8 +140,40 @@ def _bytes_at(ptr: int, size: int, device: torch.device) -> torch.Tensor:
     return torch.frombuffer(ctypes.string_at(ptr, size), dtype=torch.uint8)
 
 
+def _page_pack_layout(pools, pool_suffixes, storage_suffix: str, split: bool = False):
+    """Pools that share a page's Mooncake object, the object's key suffix,
+    each pool's byte offset inside the page, and the size of the first object
+    when the page is stored as two (0: one object).
+
+    The store allocator rounds every object up to a size bin (a 4-bit mantissa
+    times a power of two), so one object per page wastes less than one per
+    pool. With ``split`` the page is cut at the largest bin that fits, so only
+    the small second object rounds up.
+    """
+    members = [
+        name
+        for name, pool in pools.items()
+        if pool.indices_from_pool == PoolName.KV
+        and name not in pool_suffixes
+        and pool.packed
+    ]
+    if len(members) < 2:
+        return (), "", {}, 0
+    names = "-".join("k" if name == PoolName.KV else str(name) for name in members)
+    offsets, offset = {}, 0
+    for name in members:
+        offsets[name] = offset
+        offset += sum(size for group in pools[name].buffer_meta for _, _, size in group)
+    shift = max(0, offset.bit_length() - 4)
+    head = (offset >> shift) << shift
+    if not split or head == offset:
+        return tuple(members), f"_{storage_suffix}_pack1_{names}", offsets, 0
+    return tuple(members), f"_{storage_suffix}_pack1s{head}_{names}", offsets, head
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
     # Without read workers `prefetch()` reads run on the load thread.
+    lookup_thread: threading.Thread | None = None
     read_threads = 1
     read_verify_bytes = 0
     read_faults: dict = {}
@@ -192,6 +224,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # thread. 1 keeps them on the load thread, one after another.
         self.read_threads = max(1, int(extra_config.get("linker_read_threads", 1)))
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
+        # On a lookup, also probe the pages the device already holds, so the
+        # head of a chain never has an older lease than its tail.
+        self.renew_prefix_on_lookup = bool(
+            extra_config.pop("renew_prefix_on_lookup", False)
+        )
+        # Store the pools of a page as one object instead of one per pool.
+        pack_page_objects = bool(extra_config.pop("pack_page_objects", False))
+        # With it: two objects per page, cut where the allocator wastes least.
+        pack_page_split = bool(extra_config.pop("pack_page_split", False))
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -237,6 +278,30 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
         )
+        (
+            self.storage.page_pack_pools,
+            self.storage.page_pack_suffix,
+            self.page_pack_offsets,
+            self.storage.page_pack_head,
+        ) = (
+            _page_pack_layout(
+                self.pools,
+                self.storage.pool_suffixes,
+                storage_suffix,
+                split=pack_page_split,
+            )
+            if pack_page_objects
+            else ((), "", {}, 0)
+        )
+        if pack_page_objects:
+            logger.info(
+                "Mooncake direct linker page packing: pools=%s suffix=%s "
+                "offsets=%s first_object_bytes=%d",
+                list(self.storage.page_pack_pools),
+                self.storage.page_pack_suffix,
+                self.page_pack_offsets,
+                self.storage.page_pack_head,
+            )
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
@@ -284,7 +349,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tuple[list[PoolTransfer], int, list[object], str | None] | None
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
-        self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.stats = {"lookup": 0, "load": 0, "offload": 0, "renew": 0}
         # Debug: make whole-prefix reads fail on purpose, see `_fault`.
         self.read_faults = json.loads(envs.SGLANG_LINKER_READ_FAULTS.get() or "{}")
         self._fault_rng = random.Random(tp_rank)
@@ -381,6 +446,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.lookup_queue.put((future, rid, list(transfers)))
         return future
 
+    def renew(self, transfers: list[PoolTransfer]) -> None:
+        expanded = self.pool_group.resolve_transfers(transfers)
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        if not expanded or kv is None or not kv.keys:
+            return
+        self.storage.batch_exists_v2(list(kv.keys), expanded)
+        self.stats["renew"] += 1
+
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;
         # insert then removes pages already resident in L1. Loading is therefore
@@ -435,7 +508,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             time.sleep(float(self.read_faults.get("delay_s", 5.0)))
         if self._fault("fail"):
             return False
+        packed_pools = getattr(self.storage, "page_pack_pools", ())
+        packed = [t for t in transfers if t.name in packed_pools]
+        # Require every byte of every page object, including short reads.
+        if packed and not all(self.storage._page_pack_io(packed, False, None)):
+            return False
+        if packed and self.read_verify_bytes:
+            # The page objects again, with the addresses the read above used.
+            page_keys = list(packed[0].keys)
+            keys, _ = self.storage._get_hybrid_page_component_keys(page_keys, packed[0])
+            ptrs, sizes = self.storage.page_pack_meta(
+                packed, list(range(len(page_keys)))
+            )
+            if not self._verify_read(
+                packed[0].name, self.storage._tag_keys(keys), ptrs, sizes
+            ):
+                return False
         for transfer in transfers:
+            if transfer.name in packed_pools:
+                continue
             keys, multiplier = self.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
             )
@@ -675,7 +766,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if ready_event is not None:
                 ready_event.synchronize()
             # Track every submitted key: a failed batch can still open some sessions.
-            session_keys = [key for keys, _ in batches.values() for key in keys]
+            # Page-packed pools name the same object; open its session once.
+            session_keys = list(
+                dict.fromkeys(key for keys, _ in batches.values() for key in keys)
+            )
             if session_keys:
                 result = self.storage.store.batch_get_session_start(session_keys)
                 if list(result) != [0] * len(session_keys):
@@ -704,8 +798,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 futures.append(group_futures)
                 for name, (keys, locations) in batches.items():
                     meta = self._group_range_meta(name, locations, group)
-                    if meta is not None:
-                        group_futures.extend(self._submit_range_gets(name, keys, *meta))
+                    if meta is None:
+                        continue
+                    if name in self.page_pack_part_pools():
+                        meta = self._part_ranges(keys, *meta)
+                    else:
+                        meta = (keys, *meta)
+                    group_futures.extend(self._submit_range_gets(name, *meta))
             for group, group_futures in zip(groups, futures):
                 for future in group_futures:
                     future.result()
@@ -742,7 +841,42 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             for merged_rows, rows in zip(merged, meta):
                 for merged_row, row in zip(merged_rows, rows):
                     merged_row.extend(row)
+        base = getattr(self, "page_pack_offsets", {}).get(name, 0)
+        if merged is not None and base:
+            # A packed pool's bytes start after the pools packed before it.
+            ptrs, sizes, offsets = merged
+            merged = (ptrs, sizes, [[base + o for o in row] for row in offsets])
         return merged
+
+    def page_pack_part_pools(self):
+        """The packed pools when their page is stored as two objects."""
+        storage = self.storage
+        if getattr(storage, "page_pack_head", 0):
+            return storage.page_pack_pools
+        return ()
+
+    def _part_ranges(self, keys, ptrs, sizes, offsets):
+        """Route each page's ranges to the object that holds them, cutting a
+        range that crosses the boundary. ``keys`` holds two keys per page."""
+        head = self.storage.page_pack_head
+        result = ([], [], [], [])
+        for page, row in enumerate(zip(ptrs, sizes, offsets)):
+            parts = ([], [], []), ([], [], [])
+            for ptr, size, offset in zip(*row):
+                first = min(size, max(0, head - offset))
+                if first:
+                    for column, value in zip(parts[0], (ptr, first, offset)):
+                        column.append(value)
+                if size > first:
+                    rest = (ptr + first, size - first, offset + first - head)
+                    for column, value in zip(parts[1], rest):
+                        column.append(value)
+            for part, columns in enumerate(parts):
+                if columns[0]:
+                    result[0].append(keys[2 * page + part])
+                    for out, column in zip(result[1:], columns):
+                        out.append(column)
+        return result
 
     def _submit_range_gets(
         self, name: PoolName, keys: list[str], ptrs, sizes, offsets
@@ -868,7 +1002,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def reset(self) -> None:
         self.pending_loads.clear()
         # Both load modes must stop writing before any destination is recycled.
-        self.lookup_queue.join()
+        if self.lookup_thread is not None:
+            self.lookup_queue.join()
         self.load_queue.join()
         if self.read_workers:
             self.read_queue.join()

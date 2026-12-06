@@ -1043,6 +1043,9 @@ class Envs:
     # A pass below this many new tokens is counted as underfilled, by reason.
     SGLANG_LINKER_OWNED_FULL_PASS_TOKENS = EnvInt(8000)
     SGLANG_LINKER_OWNED_LOG_INTERVAL_S = EnvFloat(10.0)
+    # Share of the full-attention KV pool that published external-linker
+    # prefetches may keep locked until their request is admitted. 0 disables.
+    SGLANG_LINKER_PREFETCH_HOLD_RATIO = EnvFloat(0.0)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")
