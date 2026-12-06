@@ -7,9 +7,12 @@ are; its admission loop is mirrored by `_admission_pass`.
 """
 
 import ctypes
+import random
 import threading
+import time
 from array import array
 from concurrent.futures import Future
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -991,6 +994,142 @@ class TestMooncakeOwnedRead(CustomTestCase):
         assert buffers[1][4:6].tolist() == [[2, 2], [2, 2]]
         linker.load_mode = "layer_wise"
         assert helper._prefetch(self, linker) is None
+
+
+class TestMooncakeParallelReads(CustomTestCase):
+    """`linker_read_threads` above 1: whole-prefix reads of different requests
+    run at once, each into its own slots."""
+
+    PAGES = ((0, 1), (2, 3), (4, 5), (6, 7))
+
+    def _linker(self, read, workers):
+        helper = linker_tests.TestMooncakePrefetch
+        linker, buffers = helper._linker(self, read)
+        linker.load_mode = "owned"
+        linker.read_threads = workers
+        linker.read_queue = Queue()
+        linker.read_workers = [
+            threading.Thread(target=linker.load_thread_func, args=(linker.read_queue,))
+            for _ in range(workers)
+        ]
+        for worker in linker.read_workers:
+            worker.start()
+
+        def stop():
+            for _ in linker.read_workers:
+                linker.read_queue.put(None)
+            for worker in linker.read_workers:
+                worker.join(5)
+                assert not worker.is_alive()
+
+        self.addCleanup(stop)
+        return linker, buffers
+
+    def _read(self, linker, key, indices):
+        transfer = linker_tests.PoolTransfer(
+            name=PoolName.KV, keys=[key], device_indices=torch.tensor(indices)
+        )
+        ready = linker_tests.TransferReady([SimpleNamespace(synchronize=lambda: None)])
+        with patch.object(linker, "record_transfer_ready", return_value=ready):
+            return linker.prefetch([transfer])
+
+    @staticmethod
+    def _byte(key, layer):
+        return (sum(key.encode()) * 7 + layer * 13) % 251 + 1
+
+    def test_parallel_reads_land_the_bytes_serial_reads_land(self):
+        state = threading.Lock()
+        running, peak, threads = [0], [0], set()
+
+        def read(keys, pointers, sizes):
+            with state:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+                threads.add(threading.current_thread())
+            for layer, (pointer, size) in enumerate(zip(pointers[0], sizes[0])):
+                time.sleep(random.random() * 0.002)
+                ctypes.memset(pointer, self._byte(keys[0], layer), size)
+            with state:
+                running[0] -= 1
+            return [sum(sizes[0])]
+
+        random.seed(0)
+        serial, serial_buffers = linker_tests.TestMooncakePrefetch._linker(self, read)
+        serial.load_mode = "owned"
+        linker, buffers = self._linker(read, workers=4)
+        for round_index in range(40):
+            order = list(enumerate(self.PAGES))
+            random.shuffle(order)
+            keys = {page: f"r{round_index}p{page}" for page, _ in order}
+            for buffer in (*buffers, *serial_buffers):
+                buffer.zero_()
+            futures = [
+                self._read(linker, keys[page], indices) for page, indices in order
+            ]
+            assert all(future.result(timeout=5) for future in futures)
+            for page, indices in order:
+                assert self._read(serial, keys[page], indices).result(timeout=5)
+            for layer in range(2):
+                assert torch.equal(buffers[layer], serial_buffers[layer])
+                assert bool(torch.all(buffers[layer] != 0))
+        assert peak[0] >= 2
+        assert threads & set(linker.read_workers)
+        assert linker.load_thread not in threads - {serial.load_thread}
+
+    def test_reset_waits_for_every_running_read(self):
+        started, release = threading.Semaphore(0), threading.Event()
+
+        def read(keys, pointers, sizes):
+            started.release()
+            assert release.wait(5)
+            for pointer, size in zip(pointers[0], sizes[0]):
+                ctypes.memset(pointer, 9, size)
+            return [sum(sizes[0])]
+
+        linker, buffers = self._linker(read, workers=2)
+        self.addCleanup(release.set)
+        futures = [self._read(linker, f"k{i}", self.PAGES[i]) for i in range(2)]
+        assert started.acquire(timeout=5) and started.acquire(timeout=5)
+        done = threading.Event()
+        resetter = threading.Thread(target=lambda: (linker.reset(), done.set()))
+        resetter.start()
+        assert not done.wait(0.2)
+        assert not any(torch.any(buffer) for buffer in buffers)
+        release.set()
+        assert done.wait(5)
+        resetter.join(5)
+        assert all(future.result(timeout=5) for future in futures)
+        assert bool(torch.all(buffers[1][:4] == 9))
+
+    def test_read_cancelled_while_queued_never_starts(self):
+        started, release = threading.Event(), threading.Event()
+        seen = []
+
+        def read(keys, pointers, sizes):
+            seen.append(keys[0])
+            started.set()
+            assert release.wait(5)
+            return [sum(sizes[0])]
+
+        linker, buffers = self._linker(read, workers=1)
+        self.addCleanup(release.set)
+        first = self._read(linker, "first", self.PAGES[0])
+        assert started.wait(5)
+        second = self._read(linker, "second", self.PAGES[1])
+        assert second.cancel()
+        release.set()
+        assert first.result(timeout=5)
+        linker.reset()
+        assert len(seen) == 1 and "first" in seen[0]
+        assert not torch.any(buffers[0][2:4])
+
+    def test_dead_reader_refuses_new_reads(self):
+        linker, _ = self._linker(lambda *args: [0], workers=2)
+        linker.read_queue.put(None)
+        deadline = time.time() + 5
+        while all(w.is_alive() for w in linker.read_workers) and time.time() < deadline:
+            time.sleep(0.01)
+        assert self._read(linker, "k", self.PAGES[0]) is None
 
 
 if __name__ == "__main__":

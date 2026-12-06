@@ -128,7 +128,9 @@ class OwnedLoads:
         # rids whose loaded slots joined a batch; released after its forward.
         self.committed_rids: list[str] = []
 
-        self.max_loading = max(0, envs.SGLANG_LINKER_OWNED_MAX_LOADING.get())
+        self.max_loading = envs.SGLANG_LINKER_OWNED_MAX_LOADING.get()
+        if self.max_loading < 0:
+            self.max_loading = getattr(wrapper.cache_linker, "read_threads", 1) + 1
         self.scan = max(1, envs.SGLANG_LINKER_OWNED_SCAN.get())
         self.max_lookups = max(1, envs.SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS.get())
         self.gate_wait_s = envs.SGLANG_LINKER_OWNED_GATE_WAIT_S.get()

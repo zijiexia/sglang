@@ -1018,8 +1018,9 @@ class Envs:
     # slots, each issued once the pool has room for the read. 0 disables.
     SGLANG_LINKER_PREFETCH_REJECTED_RETRIES = EnvInt(2)
     # External-linker load_mode "owned" (request-owned read-back, proof of
-    # concept). Reads issued but not landed at once per rank; 0 lifts the cap.
-    SGLANG_LINKER_OWNED_MAX_LOADING = EnvInt(2)
+    # concept). Reads issued but not landed at once per rank; 0 lifts the cap,
+    # -1 is one more than the linker's read threads (one queued behind them).
+    SGLANG_LINKER_OWNED_MAX_LOADING = EnvInt(-1)
     # Requests a pass may refuse (load gate, then prefill admission) before it
     # stops looking further down the queue.
     SGLANG_LINKER_OWNED_SCAN = EnvInt(16)
