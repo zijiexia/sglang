@@ -118,6 +118,11 @@ def _threads_per_row(x=None) -> int:
     return width
 
 
+def _fast_sum(width: int) -> bool:
+    """SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM, for the one-row-per-CTA geometry."""
+    return bool(width) and envs.SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM.get()
+
+
 def dep_applies() -> bool:
     """Attention DP + MegaMoE all-to-all with the DEP flag set."""
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -213,6 +218,7 @@ class DepInputNorm(GemmaRMSNorm):
                                 width,
                                 True,
                                 add_shared,
+                                _fast_sum(width),
                             )
                 except Exception as e:  # noqa: BLE001 - any build failure declines
                     why = f"kernel build failed: {e!r}"
@@ -279,6 +285,7 @@ class DepInputNorm(GemmaRMSNorm):
             early_release=_early_release(),
             threads_per_row=_threads_per_row(x),
             shared=shared,
+            fast_sum=_fast_sum(_threads_per_row(x)),
         )
         if compare:
             normed, stock_residual = before
@@ -314,7 +321,14 @@ class DepWideNorm(GemmaRMSNorm):
             else:
                 try:
                     kernel.precompile(
-                        x.shape[-1], 1.0, x.device, False, _threads_per_row(), False
+                        x.shape[-1],
+                        1.0,
+                        x.device,
+                        False,
+                        _threads_per_row(),
+                        False,
+                        False,
+                        _fast_sum(_threads_per_row()),
                     )
                 except Exception as e:  # noqa: BLE001 - any build failure declines
                     why = f"kernel build failed: {e!r}"
@@ -352,6 +366,7 @@ class DepWideNorm(GemmaRMSNorm):
             self.variance_epsilon,
             weight_bias=1.0,
             threads_per_row=_threads_per_row(),
+            fast_sum=_fast_sum(_threads_per_row()),
         )
         if compare:
             _log_wide_compare(x, residual, *super().forward(*before))

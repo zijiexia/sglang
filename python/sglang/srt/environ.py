@@ -2679,6 +2679,11 @@ class Envs:
     # output and the residual in one launch (no separate routed + shared add), at
     # 1-384 rows. Same bytes. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
     SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED = EnvBool(False)
+    # The one-row-per-CTA DEP norms (SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW) sum
+    # the squares in their own thread order instead of reproducing FlashInfer's.
+    # Same formats and f32 arithmetic, but NOT the bytes of the stock norm (the
+    # sum's rounding differs); a little faster. Validate outputs before use.
+    SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

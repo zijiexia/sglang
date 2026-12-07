@@ -127,8 +127,12 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         threads_per_row: int = 0,
         mxfp8: bool = True,
         add_shared: bool = False,
+        fast_sum: bool = False,
     ):
         super().__init__(dtype, H, weight_bias, sm_version=sm_version)
+        # Reduce the squares in the wide row's own order (no shared-memory
+        # round trip): not the bytes of FlashInfer's kernel.
+        self.fast_sum = fast_sum
         self.early_release = early_release
         self.mxfp8 = mxfp8
         # A second addend: x is bf16(x + shared) before the residual add.
@@ -170,7 +174,8 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         # x and residual tiles, the reduction buffer, and the f32 sum of a row.
         tile = self.rows_per_block * self.cols_per_tile * 2
         tiles = 3 if self.add_shared else 2
-        return tiles * tile + self.num_threads // 32 * 4 + (self.H * 4 + 16) * self.wide
+        ordered = self.wide and not self.fast_sum
+        return tiles * tile + self.num_threads // 32 * 4 + (self.H * 4 + 16) * ordered
 
     @cute.jit
     def __call__(
@@ -248,7 +253,7 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
             cute.make_layout((rows_per_block, warps_per_row)),
             byte_alignment=4,
         )
-        if cutlass.const_expr(self.wide):
+        if cutlass.const_expr(self.wide and not self.fast_sum):
             sH = smem.allocate_tensor(
                 Float32, cute.make_layout((H,)), byte_alignment=16
             )
@@ -326,7 +331,7 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         if row_in_bounds:
             cute.copy(copy_sync, tRrO, tRgO, pred=tXpX)
 
-        if cutlass.const_expr(self.wide):
+        if cutlass.const_expr(self.wide and not self.fast_sum):
             sum_sq = self._row_sum_sq(h, sH, reduction_buffer, tXrX.shape)
         else:
             sum_sq = row_reduce_sum_multirow(
@@ -464,6 +469,7 @@ def _compiled(
     threads_per_row: int = 0,
     mxfp8: bool = True,
     add_shared: bool = False,
+    fast_sum: bool = False,
 ):
     dtype = cutlass.BFloat16
     kernel = AddRMSNormMxfp8Kernel(
@@ -475,6 +481,7 @@ def _compiled(
         threads_per_row,
         mxfp8,
         add_shared,
+        fast_sum,
     )
     rows = cute.sym_int(64)
     # Rows are 2 * H bytes, a multiple of 128: any whole-row view keeps it.
@@ -531,6 +538,7 @@ def precompile(
     threads_per_row: int = 0,
     mxfp8: bool = True,
     add_shared: bool = False,
+    fast_sum: bool = False,
 ) -> None:
     """Build the kernel ahead of the first batch; raises when it cannot be.
     ``threads_per_row`` 0 is FlashInfer's own geometry."""
@@ -543,6 +551,7 @@ def precompile(
         threads_per_row,
         mxfp8,
         add_shared,
+        fast_sum,
     )
 
 
@@ -555,6 +564,7 @@ def add_rmsnorm_mxfp8(
     early_release: bool = False,
     threads_per_row: int = 0,
     shared: torch.Tensor | None = None,
+    fast_sum: bool = False,
 ):
     """``residual += x`` in place; returns the norm of the sum times
     ``weight + weight_bias`` as (E4M3 ``[rows, hidden]``, swizzled UE8M0
@@ -579,6 +589,7 @@ def add_rmsnorm_mxfp8(
         threads_per_row,
         True,
         shared is not None,
+        fast_sum,
     )
     kernel(
         x,
@@ -600,10 +611,13 @@ def add_rmsnorm(
     eps: float,
     weight_bias: float = 0.0,
     threads_per_row: int = 0,
+    shared: torch.Tensor | None = None,
+    fast_sum: bool = False,
 ) -> None:
     """``residual += x`` in place, then ``x`` becomes the norm of the sum times
     ``weight + weight_bias``: ``fused_add_rmsnorm`` with a chosen row width.
-    Waits (PDL) for the previous launch and releases the next one at its end."""
+    Waits (PDL) for the previous launch and releases the next one at its end.
+    With ``shared`` (read only) ``x`` stands for ``bf16(x + shared)``."""
     kernel = _compiled(
         x.shape[1],
         weight_bias,
@@ -612,7 +626,18 @@ def add_rmsnorm(
         False,
         threads_per_row,
         False,
+        shared is not None,
+        fast_sum,
     )
     # No MXFP8 outputs: the two byte tensors are placeholders.
     unused = residual.view(torch.uint8)
-    kernel(x, x, residual, weight, unused, unused.view(-1), x.shape[0], eps)
+    kernel(
+        x,
+        x if shared is None else shared,
+        residual,
+        weight,
+        unused,
+        unused.view(-1),
+        x.shape[0],
+        eps,
+    )
