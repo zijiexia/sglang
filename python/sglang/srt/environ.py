@@ -2634,7 +2634,7 @@ class Envs:
     SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE = EnvBool(False)
     # The same under attention DP with the MegaMoE all-to-all (DEP), where a rank's
     # MoE output is complete and no boundary kernel runs: the input norm's residual
-    # add + Gemma RMSNorm writes MXFP8 itself. Decode and target-verify, 1-128 rows.
+    # add + Gemma RMSNorm writes MXFP8 itself. Decode and target-verify, 1-384 rows.
     # SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE covers it too.
     SGLANG_MINIMAX_M3_DEP_NORM_MXFP8 = EnvBool(False)
     # That kernel releases its PDL dependent (the QKV + index GEMM, which waits before
@@ -2645,7 +2645,7 @@ class Envs:
     # the MXFP8-writing input norm and for the layers' other residual add + norms at
     # 1-128 rows. Same bytes either way. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
     SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW = EnvInt(0)
-    # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
+    # MiniMax-M3 decode at 1-384 rows: the Q / K / index-Q / index-K head norms and
     # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
     # The combined kernel triggers the next launch when it starts, not after its
@@ -2677,7 +2677,7 @@ class Envs:
     SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT = EnvBool(False)
     # The MXFP8-writing input norm adds the MegaMoE output, the shared expert's
     # output and the residual in one launch (no separate routed + shared add), at
-    # 1-128 rows. Same bytes. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
+    # 1-384 rows. Same bytes. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
     SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
