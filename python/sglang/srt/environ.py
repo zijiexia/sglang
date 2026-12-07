@@ -1570,6 +1570,8 @@ class Envs:
     SGLANG_EPLB_FITTED_ASYNC_MOVE = EnvBool(False)
     # Record and log balancedness but never move an expert.
     SGLANG_EPLB_FITTED_FREEZE = EnvBool(False)
+    # Stop moving after this many rebalances (0: no limit); recording goes on.
+    SGLANG_EPLB_FITTED_MAX_REBALANCES = EnvInt(0)
     # A communicator of its own for the counts and the weight transfers, set up
     # (with every peer pair) at start-up.
     SGLANG_EPLB_FITTED_OWN_GROUP = EnvBool(True)

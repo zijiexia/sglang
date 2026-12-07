@@ -457,6 +457,7 @@ class FittedPlacementManager:
         self._min_pairs = envs.SGLANG_EPLB_FITTED_MIN_PAIRS.get()
         self._async_move = envs.SGLANG_EPLB_FITTED_ASYNC_MOVE.get()
         self._freeze = envs.SGLANG_EPLB_FITTED_FREEZE.get()
+        self._max_rebalances = envs.SGLANG_EPLB_FITTED_MAX_REBALANCES.get()
         self._fit_layers_per_step = max(1, envs.SGLANG_EPLB_FITTED_FIT_LAYERS.get())
         self._schedule = WindowSchedule(
             interval=moe.eplb_rebalance_num_iterations,
@@ -640,6 +641,8 @@ class FittedPlacementManager:
             skip = f"disabled: {self._disabled_reason}"
         elif self._freeze:
             skip = "frozen (SGLANG_EPLB_FITTED_FREEZE)"
+        elif 0 < self._max_rebalances <= self.num_rebalances:
+            skip = f"{self.num_rebalances} rebalances done, the limit"
         elif not active:
             skip = "no routed traffic in the window"
         elif decode_fraction < self._min_decode_fraction:

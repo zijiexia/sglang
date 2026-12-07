@@ -339,6 +339,7 @@ class TestManagerAcrossRanks(CustomTestCase):
             _min_pairs=1,
             _async_move=True,
             _freeze=False,
+            _max_rebalances=0,
             _fit_layers_per_step=1,
             _schedule=fp.WindowSchedule(interval=20, window=5),
             counts=torch.zeros((self.LAYERS, E), dtype=torch.int32),
@@ -536,6 +537,22 @@ class TestManagerAcrossRanks(CustomTestCase):
         managers, recorded, _ = self._run(kinds, 30, self._hot_load())
         self.assertEqual(recorded, [5, 5, 0, 0])
         self.assertEqual([m.num_rebalances for m in managers], [1] * EP)
+
+    def test_rebalance_limit(self):
+        # The traffic changes after the first fit; with a limit of one the
+        # placement of the first fit stays.
+        first, _, _ = self._run(["decode"] * EP, 30, self._hot_load())
+        load = self._hot_load()
+        managers, _, _ = self._run(
+            ["decode"] * EP, 66, load, _max_rebalances=1, _min_total_gain=0.0
+        )
+        self.assertEqual([m.num_rebalances for m in managers], [1] * EP)
+        self.assertTrue(
+            torch.equal(
+                managers[0]._metadata.physical_to_logical_map,
+                first[0]._metadata.physical_to_logical_map,
+            )
+        )
 
     def test_freeze_records_but_never_moves(self):
         managers, recorded, _ = self._run(
