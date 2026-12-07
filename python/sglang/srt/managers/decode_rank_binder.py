@@ -82,7 +82,8 @@ class DecodeRankBinder:
         parked_ttl: float = PARKED_TTL_S,
     ):
         self.num_ranks = num_ranks
-        self.stay_slack = max(0, stay_slack)
+        # Negative: test mode, every request moves (see `choose`).
+        self.stay_slack = stay_slack
         self.pin_cap = max(1, pin_cap)
         self.inflight_ttl = inflight_ttl
         self.parked_ttl = parked_ttl
@@ -172,7 +173,12 @@ class DecodeRankBinder:
             active.append(home)
         loads = {r: self.load(r) for r in active}
         least = min(loads.values())
-        if pinned:
+        force_move = self.stay_slack < 0
+        if force_move:
+            # Test mode: exercise the hand-over on every request, also at
+            # concurrency 1 where the rule would never move one.
+            pass
+        elif pinned:
             if loads[home] < self.pin_cap or least >= loads[home]:
                 return home
         elif loads[home] <= least + self.stay_slack:
@@ -187,7 +193,7 @@ class DecodeRankBinder:
             return home
         target = min(candidates, key=lambda r: (loads[r], self.tokens[r], r))
         # Moving must make the request's rank strictly lighter.
-        return target if loads[target] < loads[home] else home
+        return target if force_move or loads[target] < loads[home] else home
 
     def decide(
         self,

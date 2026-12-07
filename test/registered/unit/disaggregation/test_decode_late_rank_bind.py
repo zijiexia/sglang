@@ -81,6 +81,12 @@ class TestRule(CustomTestCase):
         self.assertEqual(slack.choose(0, range(4)), 0)
         self.assertEqual(slack.choose(2, range(4)), 1)
 
+    def test_negative_slack_moves_every_request(self):
+        binder = _binder([0, 5, 3], stay_slack=-1)
+        self.assertEqual(binder.choose(0, range(3)), 2)
+        self.assertEqual(binder.choose(2, range(3)), 0)
+        self.assertEqual(binder.choose(0, [0]), 0)
+
     def test_inactive_ranks_are_not_targets(self):
         binder = _binder([9, 0, 7, 3])
         self.assertEqual(binder.choose(0, [0, 2, 3]), 3)

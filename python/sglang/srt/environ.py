@@ -864,7 +864,8 @@ class Envs:
     # then keeps the request there or re-sends it to another rank.
     SGLANG_DISAGG_DECODE_LATE_RANK_BIND = EnvBool(False)
     # Keep the arrival rank when it holds at most this many requests more than
-    # the least loaded rank.
+    # the least loaded rank. Negative (tests only): every request moves to the
+    # least loaded other rank.
     SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK = EnvInt(0)
     # A request the router pinned to a rank (routed_dp_rank) leaves that rank
     # only when the rank already holds this many requests.
