@@ -31,6 +31,10 @@ class PrefillPlacement(NamedTuple):
 
 
 class TargetHiddenKvInjector:
+    # Set by the worker when the draft KV is a per-request ring
+    # (SGLANG_DSPARK_DRAFT_KV_TAIL_RING).
+    draft_kv_ring = None
+
     def __init__(
         self,
         *,
@@ -53,6 +57,22 @@ class TargetHiddenKvInjector:
         """The ring length when the draft's SWA KV is a per-request ring."""
         return getattr(
             self.draft_model_runner.token_to_kv_pool, "swa_req_ring_size", None
+        )
+
+    def verify_locs(
+        self,
+        plan: IterationIds,
+        *,
+        req_pool_indices: torch.Tensor,
+        positions_2d: torch.Tensor,
+    ) -> torch.Tensor:
+        """Draft pool rows of a verify window, flattened: the request's ring rows
+        when the draft KV is a ring, else the plan's write ids."""
+        if self.draft_kv_ring is None:
+            return self.ids_for(plan)
+        bs, width = positions_2d.shape
+        return self.draft_kv_ring.block_locs(
+            req_pool_indices[:bs], positions_2d.reshape(-1), width
         )
 
     def ids_for(
@@ -103,6 +123,20 @@ class TargetHiddenKvInjector:
                 repeats,
                 output_size=num_tokens,
             )
+        if self.draft_kv_ring is not None:
+            # A ring holds no prefix: the window restarts at this extend's prefix.
+            self.draft_kv_ring.record_floors(
+                batch.reqs,
+                batch.prefix_lens,
+                self.model_runner.req_to_token_pool.req_generation,
+            )
+            cache_loc = self.draft_kv_ring.extend_locs(
+                req_pool_indices=batch.req_pool_indices,
+                positions=positions,
+                extend_lens=ctx_lens,
+                seq_ends=draft_seq_lens + ctx_lens,
+            )
+            return PrefillPlacement(cache_loc, positions, None, None, None)
         # The draft KV goes to the slots the target prefill writes.
         iteration_ids = self.model_runner.runner_ids.own_plan(batch)
         cache_loc = self.ids_for(iteration_ids)
@@ -418,7 +452,11 @@ class TargetHiddenKvInjector:
             return
 
         positions_2d = prefix_lens.unsqueeze(1) + self._block_pos_offsets
-        verify_cache_loc = self.ids_for(iteration_ids)
+        verify_cache_loc = self.verify_locs(
+            iteration_ids,
+            req_pool_indices=batch.req_pool_indices,
+            positions_2d=positions_2d[:bs, :stride],
+        )
         verify_cache_loc_2d = verify_cache_loc.view(bs, stride)
         self.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
@@ -426,5 +464,5 @@ class TargetHiddenKvInjector:
             cache_loc_2d=verify_cache_loc_2d,
             positions=positions_2d.reshape(-1),
             commit_lens=commit_lens,
-            iteration_ids=iteration_ids,
+            iteration_ids=None if self.draft_kv_ring is not None else iteration_ids,
         )

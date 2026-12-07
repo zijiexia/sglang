@@ -1,0 +1,151 @@
+"""A private draft KV pool for a PD decode server running DSpark with an
+all-sliding-window MHA draft (``SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1`` on both
+roles).
+
+The draft reads only the last ``window_left + 1`` positions, so the decode
+server keeps a paged per-request ring (``DFlashDraftKVRing``) instead of one
+draft KV row per target KV slot. Unlike the DFLASH ring, the draft loses no
+context: the prefill server keeps its per-token draft pool (so a prefix hit
+still brings its draft KV back) and sends each request's last window of draft
+rows into the decode ring as a ``DRAFT_RING`` state, in place of the request's
+whole draft KV.
+
+Both sides derive the window from the transferred length alone:
+
+    floor(seq_len) = max(0, seq_len - (window_left + 1))
+    prefill rows   = req_to_token[req, floor:seq_len]      (draft pool slots)
+    decode rows    = ring rows of positions [floor, seq_len)
+
+so no floor travels on the wire; the decode side records it when it builds its
+rows. The first draft step attends ``[seq_len + block - window, seq_len +
+block)``, which the transferred rows cover.
+"""
+
+from typing import Any, Callable, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from sglang.srt.speculative.dflash_draft_ring import (
+    DFLASH_MHA_RING_DRAFT_BACKENDS,
+    DFlashDraftKVRing,
+)
+
+
+def draft_tail_floor(seq_len: int, window_left: int, context_cap: int = 0) -> int:
+    """First position of the draft rows a transfer of ``seq_len`` tokens carries.
+    ``context_cap`` > 0 keeps fewer rows (measurement only)."""
+    keep = window_left + 1
+    if context_cap > 0:
+        keep = min(keep, context_cap)
+    return max(0, seq_len - keep)
+
+
+def draft_kv_tail_ring_unsupported_reason(
+    load_draft_hf_config: Callable[[], Any],
+    *,
+    draft_backend: Optional[str],
+    disaggregation_mode: str,
+    disaggregation_transfer_backend: str,
+    disaggregation_decode_host_receive_threshold: float,
+    enable_unified_memory: bool,
+    attn_tp_size: int,
+    attn_cp_size: int,
+    dcp_size: int,
+    pp_size: int,
+    draft_window_size: Optional[int],
+    is_cuda: bool,
+) -> Optional[str]:
+    """Why the tail ring cannot serve this launch, or None."""
+    if disaggregation_mode not in ("prefill", "decode"):
+        return "it needs PD disaggregation (the ring holds no prefix on its own)"
+    if disaggregation_transfer_backend != "mooncake":
+        return (
+            f"the {disaggregation_transfer_backend} PD transfer backend does not "
+            "send the ring"
+        )
+    if disaggregation_decode_host_receive_threshold < 1:
+        return "decode host KV buffering receives only SWA state"
+    if enable_unified_memory:
+        return "--enable-unified-memory places the draft KV in the target's pool"
+    if not is_cuda:
+        return "the paged ring is read only on CUDA"
+    if draft_backend != "trtllm_mha":
+        return f"draft backend {draft_backend!r} is not trtllm_mha"
+    if attn_tp_size != 1 or attn_cp_size != 1 or dcp_size != 1 or pp_size != 1:
+        return (
+            "it needs attention TP 1 and no context or pipeline parallelism "
+            "(the ring rows are sent unsliced)"
+        )
+    if draft_window_size is not None:
+        return "--speculative-draft-window-size keeps its own compact draft table"
+
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_layer_types,
+        parse_dflash_draft_config,
+    )
+
+    draft_hf_config = load_draft_hf_config()
+    layer_types = get_dflash_layer_types(draft_hf_config)
+    if not layer_types or any(t != "sliding_attention" for t in layer_types):
+        return f"not every draft layer is sliding_attention ({layer_types})"
+    if parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla:
+        return "the draft is MLA"
+    assert draft_backend in DFLASH_MHA_RING_DRAFT_BACKENDS
+    return None
+
+
+class DSparkDraftTailRing(DFlashDraftKVRing):
+    """The decode server's ring. Its floor is set locally from the transferred
+    length; the rows below the floor are never read."""
+
+    sends_floor = False
+
+    def __init__(self, *, context_cap: int = 0, **kwargs):
+        super().__init__(**kwargs)
+        if not self.paged:
+            raise ValueError("The DSpark draft tail ring is a paged (MHA) ring.")
+        self.context_cap = int(context_cap)
+
+    def transfer_rows(self, req_pool_idx: int, seq_len: int) -> np.ndarray:
+        """Ring rows of positions ``[floor, seq_len)`` in position order, and
+        records ``floor`` for the slot. Idempotent."""
+        floor = draft_tail_floor(seq_len, self.window_left, self.context_cap)
+        self.min_pos[req_pool_idx].fill_(floor)
+        rel = np.arange(seq_len - floor, dtype=np.int64)
+        rows = (
+            self.sink_rows + req_pool_idx * self.rows_per_req + rel % self.rows_per_req
+        )
+        return rows.astype(np.int32)
+
+    def floor_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
+        return [], [], []
+
+
+class DSparkDraftTailSender:
+    """The prefill server's side: the per-token draft pool, registered with one
+    item per token row, and a request's last window of rows."""
+
+    paged = True
+    sends_floor = False
+    sends_target_rows = True
+
+    def __init__(self, *, pool, window_left: int, context_cap: int = 0):
+        self.pool = pool
+        self.window_left = int(window_left)
+        self.context_cap = int(context_cap)
+
+    def ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
+        ptrs, lens, item_lens = self.pool.get_contiguous_buf_infos()
+        return ptrs, lens, [n // self.pool.page_size for n in item_lens]
+
+    def floor_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
+        return [], [], []
+
+    def target_rows(
+        self, req_to_token: torch.Tensor, req_pool_idx: int, seq_len: int
+    ) -> torch.Tensor:
+        """Draft pool slots of positions ``[floor, seq_len)``: the draft KV of a
+        token lives at the target's slot id."""
+        floor = draft_tail_floor(seq_len, self.window_left, self.context_cap)
+        return req_to_token[req_pool_idx, floor:seq_len].to(torch.int32)

@@ -321,10 +321,15 @@ _DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
 
 
 def check_deferred_allocation_state_types(state_types) -> None:
+    allowed = _DEFERRED_ALLOCATION_STATE_TYPES
+    if envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+        # The DSpark draft tail ring is addressed by the request row, which a
+        # late reservation takes together with the KV rows; its floor slot is empty.
+        allowed = allowed | {StateType.DRAFT_RING, StateType.REQUEST_ROW}
     unsupported = [
         str(getattr(state, "value", state))
         for state in state_types
-        if state not in _DEFERRED_ALLOCATION_STATE_TYPES
+        if state not in allowed
     ]
     if unsupported:
         raise ValueError(
