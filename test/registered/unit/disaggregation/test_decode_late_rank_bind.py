@@ -57,7 +57,9 @@ def _load(rank, bound=0, applied=0, tokens=0, capacity=0, ts=1.0):
         timestamp=ts,
         num_decode_bound_reqs=bound,
         num_late_bound_reqs=applied,
-        num_total_tokens=tokens,
+        num_used_tokens=tokens,
+        # Prompts still waiting for their prefill must not count against a rank.
+        num_total_tokens=tokens + 10**9,
         max_total_num_tokens=capacity,
     )
 

@@ -144,7 +144,10 @@ class DecodeRankBinder:
                 self.last_timestamp[rank] = load.timestamp
                 self.bound[rank] = load.num_decode_bound_reqs
                 self.applied[rank] = load.num_late_bound_reqs
-                self.tokens[rank] = load.num_total_tokens
+                # KV tokens in use, not num_total_tokens: that one adds the
+                # prompts of requests still waiting for their prefill, which
+                # are not bound to the rank that happens to hold them.
+                self.tokens[rank] = load.num_used_tokens
                 self.capacity[rank] = load.max_total_num_tokens
         for rank in range(self.num_ranks):
             self._settle(rank, now)
