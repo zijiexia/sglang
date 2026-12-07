@@ -396,7 +396,14 @@ class CommonKVManager(BaseKVManager):
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
-        self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
+        # A draft KV ring's entry is counted by its own rows (see
+        # `_record_transfer_indices`), not once per row of every other state.
+        self.state_item_lens_sum = sum(
+            x
+            for st, comp in zip(args.state_types, args.state_item_lens)
+            if st != StateType.DRAFT_RING
+            for x in comp
+        )
         self.is_mla_backend = is_mla_backend
         # Per-sender fan-out of a KV copy onto N decode destinations
         # (MLA under Prefill-CP + Decode-TP, or decode_tp > prefill_tp).
