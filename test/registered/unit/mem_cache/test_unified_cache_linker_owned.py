@@ -1003,6 +1003,148 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert state["draft_tail_loaded_pages"] == 3
         assert state["draft_tail_loaded_draft_pages"] == 1
 
+    def test_waiting_request_asks_the_store_again_and_takes_a_longer_answer(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0
+        )
+        # Nothing in the store when the request arrives: it would compute.
+        backend.lookup = MagicMock(return_value=[])
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        owned = cache.linker.owned
+        request = req.cache_request_handle
+        assert owned.plain[request] == 0 and not backend.prefetch.called
+        # Another rank has written two pages since.
+        backend.lookup = MagicMock(return_value=[1, 2])
+        ops = []
+        reduce = cache._all_reduce_attn_groups
+        cache._all_reduce_attn_groups = lambda value, op: (
+            ops.append(op),
+            reduce(value, op),
+        )[1]
+        self._load_admission(cache, [req])
+        assert torch.distributed.ReduceOp.MAX in ops
+        assert request not in owned.plain
+        load = owned.loads[request]
+        assert (load.start, load.end) == (0, 2 * PAGE)
+        assert owned.counters["relookups"] == 1
+        assert owned.counters["relookup_longer"] == 1
+        assert owned.counters["relookup_gained_tokens"] == 2 * PAGE
+
+    def test_request_waits_while_its_store_answer_keeps_growing(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0,
+            SGLANG_LINKER_OWNED_FOLLOW_MAX_S=1000,
+        )
+        req = self._request("a", BIG)  # 10 pages in the prompt
+        request = req.cache_request_handle
+        owned = None
+        # Another rank is writing the prompt: 0, 2, 5 pages, then it stops.
+        for answer, reading in (
+            ([], False),
+            ([1, 2], False),
+            ([1, 2, 3, 4, 5], False),
+            ([1, 2, 3, 4, 5], True),
+        ):
+            backend.lookup = MagicMock(return_value=answer)
+            if owned is None:
+                self._enqueue(cache, req)
+            self._load_admission(cache, [req])
+            owned = cache.linker.owned
+            assert (request in owned.loads) == reading, answer
+        assert owned.loads[request].end == 5 * PAGE
+        assert owned.counters["follows"] == 1
+        assert request not in owned.following
+
+    def test_following_ends_after_the_limit_and_when_the_prompt_is_covered(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0,
+            SGLANG_LINKER_OWNED_FOLLOW_MAX_S=1000,
+        )
+        owned = cache.linker.owned
+        req = self._request("a", BIG)
+        backend.lookup = MagicMock(return_value=[])
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        backend.lookup = MagicMock(return_value=[1, 2])
+        self._load_admission(cache, [req])
+        request = req.cache_request_handle
+        assert request in owned.following and request not in owned.loads
+        # The wait has lasted longer than the limit: it reads what there is.
+        owned.following[request] -= 2000
+        backend.lookup = MagicMock(return_value=[1, 2, 3])
+        self._load_admission(cache, [req])
+        assert owned.counters["follows_timed_out"] == 1
+        # The longer answer of this pass starts a new wait, so it reads next
+        # time the answer stands still.
+        self._load_admission(cache, [req])
+        assert owned.loads[request].end == 3 * PAGE
+        # A longer answer that covers the whole prompt is read at once.
+        full = self._request("b", SMALL, start=500)
+        backend.lookup = MagicMock(return_value=[])
+        self._enqueue(cache, full)
+        self._load_admission(cache, [full])
+        backend.lookup = MagicMock(return_value=[1, 2, 3])
+        self._load_admission(cache, [full])
+        assert owned.loads[full.cache_request_handle].end == 3 * PAGE
+
+    def test_waiting_request_keeps_its_answer_until_it_is_old(self):
+        for after, calls in ((1000.0, 1), (-1.0, 1), (0.0, 3)):
+            with self.subTest(after=after):
+                cache, backend, allocator = self._fixture(
+                    SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=after
+                )
+                backend.lookup = MagicMock(return_value=[])
+                req = self._request("a")
+                self._enqueue(cache, req)
+                for _ in range(3):
+                    self._load_admission(cache, [req])
+                assert backend.lookup.call_count == calls
+                assert cache.linker.owned.plain[req.cache_request_handle] == 0
+
+    def test_a_request_with_a_read_under_way_is_not_asked_about_again(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0
+        )
+        req = self._request("a")
+        self._enqueue(cache, req)
+        for _ in range(3):
+            self._load_admission(cache, [req])
+        assert backend.lookup.call_count == 1
+        assert backend.prefetch.call_count == 1
+
+    def test_lookup_log_names_the_request_and_sampled_pages(self):
+        # Sample 1 in 1: every page hash is in the line.
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE=1
+        )
+        # The store has the first two of the three pages asked for.
+        backend.lookup = MagicMock(return_value=[1, 2])
+        req = self._request("a")
+        hit = self._request("h", 5, start=400)
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        self._enqueue(cache, req, hit)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.owned_load", "INFO"
+        ) as logs:
+            self._load_admission(cache, [req, hit])
+        lookup = next(m for m in logs.output if "Linker owned lookup: rid=a " in m)
+        self.assertIn("how=sync prompt=7 device=0 asked=3 hit=2 rank_hit=2", lookup)
+        hashes = cache.linker.owned.lookups[req.cache_request_handle].hashes
+        self.assertIn(f"sampled_hit=0:{hashes[0]},1:{hashes[1]}", lookup)
+        self.assertRegex(lookup, r"first_missing=[0-9a-f]{64} ")
+        self.assertRegex(lookup, r"sampled_missing=2:[0-9a-f]{64}$")
+        plain = next(m for m in logs.output if "Linker owned plain: rid=h " in m)
+        self.assertIn("prompt=5 device=4 reason=device_hit", plain)
+
+    def test_lookup_log_is_off_by_default(self):
+        cache, backend, allocator = self._fixture()
+        req = self._request("a")
+        self._enqueue(cache, req)
+        with self.assertNoLogs("sglang.srt.mem_cache.unified_cache.owned_load", "INFO"):
+            self._load_admission(cache, [req])
+
     def test_draft_tail_is_off_without_the_switch(self):
         cache, backend, allocator = self._fixture()
         req = self._request("a")
