@@ -847,6 +847,10 @@ class PortArgs:
     # empty when IPC mode derives the address from instance_id).
     load_collector_ipc_name: str = ""
 
+    # zmq address the DP controller binds for late decode-rank bind queries from
+    # the DP ranks (SGLANG_DISAGG_DECODE_LATE_RANK_BIND); empty when unused.
+    dp_rank_bind_ipc_name: str = ""
+
     # Stable token shared by all processes in one server instance, used to
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
@@ -901,6 +905,11 @@ class PortArgs:
                 metrics_ipc_name=f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}",
                 tokenizer_worker_ipc_name=tokenizer_worker_ipc_name,
                 decoupled_spec_ipc_config=decoupled_spec_ipc_config,
+                dp_rank_bind_ipc_name=(
+                    f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+                    if envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND.get()
+                    else ""
+                ),
                 instance_id=instance_id,
             )
         else:
@@ -932,7 +941,8 @@ class PortArgs:
                 port_base = dist_init_port + 1
 
             detokenizer_port = port_base + 1
-            # port_base + 2 is unused; the slot stays so the ports below keep their offsets.
+            # port_base + 2: late decode-rank bind queries, DP ranks -> DP controller.
+            dp_rank_bind_port = port_base + 2
             metrics_port = port_base + 3
             load_collector_port = port_base + 5
             if dp_rank is None:
@@ -989,6 +999,9 @@ class PortArgs:
                 decoupled_spec_ipc_config=decoupled_spec_ipc_config,
                 load_collector_ipc_name=NetworkAddress(
                     dist_init_host, load_collector_port
+                ).to_tcp(),
+                dp_rank_bind_ipc_name=NetworkAddress(
+                    dist_init_host, dp_rank_bind_port
                 ).to_tcp(),
                 instance_id=instance_id,
             )

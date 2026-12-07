@@ -24,6 +24,7 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
+    DecodeRankBindOutput,
     MMInputsProcessError,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -344,6 +345,8 @@ class SchedulerRequestReceiver:
                     BatchTokenizedGenerateReqInput,
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
+                    # Ordered with the moved request that follows it.
+                    DecodeRankBindOutput,
                 ),
             )
         ]
@@ -358,6 +361,8 @@ class SchedulerRequestReceiver:
                     BatchTokenizedGenerateReqInput,
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
+                    # Ordered with the moved request that follows it.
+                    DecodeRankBindOutput,
                 ),
             )
         ]

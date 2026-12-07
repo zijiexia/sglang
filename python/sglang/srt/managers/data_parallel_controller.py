@@ -37,12 +37,18 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.decode_rank_binder import (
+    DecodeRankBinder,
+    late_rank_bind_enabled,
+)
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
+    DecodeRankBindOutput,
+    DecodeRankBindReq,
     ElasticScaleUpdateReq,
     ProfileReq,
     TokenizedEmbeddingReqInput,
@@ -159,6 +165,10 @@ class DPBudget:
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
+    # Late decode-rank binding; set in __init__ when enabled.
+    rank_binder: DecodeRankBinder | None = None
+    recv_rank_bind: zmq.Socket | None = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -228,6 +238,26 @@ class DataParallelController:
             caller="DataParallelController",
         )
         self._last_refresh_time = 0.0
+
+        # Late decode-rank binding: the ranks ask this controller which rank
+        # decodes a request once its prefill is complete.
+        self._last_bind_refresh_time = 0.0
+        self._last_bind_log_time = time.perf_counter()
+        if get_parallel().node_rank == 0 and late_rank_bind_enabled():
+            self.rank_binder = DecodeRankBinder(
+                get_parallel().num_dp_ranks,
+                stay_slack=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK.get(),
+                pin_cap=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP.get(),
+            )
+            self.recv_rank_bind = get_zmq_socket(
+                self.context, zmq.PULL, port_args.dp_rank_bind_ipc_name, True
+            )
+            logger.info(
+                "Late decode-rank binding is on: ranks are chosen at prefill "
+                "completion (stay_slack=%d, pin_cap=%d).",
+                self.rank_binder.stay_slack,
+                self.rank_binder.pin_cap,
+            )
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
         self.env_lock = threading.Lock()
@@ -399,7 +429,7 @@ class DataParallelController:
                 (ProfileReq, self.send_to_all_workers),
                 # A scheduler ignores an abort for a rid it has not received yet,
                 # so every DP rank gets the abort on the socket its requests use.
-                (AbortReq, self.send_to_all_workers),
+                (AbortReq, self.dispatch_abort),
                 (ActiveRanksOutput, self.update_active_ranks),
                 (
                     ElasticScaleUpdateReq,
@@ -411,6 +441,60 @@ class DataParallelController:
         )
         self._request_dispatcher.add_fallback_fn(self.send_control_message)
 
+    def dispatch_abort(self, req: AbortReq):
+        if self.rank_binder is not None:
+            self.rank_binder.drop(req.rid, abort_all=req.abort_all)
+        self.send_to_all_workers(req)
+
+    def _send_to_rank(self, rank: int, req: Req) -> None:
+        """Send a work request to one rank, parking a copy for a late bind."""
+        if (
+            self.rank_binder is not None
+            and getattr(req, "bootstrap_room", None) is not None
+            and getattr(req, "rid", None)
+            and not is_health_check_generate_req(req)
+        ):
+            self.rank_binder.park(req, rank)
+        sock_send(self.workers[rank], req)
+
+    def _refresh_rank_binder(self) -> None:
+        now = time.perf_counter()
+        if now - self._last_bind_refresh_time < 0.002:
+            return
+        self._last_bind_refresh_time = now
+        self.rank_binder.update(self.load_snapshot_reader.read_all())
+
+    def handle_rank_bind(self, query: DecodeRankBindReq) -> None:
+        binder = self.rank_binder
+        home = query.home_rank
+        self._refresh_rank_binder()
+        target, req = binder.decide(query.rid, home, self._active_workers)
+        sock_send(
+            self.workers[home],
+            DecodeRankBindOutput(rid=query.rid, target_rank=target),
+        )
+        if req is not None:
+            if query.prefill_dp_rank is not None:
+                req.disagg_prefill_dp_rank = query.prefill_dp_rank
+            sock_send(
+                self.workers[target],
+                DecodeRankBindOutput(rid=query.rid, target_rank=target, moved_in=True),
+            )
+            req.time_stats = wrap_as_pickle(req.time_stats)
+            sock_send(self.workers[target], req)
+        now = time.perf_counter()
+        if now - self._last_bind_log_time >= 10.0:
+            self._last_bind_log_time = now
+            logger.info(
+                "Late decode-rank binding: stay=%d moved=%d unknown=%d parked=%d "
+                "load=%s",
+                binder.num_stay,
+                binder.num_moved,
+                binder.num_unknown,
+                len(binder.parked),
+                [binder.load(r) for r in range(binder.num_ranks)],
+            )
+
     def launch_dp_schedulers(self, server_args, port_args):
         base_gpu_id = 0
 
@@ -421,6 +505,7 @@ class DataParallelController:
             tmp_port_args = PortArgs.init_new(server_args)
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
             tmp_port_args.detokenizer_ipc_name = port_args.detokenizer_ipc_name
+            tmp_port_args.dp_rank_bind_ipc_name = port_args.dp_rank_bind_ipc_name
             tmp_port_args.instance_id = port_args.instance_id
 
             # This port is checked free in PortArgs.init_new.
@@ -870,7 +955,7 @@ class DataParallelController:
             ):
                 raise ValueError(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
+            self._send_to_rank(rank, req)
             return True
         return False
 
@@ -885,7 +970,7 @@ class DataParallelController:
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
         logger.debug(f"Choose worker {slot}")
-        sock_send(self.workers[slot], req)
+        self._send_to_rank(slot, req)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -896,13 +981,13 @@ class DataParallelController:
             "prefill or decode instances; send to the router instead."
         )
         target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[target_rank], req)
+        self._send_to_rank(target_rank, req)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[target_worker], req)
+        self._send_to_rank(target_worker, req)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -914,7 +999,7 @@ class DataParallelController:
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[target_worker], req)
+        self._send_to_rank(target_worker, req)
 
     def event_loop(self):
         while True:
@@ -925,6 +1010,13 @@ class DataParallelController:
                 except zmq.ZMQError:
                     break
                 self._request_dispatcher(recv_req)
+            if self.recv_rank_bind is not None:
+                while True:
+                    try:
+                        query = sock_recv(self.recv_rank_bind, flags=zmq.NOBLOCK)
+                    except zmq.ZMQError:
+                        break
+                    self.handle_rank_bind(query)
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
