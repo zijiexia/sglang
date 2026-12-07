@@ -1130,13 +1130,38 @@ class TestLinkerOwnedLoad(CustomTestCase):
         ) as logs:
             self._load_admission(cache, [req, hit])
         lookup = next(m for m in logs.output if "Linker owned lookup: rid=a " in m)
-        self.assertIn("how=sync prompt=7 device=0 asked=3 hit=2 rank_hit=2", lookup)
+        self.assertRegex(
+            lookup,
+            r"how=sync lookup_ms=\d+\.\d prompt=7 device=0 asked=3 hit=2 rank_hit=2",
+        )
         hashes = cache.linker.owned.lookups[req.cache_request_handle].hashes
         self.assertIn(f"sampled_hit=0:{hashes[0]},1:{hashes[1]}", lookup)
         self.assertRegex(lookup, r"first_missing=[0-9a-f]{64} ")
         self.assertRegex(lookup, r"sampled_missing=2:[0-9a-f]{64}$")
         plain = next(m for m in logs.output if "Linker owned plain: rid=h " in m)
         self.assertIn("prompt=5 device=4 reason=device_hit", plain)
+
+    def test_admit_line_gives_the_request_s_stage_times(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE=1
+        )
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        backend.futures[-1].set_result(True)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.owned_load", "INFO"
+        ) as logs:
+            self._scheduler_pass(cache, allocator, [req])
+        admit = next(m for m in logs.output if "Linker owned admit: rid=a " in m)
+        self.assertRegex(
+            admit,
+            r"prompt=7 device=0 store=6 path=load planned=\d+\.\d{3} "
+            r"looked=\d+\.\d{3} issued=\d+\.\d{3} landed=\d+\.\d{3} "
+            r"admitted=\d+\.\d{3} lookups=1 lookup_ms=\d+\.\d renew_ms=0\.0 "
+            r"gate_refusals=0",
+        )
+        assert not cache.linker.owned.timeline
 
     def test_lookup_log_is_off_by_default(self):
         cache, backend, allocator = self._fixture()
