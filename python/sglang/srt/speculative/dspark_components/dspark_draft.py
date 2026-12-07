@@ -669,9 +669,9 @@ class DraftBlockProposer:
         if self.draft_kv_ring is not None:
             # The block's own KV goes to the request's ring rows, not to the
             # target's verify slots.
-            draft_forward_batch.out_cache_loc = self.draft_kv_ring.block_locs(
-                batch.req_pool_indices, draft_positions, query_token_num
-            )
+            draft_forward_batch.out_cache_loc = self.draft_kv_ring.window_rows(
+                batch.req_pool_indices, positions_2d
+            )[:, :query_token_num].reshape(-1)
             draft_forward_batch.out_cache_loc_virtual = None
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner

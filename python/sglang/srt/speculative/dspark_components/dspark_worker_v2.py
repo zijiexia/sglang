@@ -692,10 +692,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         self._kv_injector.draft_kv_ring = self.draft_kv_ring
         self._proposer.draft_kv_ring = self.draft_kv_ring
-        self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.query_token_num)
-        self.draft_kv_ring.warm_block_locs(
-            req_to_token_rows, self.verify_num_draft_tokens
-        )
         if get_parallel().tp_rank == 0:
             logger.info(
                 "DSpark draft KV tail ring: %d rows per request (%d pages), "

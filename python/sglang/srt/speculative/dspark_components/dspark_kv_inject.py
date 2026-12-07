@@ -70,9 +70,8 @@ class TargetHiddenKvInjector:
         when the draft KV is a ring, else the plan's write ids."""
         if self.draft_kv_ring is None:
             return self.ids_for(plan)
-        bs, width = positions_2d.shape
-        return self.draft_kv_ring.block_locs(
-            req_pool_indices[:bs], positions_2d.reshape(-1), width
+        return self.draft_kv_ring.window_rows(req_pool_indices, positions_2d).reshape(
+            -1
         )
 
     def ids_for(

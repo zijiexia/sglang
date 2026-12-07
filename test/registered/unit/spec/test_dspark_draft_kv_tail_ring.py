@@ -108,6 +108,23 @@ class TestDSparkDraftKVTailRing(CustomTestCase):
             still_read = rows[max(0, read_from - floor) :]
             self.assertFalse(set(block_rows.tolist()) & set(still_read.tolist()))
 
+    def test_window_rows_equal_locs_and_are_shared_within_a_step(self):
+        ring = _ring()
+        ring.transfer_rows(1, 5000)
+        ring.transfer_rows(3, 123457)
+        ring.reset_floor(4, 77)
+        reqs = torch.tensor([3, 1, 4, 0])
+        starts = torch.tensor([123457, 5000, 77, 9])
+        for step in range(0, 9000, 1777):
+            positions_2d = (starts + step)[:, None] + torch.arange(BLOCK)[None, :]
+            rows = ring.window_rows(reqs, positions_2d)
+            want = ring.locs(reqs.repeat_interleave(BLOCK), positions_2d.reshape(-1))
+            self.assertTrue(torch.equal(rows.reshape(-1), want))
+            self.assertIs(ring.window_rows(reqs, positions_2d), rows)
+        # A padded batch: more request indices than window rows.
+        positions_2d = starts[:2, None] + torch.arange(BLOCK)[None, :]
+        self.assertEqual(ring.window_rows(reqs, positions_2d).shape, (2, BLOCK))
+
     def test_rows_fit_the_pool(self):
         ring = _ring()
         pool_rows = draft_kv_ring_pool_rows(

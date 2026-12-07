@@ -106,12 +106,49 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
         if not self.paged:
             raise ValueError("The DSpark draft tail ring is a paged (MHA) ring.")
         self.context_cap = int(context_cap)
+        # Per slot (floor, first ring row) in int64: a step's rows are one
+        # gather and three small ops, with no kernel launch.
+        rows = self.min_pos.shape[0]
+        device = self.min_pos.device
+        self._floor_base = torch.zeros((rows, 2), dtype=torch.int64, device=device)
+        self._floor_base[:, 1] = self.sink_rows + self.rows_per_req * torch.arange(
+            rows, dtype=torch.int64, device=device
+        )
+        # The last step's (positions_2d, rows): the draft block and the commit
+        # of one step ask for the same window.
+        self._step_rows: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
+    def _set_floor(self, req_pool_idx: int, floor: int) -> None:
+        self.min_pos[req_pool_idx].fill_(floor)
+        self._floor_base[req_pool_idx, 0].fill_(floor)
+
+    def reset_floor(self, req_pool_idx: int, seq_len: int) -> None:
+        self._set_floor(req_pool_idx, seq_len)
+
+    def record_floors(self, reqs, prefix_lens, req_generation: torch.Tensor) -> None:
+        super().record_floors(reqs, prefix_lens, req_generation)
+        self._floor_base[:, 0].copy_(self.min_pos)
+
+    def window_rows(
+        self, req_pool_indices: torch.Tensor, positions_2d: torch.Tensor
+    ) -> torch.Tensor:
+        """Ring rows (int64 ``[bs, width]``) of a step's verify window; equal to
+        ``locs`` on the repeated indices. Do not write to the result."""
+        cached = self._step_rows
+        if cached is not None and cached[0] is positions_2d:
+            return cached[1]
+        bs = positions_2d.shape[0]
+        floor_base = self._floor_base.index_select(0, req_pool_indices[:bs])
+        rows = positions_2d.to(torch.int64) - floor_base[:, :1]
+        rows.remainder_(self.rows_per_req).add_(floor_base[:, 1:])
+        self._step_rows = (positions_2d, rows)
+        return rows
 
     def transfer_rows(self, req_pool_idx: int, seq_len: int) -> np.ndarray:
         """Ring rows of positions ``[floor, seq_len)`` in position order, and
         records ``floor`` for the slot. Idempotent."""
         floor = draft_tail_floor(seq_len, self.window_left, self.context_cap)
-        self.min_pos[req_pool_idx].fill_(floor)
+        self._set_floor(req_pool_idx, floor)
         rel = np.arange(seq_len - floor, dtype=np.int64)
         rows = (
             self.sink_rows + req_pool_idx * self.rows_per_req + rel % self.rows_per_req
