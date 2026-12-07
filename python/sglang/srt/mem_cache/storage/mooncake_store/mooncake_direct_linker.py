@@ -517,6 +517,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             time.sleep(float(self.read_faults.get("delay_s", 5.0)))
         if self._fault("fail"):
             return False
+        # What the debug byte compare reads again: (pool, keys, ptrs, sizes).
+        checks = []
         packed_pools = getattr(self.storage, "page_pack_pools", ())
         packed = [t for t in transfers if t.name in packed_pools]
         # Require every byte of every page object, including short reads.
@@ -529,10 +531,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             ptrs, sizes = self.storage.page_pack_meta(
                 packed, list(range(len(page_keys)))
             )
-            if not self._verify_read(
-                packed[0].name, self.storage._tag_keys(keys), ptrs, sizes
-            ):
-                return False
+            checks.append((packed[0].name, self.storage._tag_keys(keys), ptrs, sizes))
         for transfer in transfers:
             if transfer.name in packed_pools:
                 continue
@@ -551,11 +550,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             # Require every byte of every layer, including short reads.
             if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
                 return False
-            if self.read_verify_bytes and not self._verify_read(
-                transfer.name, keys, ptrs, sizes
-            ):
-                return False
-        return True
+            if self.read_verify_bytes:
+                checks.append((transfer.name, keys, ptrs, sizes))
+        # The compare is slow: it runs only after every read of the request
+        # has landed, never between the reads it checks.
+        return all(self._verify_read(*check) for check in checks)
 
     def _verify_read(self, name: PoolName, keys, ptrs, sizes) -> bool:
         """Debug check for reads that run at once: read the same objects
