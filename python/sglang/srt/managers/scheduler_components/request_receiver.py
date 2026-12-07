@@ -48,6 +48,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     is_control_broadcast_local,
 )
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.utils import (
     broadcast_pyobj,
     point_to_point_pyobj,
@@ -184,6 +185,7 @@ class SchedulerRequestReceiver:
         sharing one waiting queue; the control channel fans out from global
         rank 0 and would overwrite every DP group's aborts but the first.
         """
+        STEP_TIMER.gap_mark("gap_ingest_recv")
         local_reqs = local_reqs or []
         if get_parallel().attn_dp_enabled:
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:

@@ -62,6 +62,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     VerifyWindow,
     apply_logits_adjustments_strided,
 )
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -241,6 +242,7 @@ class TargetVerifyExecutor:
             rejection_noise=self._rejection_noise,
             return_target_probs=reuse_target_probs,
         )
+        STEP_TIMER.mark("accept_core")
         target_probs = None
         if reuse_target_probs:
             correct_len, bonus, cap_trim_lens, target_probs = accepted
@@ -407,6 +409,7 @@ class TargetVerifyExecutor:
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
+        STEP_TIMER.mark("verify_batch")
 
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
@@ -1241,9 +1244,11 @@ def build_accept_outs(
                 .to(bonus.dtype)
                 .view_as(bonus)
             )
+    STEP_TIMER.mark("accept_sim_bonus")
     tp_sync.sync(sync_site, correct_len)
     tp_sync.sync(sync_site, bonus)
     tp_sync.sync(sync_site, cap_trim_lens)
+    STEP_TIMER.mark("accept_tp_sync")
 
     finalized = FinalizeAcceptLens.execute(
         correct_len=correct_len,

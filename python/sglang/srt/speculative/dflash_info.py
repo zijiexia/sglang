@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils import is_npu
 
@@ -121,6 +122,7 @@ class DFlashVerifyInput(SpecInput):
             iteration_ids=self.iteration_ids,
             write_cols=self.iteration_cols,
         )
+        STEP_TIMER.mark("verify_fb_init")
 
         can_run_cuda_graph = bool(
             target_worker.model_runner.decode_cuda_graph_runner
@@ -128,6 +130,7 @@ class DFlashVerifyInput(SpecInput):
                 verify_forward_batch
             )
         )
+        STEP_TIMER.mark("verify_can_run_graph")
         if _is_npu or defer_metadata_init:
             # DP padding can change the live rows and graph eligibility.
             # ModelRunner owns planning after final batch preparation.

@@ -567,6 +567,10 @@ class Envs:
     # DSpark opt-in: apply the simulated correct_len / bonus inside the folded verify epilogue
     # (CUDA/HIP graph) instead of falling back to the eager accept + commit path.
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
+    # Diagnostic: every N DSpark decode steps, log the p50/p90 host time of each stage of
+    # the step (draft, verify planning, target metadata, graph launches, accept) and the
+    # device time between the draft and target graphs. 0 = off.
+    SGLANG_DSPARK_STEP_TIMING_EVERY = EnvInt(0)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
 
@@ -2624,6 +2628,11 @@ class Envs:
     # the pages for the Q8K8 kernel. Needs the MSA heads-per-KV patch
     # (docker/patches/minimax-msa); without it the Q8K8 path stays, with a warning.
     SGLANG_MINIMAX_M3_PREFILL_Q8KV4_HALF_HEADS = EnvBool(False)
+    # MiniMax-M3 DSpark: replay the target verify's attention metadata prep (the MSA
+    # decode plan refresh) as one captured graph per replay key instead of running
+    # its Python and kernel launches every step. Also needs
+    # SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.
+    SGLANG_MINIMAX_M3_GLUE_VERIFY_METADATA = EnvBool(False)
     # TP4 MiniMax-M3.1-Flash decode at 1-32 rows: the attention output's all-reduce + residual add
     # + post-attention RMSNorm on FlashInfer's one-shot Lamport kernel ("trtllm" or "mnnvl";
     # empty keeps the push-plane kernel). Same BF16 in and out, FP32 accumulation.
