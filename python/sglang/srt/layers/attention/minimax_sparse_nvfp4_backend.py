@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.configs.model_config import get_minimax_sparse_attention_config
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -232,18 +233,20 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
         return self._forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
 
     def _msa_v1_output_mxfp8(self, rows: int) -> bool:
-        """Whether the decode attention writes o_proj's MXFP8 input itself:
-        with the low-batch o_proj on (SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ), at
-        its 1-32 rows, on the Q8KV4 kernel."""
+        """Whether the decode attention writes o_proj's MXFP8 input itself, on
+        the Q8KV4 kernel: at any row count with SGLANG_MINIMAX_M3_ATTN_OUT_MXFP8,
+        or at the low-batch o_proj's 1-32 rows
+        (SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ)."""
         from sglang.srt.models.minimax_common.nvidia.low_batch_attn_out import (
             layer as low_batch_attn_out,
         )
 
-        return (
-            low_batch_attn_out.enabled()
-            and 0 < rows <= low_batch_attn_out.MAX_ROWS
-            and self._msa_v1_qmul4_available
-        )
+        if not self._msa_v1_qmul4_available or rows <= 0:
+            return False
+        if envs.SGLANG_MINIMAX_M3_ATTN_OUT_MXFP8.get():
+            # Any row count: the stock o_proj takes the pair as its MXFP8 input.
+            return True
+        return low_batch_attn_out.enabled() and rows <= low_batch_attn_out.MAX_ROWS
 
     def _prepare_msa_v1_decode_plan(
         self,

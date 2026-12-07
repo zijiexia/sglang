@@ -2679,7 +2679,7 @@ class Envs:
     SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE = EnvBool(False)
     # The same under attention DP with the MegaMoE all-to-all (DEP), where a rank's
     # MoE output is complete and no boundary kernel runs: the input norm's residual
-    # add + Gemma RMSNorm writes MXFP8 itself. Decode and target-verify, 1-128 rows.
+    # add + Gemma RMSNorm writes MXFP8 itself. Decode and target-verify, 1-384 rows.
     # SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE covers it too.
     SGLANG_MINIMAX_M3_DEP_NORM_MXFP8 = EnvBool(False)
     # That kernel releases its PDL dependent (the QKV + index GEMM, which waits before
@@ -2690,7 +2690,7 @@ class Envs:
     # the MXFP8-writing input norm and for the layers' other residual add + norms at
     # 1-128 rows. Same bytes either way. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
     SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW = EnvInt(0)
-    # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
+    # MiniMax-M3 decode at 1-384 rows: the Q / K / index-Q / index-K head norms and
     # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
     # The combined kernel triggers the next launch when it starts, not after its
@@ -2709,6 +2709,44 @@ class Envs:
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
+    # The fused QKV kernel prefetches (TMA prefetch into L2) the weight boxes this
+    # many K blocks ahead of its load loop, as FlashInfer's tuned GEMM tactics do: its
+    # 60 MB of weights are cold in every layer. 0 = off. Same bytes either way.
+    SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH = EnvInt(0)
+    # MiniMax-M3 decode under attention DP with MegaMoE (DEP): three independent
+    # switches for the per-layer front.
+    # The Q8KV4 sparse decode attention writes o_proj's MXFP8 input itself at any
+    # row count (not only at the low-batch o_proj's 1-32 rows), so the stock o_proj
+    # GEMM skips its mxfp8_quantize launch. Whether it pays depends on the installed
+    # MSA kernel's MXFP8 epilogue; measure before enabling.
+    SGLANG_MINIMAX_M3_ATTN_OUT_MXFP8 = EnvBool(False)
+    # The decode indexer's top-k writes its ids in the [row, head, 16] order the
+    # attention kernel reads (our port of the MSA-v1 selection, same ids), instead
+    # of [head, row, 16] followed by a strided copy.
+    SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT = EnvBool(False)
+    # The MXFP8-writing input norm adds the MegaMoE output, the shared expert's
+    # output and the residual in one launch (no separate routed + shared add), at
+    # 1-384 rows. Same bytes. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
+    SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED = EnvBool(False)
+    # The one-row-per-CTA DEP norms (SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW) sum
+    # the squares in their own thread order instead of reproducing FlashInfer's.
+    # Same formats and f32 arithmetic, but NOT the bytes of the stock norm (the
+    # sum's rounding differs); a little faster. Validate outputs before use.
+    SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM = EnvBool(False)
+    # MiniMax-M3 sparse decode: select the pages with the Q8KV4 decode indexer of the
+    # external fmha_sm100 package (MIT, not in this tree or image; give the directory
+    # that holds it in ..._PATH) instead of the MSA-v1 one. It writes the ids in the
+    # attention's order and overlaps the kernel before it. Another kernel: validate
+    # the selection (..._INDEXER_COMPARE logs it against the MSA-v1 indexer on eager
+    # calls) and the outputs before use.
+    # trtllm_mha draft runner: launch the draft's decode attention (one token per row)
+    # on FlashInfer's task-scheduled paged decode (prims_ts) instead of the TRT-LLM
+    # kernel. Same KV cache, dtypes and scales; not the same bits. Check the accept
+    # length before use.
+    SGLANG_OPT_DRAFT_PRIMS_TS_DECODE = EnvBool(False)
+    SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER = EnvBool(False)
+    SGLANG_MINIMAX_M3_FMHA_SM100_PATH = EnvStr("")
+    SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

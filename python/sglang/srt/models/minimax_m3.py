@@ -621,17 +621,32 @@ class MiniMaxM3MoE(nn.Module):
             activation_clamp=self.config.swiglu_limit,
             inputs_staged=staged,
         )
-        return self._add_shared(output, shared, fork_shared)
+        return self._add_shared(output, shared, fork_shared, forward_batch)
+
+    # SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED: the next layer's input norm, when it
+    # can add the shared expert's output in its own launch (set by the model).
+    _shared_defer_norm = None
 
     def _add_shared(
         self,
         output: torch.Tensor,
         shared: Optional[torch.Tensor],
         forked: bool,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if forked:
             torch.cuda.current_stream().wait_stream(self.alt_stream)
-        return output + shared if shared is not None else output
+        if shared is None:
+            return output
+        norm = self._shared_defer_norm
+        if (
+            norm is not None
+            and forward_batch is not None
+            and norm.defer_shared(output, shared, forward_batch)
+        ):
+            # The norm reads both and stores bf16(output + shared) + residual.
+            return output
+        return output + shared
 
     def _route_and_stage_mega_moe(
         self,
@@ -1949,6 +1964,25 @@ class MiniMaxM3Attention(nn.Module):
         attn_output = self.attn(q, k, v, forward_batch)
         return self._o_proj(attn_output)
 
+    def _o_proj_takes_mxfp8(self) -> bool:
+        """Whether the stock o_proj consumes the attention kernel's MXFP8
+        output (E4M3 rows, 128x4-swizzled UE8M0 scales) directly."""
+        takes = getattr(self, "_o_proj_mxfp8_ok", None)
+        if takes is None:
+            takes = bool(
+                envs.SGLANG_MINIMAX_M3_ATTN_OUT_MXFP8.get()
+                and accepts_mxfp8_swizzled_input(self.o_proj)
+                and getattr(self.o_proj, "input_is_parallel", True)
+            )
+            if envs.SGLANG_MINIMAX_M3_ATTN_OUT_MXFP8.get():
+                logger.info(
+                    "MiniMax-M3 layer %s: attention %s o_proj's MXFP8 input",
+                    getattr(self.attn, "layer_id", "?"),
+                    "writes" if takes else "does not write (o_proj backend)",
+                )
+            object.__setattr__(self, "_o_proj_mxfp8_ok", takes)
+        return takes
+
     def _o_proj(self, attn_output) -> torch.Tensor:
         """o_proj, on the low-latency MXFP8 GEMM at 1-32 rows when
         SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ is set and the layer fits.
@@ -1963,6 +1997,11 @@ class MiniMaxM3Attention(nn.Module):
         if layer.enabled() and 0 < rows <= layer.MAX_ROWS:
             low_batch = layer.get_low_batch_o_proj(self)
         if low_batch is None:
+            if isinstance(attn_output, tuple) and self._o_proj_takes_mxfp8():
+                # SGLANG_MINIMAX_M3_ATTN_OUT_MXFP8: the attention kernel's
+                # output is the stock GEMM's input as it stands.
+                output, _ = self.o_proj(Mxfp8SwizzledInput(*attn_output))
+                return output
             if isinstance(attn_output, tuple):
                 # The attention already wrote MXFP8 for a low-batch o_proj
                 # this layer turned out not to have: the stock linear takes
@@ -2208,6 +2247,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         finally:
             if arm:
                 self.input_layernorm.arm(None)
+        if self._dep_norm_mxfp8 and self.input_layernorm._deferred is not None:
+            raise RuntimeError(
+                "MiniMax-M3 DEP norm: the input norm did not run on the previous "
+                "MoE output; unset SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED"
+            )
 
         if _input_rows(hidden_states) != 0:
             hidden_states = self.self_attn(
@@ -2286,6 +2330,19 @@ class MiniMaxM3Model(nn.Module):
             self.finalize_norm = install_terminal_finalize(self.layers, self.norm)
 
         self.layers_to_capture = []
+        if _is_cuda and envs.SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED.get():
+            # A MegaMoE block whose output goes straight to the next layer's
+            # MXFP8-writing input norm leaves its shared-expert add to that norm.
+            for layer, following in zip(self.layers, self.layers[1:]):
+                mlp = getattr(layer, "mlp", None)
+                if (
+                    isinstance(mlp, MiniMaxM3MoE)
+                    and getattr(following, "_dep_norm_mxfp8", False)
+                    and get_moe_a2a_backend().is_megamoe()
+                ):
+                    object.__setattr__(
+                        mlp, "_shared_defer_norm", following.input_layernorm
+                    )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
