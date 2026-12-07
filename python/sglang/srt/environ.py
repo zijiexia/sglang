@@ -610,6 +610,12 @@ class Envs:
     # threshold can differ from the full search only where the kept mass is within float
     # rounding of top_p.
     SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT = EnvBool(False)
+    # With SGLANG_DSPARK_TOP_P_ONE_CALL, on ranks that sample only their own requests
+    # (attention DP with one attention TP rank, where the stock renorm is not the
+    # deterministic one either): FlashInfer's plain AIR radix search instead of its
+    # deterministic one. A row whose kept mass is within float rounding of top_p may get
+    # either neighbouring threshold from call to call.
+    SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX = EnvBool(False)
     # Debug: log every N-th one-call top-p's kept-token counts and the rows the compact
     # search could not take (a device read; 0 = off).
     SGLANG_DSPARK_TOP_P_COMPACT_LOG_EVERY = EnvInt(0)
