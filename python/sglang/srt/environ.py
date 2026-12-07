@@ -853,6 +853,10 @@ class Envs:
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    # Benchmark aid: a prefill server driven without a decode peer (requests with
+    # the fake bootstrap host) still inserts their KV into the prefix cache, so
+    # later requests reuse it as they would behind a real decode.
+    SGLANG_DISAGG_FAKE_BOOTSTRAP_RADIX_INSERT = EnvBool(False)
     # Decode: cap on the device KV tokens reserved for requests still receiving
     # their prefill KV; 0 disables it. Requests past the cap wait, in order, in
     # the prealloc queue; one is always admitted when nothing is receiving.

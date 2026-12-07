@@ -828,8 +828,8 @@ class Req(ReqDllmMixin):
         # Override embeds give KV that the token ids alone do not determine.
         self.skip_radix_cache_insert = (
             bootstrap_host == FAKE_BOOTSTRAP_HOST
-            or positional_embed_overrides is not None
-        )
+            and not envs.SGLANG_DISAGG_FAKE_BOOTSTRAP_RADIX_INSERT.get()
+        ) or positional_embed_overrides is not None
         # Set when the request's in-flight forward ran on KV that never landed:
         # that forward's output is dropped and the request finishes with it.
         self.discard_output_reason: Optional[FINISH_ABORT] = None
