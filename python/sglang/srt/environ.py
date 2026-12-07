@@ -2699,6 +2699,11 @@ class Envs:
     # kernel. Same KV cache, dtypes and scales; not the same bits. Check the accept
     # length before use.
     SGLANG_OPT_DRAFT_PRIMS_TS_DECODE = EnvBool(False)
+    # With it, on the draft's sliding-window layers: one dense launch per request block
+    # over a page-aligned cut of the block table instead of one windowed row per query.
+    # Faster, but each query then also sees up to page_size - 1 tokens older than the
+    # exact window: check the accept length.
+    SGLANG_OPT_DRAFT_PRIMS_TS_WINDOW_CUT = EnvBool(False)
     SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER = EnvBool(False)
     SGLANG_MINIMAX_M3_FMHA_SM100_PATH = EnvStr("")
     SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER_COMPARE = EnvBool(False)

@@ -19,7 +19,9 @@ different page set and by how many ids.
 
 from __future__ import annotations
 
+import fcntl
 import logging
+import os
 import sys
 from typing import Optional
 
@@ -65,6 +67,38 @@ def _load():
         _unusable = f"not importable from {path or 'sys.path'}: {e!r}"
         _log_once(f"declined: {_unusable}")
     return _wrapper_cls
+
+
+_built: set = set()
+
+
+def _build_once(num_heads: int, device: torch.device) -> None:
+    """Build (or load) the package's indexer and top-k for ``num_heads`` once
+    per process, under a file lock: the package compiles into a per-node
+    cache, and the ranks of a node start together."""
+    if num_heads in _built or torch.cuda.is_current_stream_capturing():
+        return
+    lock_dir = os.path.join(os.path.expanduser("~"), ".cache", "sglang")
+    os.makedirs(lock_dir, exist_ok=True)
+    with open(os.path.join(lock_dir, "fmha_sm100_build.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            pages = torch.zeros((2, _PAGE, 72), dtype=torch.uint8, device=device)
+            table = torch.arange(2, dtype=torch.int32, device=device).view(1, 2)
+            lens = torch.full((1,), _PAGE + 2, dtype=torch.int32, device=device)
+            for query_len in (8, 1):
+                wrapper = _wrapper_cls(num_heads=num_heads)
+                wrapper.plan(table, lens, query_len=query_len)
+                q = torch.zeros(
+                    (query_len, num_heads, 128),
+                    dtype=torch.float8_e4m3fn,
+                    device=device,
+                )
+                wrapper.run(q, pages)
+            torch.cuda.synchronize(device)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    _built.add(num_heads)
 
 
 def page_view(k_payload: torch.Tensor, k_scale: torch.Tensor) -> Optional[torch.Tensor]:
@@ -153,6 +187,11 @@ def build(
             )
         except Exception as e:  # noqa: BLE001 - a construction failure declines
             why = repr(e)
+    if why is None:
+        try:
+            _build_once(num_heads, page_table.device)
+        except Exception as e:  # noqa: BLE001 - a build failure declines
+            why = f"kernel build failed: {e!r}"
     if why is not None:
         _log_once(f"declined: {why}")
         return None
