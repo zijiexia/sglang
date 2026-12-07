@@ -15,12 +15,14 @@
 
 // The grouped GemmaRMSNorm + partial RoPE of `fused_gemma_qknorm_rope.cuh` and
 // the NVFP4 K / V / index-K store of `nvfp4_store_kv_index.cuh` in one launch,
-// for a decode row whose fused projection holds [Q | K | V | index-Q | index-K].
+// for a decode row whose fused projection holds [Q | K | V | index-Q | index-K],
+// with any number of KV heads (one per rank under attention TP, all of them
+// under attention DP) and one index-K head.
 //
 // One warp per (token, head) job, as in the norm kernel: lane l holds elements
 // l, l + 32, l + 64 and l + 96 of the head. A K or index-K job norms and rotates
 // its head, writes it back, then quantizes the BF16-rounded result into its
-// cache row; a V job quantizes the projection's head as it is. A 16-element
+// head's cache row; a V job quantizes the projection's head as it is. A 16-element
 // NVFP4 block is one half-warp of one of the lane's four values, so the block
 // maximum is a 16-lane shuffle reduction and each even lane packs its value
 // with its neighbour's into one payload byte. Scale, multiplier and code come
@@ -31,18 +33,18 @@ namespace sglang {
 
 struct QKNormRopeStoreParams {
   FusedGemmaQKNormParams norm;
-  // Cache rows per stream (Nvfp4Branch): payload [.., row, kHeadDim / 2] and
-  // scale [.., row, kHeadDim / 16], one head each.
+  // Caches per stream (Nvfp4Branch): payload [page, head, row, kHeadDim / 2] and
+  // scale [page, head, row, kHeadDim / 16]; strides are {page, head, row} bytes
+  // (the index cache has no head axis: head stride 0).
   uint8_t* __restrict__ payload[3];
   uint8_t* __restrict__ scale[3];
-  int64_t payload_page_stride[3];
-  int64_t payload_row_stride[3];
-  int64_t scale_page_stride[3];
-  int64_t scale_row_stride[3];
+  int64_t payload_stride[3][3];
+  int64_t scale_stride[3][3];
   const int64_t* __restrict__ indices;
   const float* __restrict__ global_scale;
   int32_t group_branch[kMaxGroups];  // the stream a norm group stores to, or -1
-  uint32_t v_head;                   // the V head's offset in the row
+  uint32_t v_head;                   // the first V head's offset in the row
+  uint32_t num_kv_heads;
   uint32_t page_size;
   // Let the next kernel launch as soon as this one starts. Its own PDL wait
   // still covers every write here, so it may only prepare ahead of that wait.
@@ -107,11 +109,11 @@ struct QKNormRopeStoreTrait {
     const auto tx = threadIdx.x;
     const auto lane_id = tx % kWorkerSize;
     const auto work_id = (blockIdx.x * blockDim.x + tx) / kWorkerSize;
-    const auto jobs_per_token = np.total_heads + 1;  // the norm groups' heads, then V
+    const auto jobs_per_token = np.total_heads + params.num_kv_heads;  // the norm groups' heads, then V
     if (work_id >= np.num_tokens * jobs_per_token) return;
     const auto token_id = work_id / jobs_per_token;
     const auto job = work_id % jobs_per_token;
-    const bool is_v = job == np.total_heads;
+    const bool is_v = job >= np.total_heads;
 
     uint32_t g = 0, base = 0;
     if (!is_v) {
@@ -124,8 +126,9 @@ struct QKNormRopeStoreTrait {
         base += cnt;
       }
     }
-    const auto local_head = job - base;
-    const auto head_id = is_v ? params.v_head : np.group_offset[g] + local_head;
+    // The head inside its group, which is also its head in the cache.
+    const auto local_head = is_v ? job - np.total_heads : job - base;
+    const auto head_id = (is_v ? params.v_head : np.group_offset[g]) + local_head;
     const int32_t branch = is_v ? static_cast<int32_t>(kMainV) : params.group_branch[g];
     const auto weight = np.weight[g];
     const auto input = np.qkv + token_id * np.token_stride + head_id * kHeadDim;
@@ -154,9 +157,10 @@ struct QKNormRopeStoreTrait {
       const int64_t loc = params.indices[token_id];
       const int64_t page = loc / params.page_size;
       const int64_t row = loc % params.page_size;
-      payload =
-          params.payload[branch] + page * params.payload_page_stride[branch] + row * params.payload_row_stride[branch];
-      scale = params.scale[branch] + page * params.scale_page_stride[branch] + row * params.scale_row_stride[branch];
+      const auto& ps = params.payload_stride[branch];
+      const auto& ss = params.scale_stride[branch];
+      payload = params.payload[branch] + page * ps[0] + local_head * ps[1] + row * ps[2];
+      scale = params.scale[branch] + page * ss[0] + local_head * ss[1] + row * ss[2];
     }
     const float global_scale = *params.global_scale;
     PDLWaitPrimary<kUsePDL>();
@@ -220,9 +224,9 @@ __global__ void qknorm_rope_nvfp4_store_kernel(const __grid_constant__ QKNormRop
 /// \brief Grouped GemmaRMSNorm + partial RoPE over `qkv` with FP8 Q / index-Q,
 /// and the NVFP4 store of K, V and index-K, in one launch.
 ///
-/// The four groups are, in order, Q, K, index-Q and index-K (`cnt1 == cnt3 == 1`:
-/// one KV head and one index-K head per rank); `v_head` is the V head's offset
-/// in the row. The caches are the pool's `[pages, 1, rows, .]` main and
+/// The four groups are, in order, Q, K, index-Q and index-K, with `cnt_k` K
+/// heads and one index-K head; the `cnt_k` V heads start at `v_head` in the row.
+/// The caches are the pool's `[pages, cnt_k, rows, .]` main and
 /// `[pages, rows, .]` index buffers; `indices` (int64) are the physical slots.
 /// `qkv`, `fp8_q` and `fp8_idx_q` come out as `fused_gemma_qknorm_rope_fp8`
 /// leaves them and the caches as `nvfp4_store_kv_index` then would.
@@ -251,6 +255,7 @@ void qknorm_rope_nvfp4_store(
     int64_t off_q,
     int64_t cnt_q,
     int64_t off_k,
+    int64_t cnt_k,
     int64_t v_head,
     int64_t off_idx_q,
     int64_t cnt_idx_q,
@@ -265,6 +270,7 @@ void qknorm_rope_nvfp4_store(
   auto W = SymbolicSize{"row_width"};
   auto GQ = SymbolicSize{"q_heads"};
   auto GI = SymbolicSize{"index_q_heads"};
+  auto HK = SymbolicSize{"kv_heads"};
   auto device = SymbolicDevice{};
   constexpr auto D = HEAD_DIM;
   constexpr int64_t kPayloadBytes = HEAD_DIM / 2;
@@ -279,13 +285,13 @@ void qknorm_rope_nvfp4_store(
   TensorMatcher({1}).with_dtype<float>().with_device(device).verify(global_scale);
   TensorMatcher({N, GQ, D}).with_strides({-1, D, 1}).with_dtype<fp8_e4m3_t>().with_device(device).verify(fp8_q);
   TensorMatcher({N, GI, D}).with_strides({-1, D, 1}).with_dtype<fp8_e4m3_t>().with_device(device).verify(fp8_idx_q);
-  TensorMatcher({P, 1, R, kPayloadBytes})
+  TensorMatcher({P, HK, R, kPayloadBytes})
       .with_strides({-1, -1, kPayloadBytes, 1})
       .with_dtype<uint8_t>()
       .with_device(device)
       .verify(k_payload)
       .verify(v_payload);
-  TensorMatcher({P, 1, R, kScaleBytes})
+  TensorMatcher({P, HK, R, kScaleBytes})
       .with_strides({-1, -1, kScaleBytes, 1})
       .with_dtype<uint8_t>()
       .with_device(device)
@@ -304,9 +310,10 @@ void qknorm_rope_nvfp4_store(
   CHECK_HOST(R.unwrap() == page_size) << "page size " << page_size << " does not match the cache row count "
                                       << R.unwrap();
   CHECK_HOST(cnt_q > 0 && cnt_idx_q > 0) << "the Q and index-Q groups must not be empty";
+  CHECK_HOST(cnt_k > 0 && HK.unwrap() == cnt_k) << "the main caches must hold the " << cnt_k << " KV heads";
   CHECK_HOST(GQ.unwrap() == cnt_q && GI.unwrap() == cnt_idx_q) << "the FP8 outputs must hold their group's heads";
   const int64_t row_heads = W.unwrap() / D;
-  for (const int64_t last : {off_q + cnt_q, off_k + 1, v_head + 1, off_idx_q + cnt_idx_q, off_idx_k + 1}) {
+  for (const int64_t last : {off_q + cnt_q, off_k + cnt_k, v_head + cnt_k, off_idx_q + cnt_idx_q, off_idx_k + 1}) {
     CHECK_HOST(last <= row_heads) << "a head lies outside the " << row_heads << "-head projection row";
   }
 
@@ -321,7 +328,7 @@ void qknorm_rope_nvfp4_store(
   np.eps = static_cast<float>(eps);
   const tvm::ffi::TensorView weights[kMaxGroups] = {w_q, w_k, w_idx_q, w_idx_k};
   const int64_t offsets[kMaxGroups] = {off_q, off_k, off_idx_q, off_idx_k};
-  const int64_t counts[kMaxGroups] = {cnt_q, 1, cnt_idx_q, 1};
+  const int64_t counts[kMaxGroups] = {cnt_q, cnt_k, cnt_idx_q, 1};
   const int32_t branches[kMaxGroups] = {-1, static_cast<int32_t>(kMainK), -1, static_cast<int32_t>(kIndexK)};
   uint32_t total_heads = 0;
   for (int i = 0; i < kMaxGroups; ++i) {
@@ -337,26 +344,29 @@ void qknorm_rope_nvfp4_store(
   np.fp8_out[2] = static_cast<fp8_e4m3_t*>(fp8_idx_q.data_ptr());
   np.fp8_token_stride[2] = fp8_idx_q.stride(0);
 
-  // Main caches carry a head axis of one; the index cache has none.
+  // Main caches carry a head axis; the index cache has none.
   const tvm::ffi::TensorView payloads[3] = {k_payload, v_payload, idx_k_payload};
   const tvm::ffi::TensorView scales[3] = {k_scale, v_scale, idx_k_scale};
   for (int b = 0; b < 3; ++b) {
-    const int row_axis = b == kIndexK ? 1 : 2;
+    const bool has_heads = b != kIndexK;
     params.payload[b] = static_cast<uint8_t*>(payloads[b].data_ptr());
     params.scale[b] = static_cast<uint8_t*>(scales[b].data_ptr());
-    params.payload_page_stride[b] = payloads[b].stride(0);
-    params.payload_row_stride[b] = payloads[b].stride(row_axis);
-    params.scale_page_stride[b] = scales[b].stride(0);
-    params.scale_row_stride[b] = scales[b].stride(row_axis);
+    params.payload_stride[b][0] = payloads[b].stride(0);
+    params.payload_stride[b][1] = has_heads ? payloads[b].stride(1) : 0;
+    params.payload_stride[b][2] = payloads[b].stride(has_heads ? 2 : 1);
+    params.scale_stride[b][0] = scales[b].stride(0);
+    params.scale_stride[b][1] = has_heads ? scales[b].stride(1) : 0;
+    params.scale_stride[b][2] = scales[b].stride(has_heads ? 2 : 1);
   }
   params.indices = static_cast<const int64_t*>(indices.data_ptr());
   params.global_scale = static_cast<const float*>(global_scale.data_ptr());
   params.v_head = static_cast<uint32_t>(v_head);
+  params.num_kv_heads = static_cast<uint32_t>(cnt_k);
   params.page_size = static_cast<uint32_t>(page_size);
   params.early_release = early_release;
 
   using Trait = QKNormRopeStoreTrait<PosT, HEAD_DIM, ROTARY_DIM, kUsePDL>;
-  const auto needed_threads = static_cast<int64_t>(np.num_tokens) * (total_heads + 1) * device::kWarpThreads;
+  const auto needed_threads = static_cast<int64_t>(np.num_tokens) * (total_heads + cnt_k) * device::kWarpThreads;
   RuntimeCheck(needed_threads < std::numeric_limits<uint32_t>::max());
   if (needed_threads == 0) return;
   const uint32_t block_size = 256u;
