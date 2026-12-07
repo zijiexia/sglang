@@ -2365,6 +2365,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
+        self._transfer_ring_bytes = 0
         self._transfer_start_time: Optional[float] = None
         self._early_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
@@ -2485,6 +2486,7 @@ class CommonKVSender(BaseKVSender):
         )
         # Pinned to 1 for MHA (disjoint slices); only MLA replication makes it > 1.
         total_bytes *= self.kv_mgr.get_kv_replica_factor()
+        total_bytes += self._transfer_ring_bytes
         self._transfer_metric.transfer_total_bytes = total_bytes
         return self._transfer_metric
 
@@ -2495,9 +2497,21 @@ class CommonKVSender(BaseKVSender):
     ):
         self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
-            for component_indices in state_indices:
-                if component_indices is not None:
-                    self._transfer_num_state_indices += len(component_indices)
+            kv_args = self.kv_mgr.kv_args
+            for i, component_indices in enumerate(state_indices):
+                if component_indices is None:
+                    continue
+                if (
+                    i < len(kv_args.state_types)
+                    and kv_args.state_types[i] == StateType.DRAFT_RING
+                ):
+                    # Ring rows are one token wide and belong to one entry:
+                    # count their own bytes, not every state entry's.
+                    self._transfer_ring_bytes += len(component_indices) * sum(
+                        kv_args.state_item_lens[i]
+                    )
+                    continue
+                self._transfer_num_state_indices += len(component_indices)
 
     def _prepare_send_indices(
         self,
