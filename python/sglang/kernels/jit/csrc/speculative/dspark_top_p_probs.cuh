@@ -35,6 +35,17 @@ namespace sglang {
  * thread, a shuffle tree per warp, warps then slices in index order): the same logits give
  * the same bits on every call and every device of one architecture. The slicing of a row
  * depends on the vocabulary size only, never on the batch or the device.
+ *
+ * `compact`: the threshold search reads only the tokens that can be kept. A token below
+ * `0.5 * (1 - top_p) / vocab` is never kept: all such tokens together hold less than half
+ * of the mass top-p drops, so the cut is reached above them. The softmax kernel copies the
+ * tokens at or above that floor, at most `kSliceCap` per slice and at positions fixed by
+ * the token order, and AIR runs on that buffer with `top_p / (sum of the copied tokens)`
+ * as its fraction, which asks for the same mass. If any slice of any row holds more than
+ * `kSliceCap` such tokens (a nearly flat row) or a row's top_p is above `kCompactMaxTopP`,
+ * every row of the call takes the threshold
+ * on its full probabilities, as without `compact`. The threshold AIR returns is one of the
+ * row's own probabilities either way, and everything after it is unchanged.
  */
 namespace dspark_top_p {
 
@@ -45,6 +56,12 @@ inline constexpr uint32_t kNumWarps = kThreads / device::kWarpSize;
 inline constexpr uint32_t kSliceLen = 4096;
 inline constexpr uint32_t kMaxSlices = 64;
 static_assert(kMaxSlices <= kThreads);
+// `compact`: tokens of a slice the threshold search may read, and what one thread of a
+// slice's block scans.
+inline constexpr uint32_t kSliceCap = 512;
+inline constexpr uint32_t kPerThread = kSliceLen / kThreads;
+inline constexpr float kCompactMaxTopP = 0.9995f;
+static_assert(kSliceLen % kThreads == 0 && kSliceCap % kThreads == 0);
 
 struct SliceStats {
   float max;  // of the scaled logits in the slice; -inf if none is finite
@@ -62,6 +79,9 @@ struct Params {
   float* kept_min;            // [rows][num_slices]: smallest kept logit of the slice
   float* logit_thresholds;    // [rows], or nullptr
   float* row_top_p;           // [rows]
+  float* cand;                // [rows][num_slices][kSliceCap], or nullptr without `compact`
+  float* cand_sum;            // [rows][num_slices]: sum of the slice's copied tokens
+  uint32_t* overflow;         // [rows]: a slice of the row had more than kSliceCap
   const air::Counter<float>* counters;
   int64_t logits_stride;
   int64_t masked_stride;
@@ -143,7 +163,13 @@ __global__ __launch_bounds__(kThreads) void slice_stats_kernel(const __grid_cons
   if (threadIdx.x == 0) {
     p.stats[row * p.num_slices + part] = {slice_max, slice_sum};
     if (part == 0 && p.top_ps != nullptr) p.row_top_p[row] = p.top_ps[row / p.rows_per_request];
+    if (part == 0 && p.cand != nullptr) p.overflow[row] = 0;
   }
+}
+
+/// \brief Below this probability a token is outside every top-p cut of the row.
+SGL_DEVICE float candidate_floor(float top_p, uint32_t vocab) {
+  return __fdiv_rn(__fmul_rn(0.5f, __fsub_rn(1.0f, top_p)), static_cast<float>(vocab));
 }
 
 /// \brief One block per (slice, row): the row's probabilities for the slice. Each block
@@ -183,8 +209,90 @@ __global__ __launch_bounds__(kThreads) void softmax_kernel(const __grid_constant
   float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
   const uint32_t begin = part * p.slice_len;
   const uint32_t end = min(begin + p.slice_len, p.vocab);
+  if (p.cand == nullptr) {
+    for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
+      probs[i] = __fdiv_rn(scaled_exp(logits[i], temperature, row_max), row_sum);
+    }
+    return;
+  }
+
+  // `compact`: also copy the slice's tokens at or above the floor, thread by thread and
+  // in token order within a thread, so a token's position depends on the row alone.
+  __shared__ float s_warp[kNumWarps];
+  __shared__ float s_block;
+  __shared__ uint32_t s_count[kNumWarps];
+  const float top_p = p.top_ps[row / p.rows_per_request];
+  const float keep_floor = candidate_floor(top_p, p.vocab);
+  float mine[kPerThread];
+  uint32_t count = 0;
+  float thread_sum = 0.0f;
   for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
-    probs[i] = __fdiv_rn(scaled_exp(logits[i], temperature, row_max), row_sum);
+    const float value = __fdiv_rn(scaled_exp(logits[i], temperature, row_max), row_sum);
+    probs[i] = value;
+    if (value >= keep_floor) {
+      mine[count++] = value;
+      thread_sum = __fadd_rn(thread_sum, value);
+    }
+  }
+  const uint32_t lane = threadIdx.x % device::kWarpSize;
+  const uint32_t warp = threadIdx.x / device::kWarpSize;
+  uint32_t upto = count;  // inclusive count of this warp's lanes 0..lane
+  for (uint32_t offset = 1; offset < device::kWarpSize; offset *= 2) {
+    const uint32_t below = __shfl_up_sync(0xffffffffu, upto, offset);
+    if (lane >= offset) upto += below;
+  }
+  if (lane == device::kWarpSize - 1) s_count[warp] = upto;
+  __syncthreads();
+  uint32_t start = upto - count;
+  uint32_t total = 0;
+  for (uint32_t w = 0; w < kNumWarps; ++w) {
+    if (w < warp) start += s_count[w];
+    total += s_count[w];
+  }
+  float* slot = p.cand + (static_cast<uint64_t>(row) * p.num_slices + part) * kSliceCap;
+  for (uint32_t k = 0; k < count; ++k) {
+    if (start + k < kSliceCap) slot[start + k] = mine[k];
+  }
+  // Zero is below every threshold and adds nothing to a sum.
+  for (uint32_t j = threadIdx.x; j < kSliceCap; j += kThreads) {
+    if (j >= total) slot[j] = 0.0f;
+  }
+  const float slice_sum = block_sum(thread_sum, s_warp, &s_block);
+  if (threadIdx.x == 0) {
+    p.cand_sum[row * p.num_slices + part] = slice_sum;
+    // Near top_p = 1 the mass above the floor is within rounding of what is asked for.
+    if (total > kSliceCap || !(top_p <= kCompactMaxTopP)) p.overflow[row] = 1;
+  }
+}
+
+/// \brief One block: point AIR's per-row state, which its init kernel set up for the copied
+///        tokens, at what the threshold is taken on. With no slice over its capacity the
+///        fraction becomes `top_p / (sum of the row's copied tokens)`; otherwise every row
+///        reads its full probabilities, as without `compact`.
+__global__ void compact_plan_kernel(const __grid_constant__ Params p, air::Counter<float>* counters, uint32_t rows) {
+  __shared__ uint32_t s_full;
+  if (threadIdx.x == 0) s_full = 0;
+  __syncthreads();
+  uint32_t any = 0;
+  for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x)
+    any |= p.overflow[row];
+  if (any != 0) s_full = 1;  // every writer stores the same value
+  __syncthreads();
+  const bool full = s_full != 0;
+  for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x) {
+    auto& counter = counters[row];
+    if (full) {
+      counter.in = p.probs + static_cast<uint64_t>(row) * p.vocab;
+      counter.len = static_cast<air::IdxT>(p.vocab);
+      counter.oriLen = static_cast<air::IdxT>(p.vocab);
+      counter.previousLen = static_cast<air::IdxT>(p.vocab);
+      continue;
+    }
+    const float* sums = p.cand_sum + row * p.num_slices;
+    float copied = 0.0f;
+    for (uint32_t s = 0; s < p.num_slices; ++s)
+      copied = __fadd_rn(copied, sums[s]);
+    if (copied > 0.0f) counter.p = fminf(1.0f, __fdiv_rn(counter.p, copied));
   }
 }
 
@@ -292,7 +400,8 @@ inline uint32_t num_slices(uint32_t vocab) {
 
 /// \brief Byte offsets of the workspace regions, each aligned for its type.
 struct Layout {
-  size_t counters, histograms, count_histograms, buf1, buf2, stats, kept, kept_min, row_top_p, total;
+  size_t counters, histograms, count_histograms, buf1, buf2, stats, kept, kept_min, row_top_p;
+  size_t cand, cand_sum, overflow, total;
 
   Layout(uint32_t rows, uint32_t vocab) {
     using HistT = air::HisT<true, float>;
@@ -311,6 +420,9 @@ struct Layout {
     kept = take(sizeof(float) * num_slices(vocab) * rows);
     kept_min = take(sizeof(float) * num_slices(vocab) * rows);
     row_top_p = take(sizeof(float) * rows);
+    cand = take(sizeof(float) * kSliceCap * num_slices(vocab) * rows);
+    cand_sum = take(sizeof(float) * num_slices(vocab) * rows);
+    overflow = take(sizeof(uint32_t) * rows);
     total = take(0);
   }
 };
@@ -320,6 +432,13 @@ struct Layout {
 struct DSparkTopPProbsKernel {
   static int64_t workspace_bytes(int64_t rows, int64_t vocab) {
     return static_cast<int64_t>(dspark_top_p::Layout(static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab)).total);
+  }
+
+  /// \brief Byte offset in the workspace of the per-row flags (uint32) of the last
+  ///        `compact` call: non-zero where a row sent the call to the full rows.
+  static int64_t overflow_offset(int64_t rows, int64_t vocab) {
+    return static_cast<int64_t>(
+        dspark_top_p::Layout(static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab)).overflow);
   }
 
   /**
@@ -336,7 +455,8 @@ struct DSparkTopPProbsKernel {
       tvm::ffi::TensorView workspace,
       int64_t rows_per_request,
       tvm::ffi::Optional<tvm::ffi::TensorView> masked_logits,
-      tvm::ffi::Optional<tvm::ffi::TensorView> logit_thresholds) {
+      tvm::ffi::Optional<tvm::ffi::TensorView> logit_thresholds,
+      int64_t compact) {
     using namespace host;
     using namespace dspark_top_p;
     auto R = SymbolicSize{"rows"};
@@ -404,6 +524,9 @@ struct DSparkTopPProbsKernel {
     auto* const buf1 = reinterpret_cast<float*>(ws + layout.buf1);
     auto* const buf2 = reinterpret_cast<float*>(ws + layout.buf2);
     const auto slices = num_slices(vocab);
+    const auto slice_len = div_ceil(vocab, slices);
+    // Worth it, and within what one thread of a slice's block can hold.
+    const bool use_compact = compact != 0 && top_ps.has_value() && slice_len <= kSliceLen && slice_len >= 4 * kSliceCap;
     const auto params = Params{
         .logits = static_cast<const float*>(logits.data_ptr()),
         .temperatures = static_cast<const float*>(temperatures.data_ptr()),
@@ -416,11 +539,14 @@ struct DSparkTopPProbsKernel {
         .logit_thresholds =
             logit_thresholds.has_value() ? static_cast<float*>(logit_thresholds.value().data_ptr()) : nullptr,
         .row_top_p = reinterpret_cast<float*>(ws + layout.row_top_p),
+        .cand = use_compact ? reinterpret_cast<float*>(ws + layout.cand) : nullptr,
+        .cand_sum = reinterpret_cast<float*>(ws + layout.cand_sum),
+        .overflow = reinterpret_cast<uint32_t*>(ws + layout.overflow),
         .counters = counters,
         .logits_stride = logits.stride(0),
         .masked_stride = masked_logits.has_value() ? masked_logits.value().stride(0) : 0,
         .vocab = vocab,
-        .slice_len = div_ceil(vocab, slices),
+        .slice_len = slice_len,
         .num_slices = slices,
         .rows_per_request = static_cast<uint32_t>(rows_per_request),
     };
@@ -440,12 +566,13 @@ struct DSparkTopPProbsKernel {
     LaunchKernel(rows, 256, stream)(
         air::AirTopPRenormInitKernel<float, HistT>,
         counters,
-        static_cast<int>(vocab),
-        static_cast<const float*>(params.probs),
+        use_compact ? static_cast<int>(slices * kSliceCap) : static_cast<int>(vocab),
+        use_compact ? static_cast<const float*>(params.cand) : static_cast<const float*>(params.probs),
         params.row_top_p,
         0.0f,
         histograms,
         count_histograms);
+    if (use_compact) LaunchKernel(1, kThreads, stream)(compact_plan_kernel, params, counters, rows);
     for (int pass = 0; pass < air::NUM_PASSES<float>; ++pass) {
       LaunchKernel(dim3{radix_blocks, rows}, air::BLOCK_SIZE, stream)(
           air::AirTopPRenormRadixKernel<true, float>, counters, histograms, count_histograms, pass, buf1, buf2);

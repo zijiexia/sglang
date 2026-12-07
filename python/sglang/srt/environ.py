@@ -603,6 +603,13 @@ class Envs:
     # call. Same tie-preserving softmax and the same threshold as the switch above; the
     # renorm adds the kept mass in a different order.
     SGLANG_DSPARK_TOP_P_ONE_CALL = EnvBool(False)
+    # With SGLANG_DSPARK_TOP_P_ONE_CALL: the threshold search reads only the tokens that
+    # can be kept (those at or above 0.5 * (1 - top_p) / vocab, at most 512 per 4096-token
+    # slice) instead of every row in full. A call with a nearly flat row reads the full
+    # rows as before. The fraction it asks for is rescaled by the copied mass, so the
+    # threshold can differ from the full search only where the kept mass is within float
+    # rounding of top_p.
+    SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT = EnvBool(False)
     # DSpark draft KV commit into an FP8 draft pool (--speculative-draft-kv-cache-dtype
     # fp8_e4m3): quantize inside the fused one-launch write instead of falling back to
     # the per-layer write. V stores the same bits as that write; K comes from the fused

@@ -4,6 +4,10 @@
 that launches every device kernel of the chain. The softmax gives equal logits equal
 bits (see ``softmax_ties``, the reference implementation of the same arithmetic), and
 the threshold is FlashInfer's deterministic AIR top-p, run unchanged.
+
+``compact`` (SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT when left at None): AIR reads only the
+tokens that can be kept, at most 512 per 4096-token slice, instead of the whole row; a
+call with a nearly flat row reads the whole rows as before. See the kernel file.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -26,6 +31,7 @@ def _jit_module() -> Module:
         cuda_wrappers=[
             ("run", "DSparkTopPProbsKernel::run"),
             ("workspace_bytes", "DSparkTopPProbsKernel::workspace_bytes"),
+            ("overflow_offset", "DSparkTopPProbsKernel::overflow_offset"),
         ],
         extra_dependencies=["flashinfer"],
     )
@@ -52,7 +58,10 @@ def _run(
     rows_per_request,
     masked_logits=None,
     logit_thresholds=None,
+    compact=None,
 ) -> torch.Tensor:
+    if compact is None:
+        compact = envs.SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT.get()
     rows, vocab = logits.shape
     module = _jit_module()
     key = (logits.device, rows, vocab)
@@ -74,8 +83,21 @@ def _run(
         rows_per_request,
         masked_logits,
         logit_thresholds,
+        int(bool(compact)),
     )
     return probs
+
+
+def compact_fell_back(logits: torch.Tensor) -> torch.Tensor:
+    """Bool ``[rows]`` for the last ``compact`` call of this shape on this device: the
+    rows that had more candidates in a slice than the buffer holds, or a top_p above its
+    range. Any such row sent the whole call to the full rows. Reads device memory, so it
+    waits for the call: for tests and one-off checks."""
+    rows, vocab = logits.shape
+    workspace = _WORKSPACES[(logits.device, rows, vocab)]
+    offset = _jit_module().overflow_offset(rows, vocab)
+    flags = workspace[offset : offset + 4 * rows].view(torch.int32)
+    return flags != 0
 
 
 def top_p_probs(
@@ -85,6 +107,7 @@ def top_p_probs(
     top_ps: torch.Tensor,
     rows_per_request: int,
     logit_thresholds: torch.Tensor | None = None,
+    compact: bool | None = None,
 ) -> torch.Tensor:
     """FP32 ``[rows, vocab]``: ``softmax(logits / T)`` cut at top-p and renormalized.
     ``temperatures`` and ``top_ps`` hold one value per request, a request being
@@ -92,7 +115,9 @@ def top_p_probs(
 
     ``logit_thresholds`` (FP32 ``[rows]``), if given, receives each row's smallest kept
     logit: the kept set is ``logits >= threshold``, in the logits' own values."""
-    return _run(logits, temperatures, top_ps, rows_per_request, None, logit_thresholds)
+    return _run(
+        logits, temperatures, top_ps, rows_per_request, None, logit_thresholds, compact
+    )
 
 
 def top_p_probs_softmax(
@@ -102,7 +127,7 @@ def top_p_probs_softmax(
     rows_per_request: int,
 ) -> torch.Tensor:
     """The probabilities `top_p_probs` takes its threshold on, for tests."""
-    return _run(logits, temperatures, None, rows_per_request)
+    return _run(logits, temperatures, None, rows_per_request, compact=False)
 
 
 def top_p_mask_logits(
@@ -113,6 +138,7 @@ def top_p_mask_logits(
     rows_per_request: int,
     out: torch.Tensor | None = None,
     logit_thresholds: torch.Tensor | None = None,
+    compact: bool | None = None,
 ) -> torch.Tensor:
     """The same cut as `top_p_probs`, left on the logits: FP32 ``[rows, vocab]`` holding
     the logit of every kept token and ``-inf`` elsewhere. ``out`` may be ``logits``. For
@@ -120,5 +146,5 @@ def top_p_mask_logits(
     to have been applied."""
     if out is None:
         out = torch.empty_like(logits)
-    _run(logits, temperatures, top_ps, rows_per_request, out, logit_thresholds)
+    _run(logits, temperatures, top_ps, rows_per_request, out, logit_thresholds, compact)
     return out

@@ -15,6 +15,7 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark.softmax_ties import softmax_temp_keep_ties
 from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+    compact_fell_back,
     top_p_mask_logits,
     top_p_probs,
     top_p_probs_softmax,
@@ -303,6 +304,129 @@ class TestTopPOneCall(TestTopPFusedSoftmax):
     # Inherited comparisons against the torch-softmax path belong to the parent.
     test_kept_set_is_whole_tie_groups_and_close_to_torch_path = None
     test_switch_off_is_the_torch_softmax_path = None
+
+
+def _peaked(rows: int, seed: int) -> torch.Tensor:
+    """BF16-valued LM-like rows, as a verify step's target logits are."""
+    g = torch.Generator(device=DEVICE).manual_seed(seed)
+    x = torch.randn(rows, VOCAB, device=DEVICE, generator=g)
+    top = torch.randint(0, VOCAB, (rows, 64), device=DEVICE, generator=g)
+    boost = 8.0 + torch.rand(rows, 64, device=DEVICE, generator=g) * 12.0
+    x.scatter_add_(1, top, boost)
+    return x.bfloat16().float().contiguous()
+
+
+class TestTopPOneCallCompact(CustomTestCase):
+    """SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT: the threshold search on the tokens that can
+    be kept gives the probabilities of the search on the full rows."""
+
+    def _both(self, logits, top_ps, temperatures, rows_per_request):
+        args = dict(
+            logits=logits,
+            temperatures=temperatures,
+            top_ps=top_ps,
+            rows_per_request=rows_per_request,
+        )
+        return top_p_probs(compact=False, **args), top_p_probs(compact=True, **args)
+
+    def test_same_probabilities_as_the_full_search(self):
+        # "uniform" has more candidates per slice than the buffer holds: the call takes
+        # the full rows. top_p 0.9999 and 1.0 are above the compact range.
+        for kind in KINDS:
+            for top_p in (0.5, 0.9, 0.95, 0.999, 0.9999, 1.0):
+                for temperature in (0.7, 1.0, 1.3):
+                    logits = _logits(kind, 17)
+                    full, compact = self._both(
+                        logits,
+                        torch.full((1,), top_p, device=DEVICE),
+                        torch.full((1, 1), temperature, device=DEVICE),
+                        ROWS,
+                    )
+                    where = (kind, top_p, temperature)
+                    self.assertTrue(torch.equal(full, compact), where)
+                    fell_back = bool(compact_fell_back(logits).any())
+                    if top_p > 0.9995 or kind == "uniform":
+                        self.assertTrue(fell_back, where)
+                    if kind == "one_hot" and top_p <= 0.999:
+                        self.assertFalse(fell_back, where)
+
+    def test_verify_sized_batches(self):
+        # 12 and 16 requests of 8 rows, each request with its own top_p and temperature.
+        for requests in (1, 12, 16, 24):
+            rows = requests * 8
+            g = torch.Generator(device=DEVICE).manual_seed(requests)
+            top_ps = 0.5 + 0.49 * torch.rand(requests, device=DEVICE, generator=g)
+            temperatures = 0.6 + torch.rand(requests, 1, device=DEVICE, generator=g)
+            logits = _peaked(rows, 100 + requests)
+            full, compact = self._both(logits, top_ps, temperatures, 8)
+            self.assertTrue(torch.equal(full, compact), requests)
+            self.assertFalse(bool(compact_fell_back(logits).any()), requests)
+            kept = (compact > 0).sum(dim=-1)
+            self.assertGreater(int(kept.min()), 0)
+            # The rows of this test are not flat: far fewer kept tokens than a slice holds.
+            self.assertLess(int(kept.max()), 512)
+
+    def test_one_flat_row_sends_the_call_to_the_full_rows(self):
+        logits = _peaked(16, 5)
+        logits[3] = _logits("uniform", 5)[0]
+        logits[11] = _logits("ties", 5)[0]
+        full, compact = self._both(
+            logits,
+            torch.full((2,), 0.95, device=DEVICE),
+            torch.ones(2, 1, device=DEVICE),
+            8,
+        )
+        self.assertTrue(torch.equal(full, compact))
+        flags = compact_fell_back(logits)
+        self.assertTrue(bool(flags[3]) and not bool(flags[0]))
+
+    def test_many_candidates_in_one_slice(self):
+        # 600 tokens of one 4096-token slice share most of the mass: over the per-slice
+        # capacity, so the call must fall back, not drop candidates.
+        logits = torch.full((8, VOCAB), -30.0, device=DEVICE)
+        logits[:, 5000:5600] = 0.0
+        logits[:, 100000] = 3.0
+        full, compact = self._both(
+            logits,
+            torch.full((1,), 0.95, device=DEVICE),
+            torch.ones(1, 1, device=DEVICE),
+            8,
+        )
+        self.assertTrue(torch.equal(full, compact))
+        self.assertTrue(bool(compact_fell_back(logits).all()))
+        self.assertGreater(int((compact[0] > 0).sum()), 512)
+
+    def test_bit_repeatable_and_masked_logits(self):
+        logits = _peaked(96, 9)
+        args = dict(
+            logits=logits,
+            temperatures=torch.ones(12, 1, device=DEVICE),
+            top_ps=torch.full((12,), 0.95, device=DEVICE),
+            rows_per_request=8,
+        )
+        runs = [top_p_probs(compact=True, **args) for _ in range(4)]
+        for other in runs[1:]:
+            self.assertTrue(torch.equal(runs[0], other))
+        thresholds = torch.empty(96, device=DEVICE)
+        masked = top_p_mask_logits(compact=True, logit_thresholds=thresholds, **args)
+        kept = runs[0] > 0
+        self.assertTrue(torch.equal(logits >= thresholds[:, None], kept))
+        self.assertTrue(torch.equal(masked[kept], logits[kept]))
+        self.assertTrue(bool(torch.isneginf(masked[~kept]).all()))
+
+    def test_env_switch_is_the_default(self):
+        from sglang.srt.environ import envs
+
+        logits = _peaked(8, 21)
+        args = dict(
+            logits=logits,
+            temperatures=torch.ones(1, 1, device=DEVICE),
+            top_ps=torch.full((1,), 0.9, device=DEVICE),
+            rows_per_request=8,
+        )
+        want = top_p_probs(compact=False, **args)
+        with envs.SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT.override(True):
+            self.assertTrue(torch.equal(top_p_probs(**args), want))
 
 
 if __name__ == "__main__":
