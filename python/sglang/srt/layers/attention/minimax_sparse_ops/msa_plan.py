@@ -684,6 +684,8 @@ class MSAV1DecodeAttentionPlan:
 
         self.qmul4_wrapper = None
         self.qmul4_fallback_reason = None
+        # Whether the wrapper's plan carries SGLang's balanced tail schedule.
+        self.balanced_tail = False
         # The Q8KV4 kernel can write o_proj's MXFP8 input (E4M3 [rows, heads x 128],
         # UE8M0 scales in FlashInfer's 128x4 swizzled layout) instead of BF16.
         self.output_mxfp8 = False
@@ -707,6 +709,8 @@ class MSAV1DecodeAttentionPlan:
                 self.output_mxfp8 = bool(plan_kwargs)
             except Exception as error:
                 self.qmul4_fallback_reason = str(error)
+            if self.qmul4_wrapper is not None:
+                self.balanced_tail = self._install_stream_k_tail()
         elif prefer_qmul4:
             self.qmul4_fallback_reason = (
                 "Q8KV4 decode requires 8 or 16 local Q heads per KV head, got "
@@ -745,6 +749,34 @@ class MSAV1DecodeAttentionPlan:
                 sm_scale=self.sm_scale,
                 workspace_buffer=workspace_buffer,
             )
+
+    def _install_stream_k_tail(self) -> bool:
+        """Swap the package's schedule for the balanced one where
+        SGLANG_MINIMAX_M3_MSA_STREAM_K_TAIL selects it; keep the package's on any
+        failure (the plan is untouched until the schedule is complete)."""
+        mode = envs.SGLANG_MINIMAX_M3_MSA_STREAM_K_TAIL.get()
+        if mode == "off" or self.output_mxfp8:
+            # The MXFP8-output plans (1-32 rows) are always the package's stream-K.
+            return False
+        from sglang.srt.layers.attention.minimax_sparse_ops import msa_stream_k
+
+        try:
+            return msa_stream_k.maybe_install(
+                self.qmul4_wrapper,
+                mode=mode,
+                batch_size=self.batch_size,
+                query_length=self.query_length,
+                num_kv_heads=self.num_kv_heads,
+                gqa_group_size=self.gqa_group_size,
+                device=self.device,
+            )
+        except Exception as error:
+            logger.warning(
+                "MSA-v1 decode attention keeps the package schedule at %d rows: %s",
+                self.num_query_rows,
+                error,
+            )
+            return False
 
     @property
     def uses_qmul4(self) -> bool:

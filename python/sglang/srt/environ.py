@@ -2661,6 +2661,15 @@ class Envs:
     #         epilogue rounds the projection to BF16 first, as that GEMM stores it
     #   f32   the epilogue works on the f32 accumulator. Same output formats, but not the
     #         bytes of the unfused chain (its inputs skip that BF16 rounding); faster
+    # MiniMax-M3 decode on the MSA-v1 Q8KV4 attention with 16 query heads per KV head: the
+    # schedule of the work items left over after the whole waves (one item per SM).
+    #   off    (default) the package's: stream-K when the leftover items fit half the SMs,
+    #          else the direct grid, whose last wave runs partly idle (129-152 rows, ...)
+    #   direct replaces only those direct-grid plans: the leftover items' KV tiles are cut
+    #          into one equal contiguous chunk per SM and merged in the kernel
+    #   all    replaces the package's stream-K plans too (for measurements)
+    # Not the bytes of the package's plan: a cut item is merged from partial softmaxes.
+    SGLANG_MINIMAX_M3_MSA_STREAM_K_TAIL = EnvStr("off")
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
