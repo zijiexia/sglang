@@ -2664,6 +2664,10 @@ class Envs:
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
+    # The fused QKV kernel prefetches (TMA prefetch into L2) the weight boxes this
+    # many K blocks ahead of its load loop, as FlashInfer's tuned GEMM tactics do: its
+    # 60 MB of weights are cold in every layer. 0 = off. Same bytes either way.
+    SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH = EnvInt(0)
     # MiniMax-M3 decode under attention DP with MegaMoE (DEP): three independent
     # switches for the per-layer front.
     # The Q8KV4 sparse decode attention writes o_proj's MXFP8 input itself at any
@@ -2684,6 +2688,20 @@ class Envs:
     # Same formats and f32 arithmetic, but NOT the bytes of the stock norm (the
     # sum's rounding differs); a little faster. Validate outputs before use.
     SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM = EnvBool(False)
+    # MiniMax-M3 sparse decode: select the pages with the Q8KV4 decode indexer of the
+    # external fmha_sm100 package (MIT, not in this tree or image; give the directory
+    # that holds it in ..._PATH) instead of the MSA-v1 one. It writes the ids in the
+    # attention's order and overlaps the kernel before it. Another kernel: validate
+    # the selection (..._INDEXER_COMPARE logs it against the MSA-v1 indexer on eager
+    # calls) and the outputs before use.
+    # trtllm_mha draft runner: launch the draft's decode attention (one token per row)
+    # on FlashInfer's task-scheduled paged decode (prims_ts) instead of the TRT-LLM
+    # kernel. Same KV cache, dtypes and scales; not the same bits. Check the accept
+    # length before use.
+    SGLANG_OPT_DRAFT_PRIMS_TS_DECODE = EnvBool(False)
+    SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER = EnvBool(False)
+    SGLANG_MINIMAX_M3_FMHA_SM100_PATH = EnvStr("")
+    SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

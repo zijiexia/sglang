@@ -415,6 +415,22 @@ class MSAV1DecodeIndexerPlan:
             dtype=torch.int32,
             device=self.device,
         )
+        # SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER: the external package's indexer
+        # for a single-chunk Q8KV4 plan (None otherwise).
+        self.fmha_indexer = None
+        if self.use_qmul4 and len(self.chunks) == 1:
+            from sglang.srt.layers.attention.minimax_sparse_ops import (
+                fmha_sm100_indexer,
+            )
+
+            self.fmha_indexer = fmha_sm100_indexer.build(
+                self.page_table,
+                self.chunk_seq_lens[0],
+                num_heads=self.num_index_heads,
+                query_length=self.query_length,
+                max_pages=self.max_pages,
+                use_cuda_graph=self.use_cuda_graph,
+            )
 
     def plan(self, page_table: torch.Tensor, final_seq_lens: torch.Tensor) -> None:
         if tuple(page_table.shape) != (self.batch_size, self.max_pages):
@@ -440,6 +456,8 @@ class MSAV1DecodeIndexerPlan:
                 self.wrappers[chunk_idx].plan(self.page_table, seq_lens, **kwargs)
             if self.fp8_wrappers:
                 self.fp8_wrappers[chunk_idx].plan(self.page_table, seq_lens, **kwargs)
+        if self.fmha_indexer is not None:
+            self.fmha_indexer.update()
 
     def refresh(
         self,
@@ -479,6 +497,8 @@ class MSAV1DecodeIndexerPlan:
         # Each MSA schedule reads the chunk lengths just written.
         for shared_plan in self.shared_plans:
             shared_plan.update()
+        if self.fmha_indexer is not None:
+            self.fmha_indexer.update()
 
     def run(
         self,
@@ -551,6 +571,27 @@ class MSAV1DecodeIndexerPlan:
         # Preserve the caller's strides for attention's alias-aware copy_.
         return result
 
+    def _run_fmha_indexer(self, wrapper, q_bqhd, k_cache, k_scale, result) -> bool:
+        """Select with the external package's indexer into ``result``'s
+        [query, head, 16] base; False when this plan has none or the pool
+        views are not its page layout."""
+        if self.fmha_indexer is None:
+            return False
+        from sglang.srt.layers.attention.minimax_sparse_ops import fmha_sm100_indexer
+
+        rows_out = result.permute(1, 0, 2)
+        pages = fmha_sm100_indexer.page_view(k_cache, k_scale)
+        if pages is None or not rows_out.is_contiguous():
+            return False
+        self.fmha_indexer.run(
+            q_bqhd.reshape(-1, self.num_index_heads, 128), pages, rows_out
+        )
+        if fmha_sm100_indexer.compares():
+            fmha_sm100_indexer.log_compare(
+                rows_out, wrapper.run(q_bqhd.contiguous(), k_cache, k_scale=k_scale)
+            )
+        return True
+
     def _topk_row_layout(self, wrapper, result: torch.Tensor) -> bool:
         """Whether the Q8KV4 indexer's selection can store into ``result``'s
         base in [query, head, 16] order: the flag, a ``result`` that is the
@@ -612,6 +653,10 @@ class MSAV1DecodeIndexerPlan:
             wrapper = wrappers[0]
             if result.is_contiguous():
                 wrapper.run(q_bqhd.contiguous(), k_cache, out=result, **kwargs)
+            elif k_scale is not None and self._run_fmha_indexer(
+                wrapper, q_bqhd, k_cache, k_scale, result
+            ):
+                pass
             elif k_scale is not None and self._topk_row_layout(wrapper, result):
                 # SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT: the wrapper's score GEMM,
                 # then the selection stored straight into the attention's
