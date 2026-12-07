@@ -280,13 +280,38 @@ class LayerMover:
 
     def _temp_buffers(self, weights: List[torch.Tensor]) -> List[torch.Tensor]:
         if self._temp is None:
+            # A peer transfer copies storage, not logical elements: the buffer a
+            # slot is received into must have the memory layout of the slot it
+            # was sent from. MegaMoE weights come out of DeepGEMM's transform as
+            # dense but permuted views, so `empty_like` (which keeps the strides
+            # of a dense tensor) is required here; a C-contiguous buffer would
+            # receive the bytes in the sender's order and read them in its own.
+            # Slots that are not dense are sent through a C-contiguous copy.
             self._temp = [
-                torch.empty_like(w, memory_format=torch.contiguous_format)
+                (
+                    torch.empty_like(w)
+                    if _is_dense(w[0])
+                    else torch.empty_like(w, memory_format=torch.contiguous_format)
+                )
                 for w in weights
             ]
+            assert all(
+                t[0].stride() == w[0].stride() or not _is_dense(w[0])
+                for t, w in zip(self._temp, weights, strict=True)
+            ), "temp buffers must keep the memory layout of dense expert slots"
             logger.info(
-                "[FittedPlacement] temp buffers for one layer: %.1f MiB",
+                "[FittedPlacement] temp buffers for one layer: %.1f MiB; expert slot "
+                "layouts (shape, stride, contiguous, dense): %s",
                 sum(t.numel() * t.element_size() for t in self._temp) / 2**20,
+                [
+                    (
+                        tuple(w[0].shape),
+                        w[0].stride(),
+                        w[0].is_contiguous(),
+                        _is_dense(w[0]),
+                    )
+                    for w in weights
+                ],
             )
         assert all(
             t.shape == w.shape and t.dtype == w.dtype

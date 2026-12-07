@@ -147,9 +147,18 @@ class _FakeWork:
         self._fn()
 
 
+def _storage(t):
+    """The tensor's elements in memory order, as a flat view: what a peer
+    transfer actually moves. Only dense tensors can be sent."""
+    order = sorted(range(t.dim()), key=lambda d: -t.stride(d))
+    flat = t.permute(order)
+    assert flat.is_contiguous(), "a P2P transfer needs a dense tensor"
+    return flat.reshape(-1)
+
+
 class _FakeTransport:
-    """FIFO per ordered rank pair, like a P2P communicator. ``rank`` is set by
-    the test before each rank's calls."""
+    """FIFO per ordered rank pair, like a P2P communicator: it moves storage,
+    not logical elements. ``rank`` is set by the test before each rank's calls."""
 
     def __init__(self):
         self.rank = None
@@ -159,13 +168,15 @@ class _FakeTransport:
         works = []
         for op in ops:
             if op.op is dist.isend:
-                self.queues[(self.rank, op.peer)].append(op.tensor.clone())
+                self.queues[(self.rank, op.peer)].append(_storage(op.tensor).clone())
                 works.append(_FakeWork(lambda: None))
             else:
                 key = (op.peer, self.rank)
                 works.append(
                     _FakeWork(
-                        lambda key=key, t=op.tensor: t.copy_(self.queues[key].popleft())
+                        lambda key=key, t=op.tensor: _storage(t).copy_(
+                            self.queues[key].popleft()
+                        )
                     )
                 )
         return works
@@ -184,27 +195,41 @@ class _BlockingTransport:
         rank = self.local.rank
         for op in ops:
             if op.op is dist.isend:
-                self.queues[(rank, op.peer)].put(op.tensor.clone())
+                self.queues[(rank, op.peer)].put(_storage(op.tensor).clone())
                 works.append(_FakeWork(lambda: None))
             else:
                 q = self.queues[(op.peer, rank)]
                 works.append(
-                    _FakeWork(lambda q=q, t=op.tensor: t.copy_(q.get(timeout=20)))
+                    _FakeWork(
+                        lambda q=q, t=op.tensor: _storage(t).copy_(q.get(timeout=20))
+                    )
                 )
         return works
 
 
 class TestLayerMove(CustomTestCase):
+    @staticmethod
+    def _expert_block(logical):
+        # [n, 3, 4]: every element differs, so a transposed slot is visible.
+        n = logical.numel()
+        return logical.view(n, 1, 1) * 100 + torch.arange(12.0).view(1, 3, 4)
+
     def _weights(self):
-        # Two tensors per expert; the value encodes (tensor, logical expert).
+        # Per expert: a C-contiguous block; the same block stored permuted
+        # (dense, not contiguous: the layout DeepGEMM's MegaMoE transform
+        # returns); a strided, non-dense one; and a scalar.
         ids = torch.arange(E, dtype=torch.float32)
-        return [
-            [
-                ids[r * PER : (r + 1) * PER, None].repeat(1, 3).clone(),
-                (1000 + ids[r * PER : (r + 1) * PER]).clone(),
-            ]
-            for r in range(EP)
-        ]
+        out = []
+        for r in range(EP):
+            mine = ids[r * PER : (r + 1) * PER]
+            block = self._expert_block(mine)
+            permuted = block.permute(0, 2, 1).contiguous().permute(0, 2, 1)
+            strided = torch.zeros(PER, 3, 8)[:, :, ::2]
+            strided.copy_(block)
+            assert not permuted[0].is_contiguous() and fp._is_dense(permuted[0])
+            assert not fp._is_dense(strided[0])
+            out.append([block.clone(), permuted, strided, (1000 + mine).clone()])
+        return out
 
     def _run(self, old, new, chunk):
         weights = self._weights()  # the layout `old` = identity is assumed below
@@ -241,7 +266,7 @@ class TestLayerMove(CustomTestCase):
                 for r in range(EP):
                     self.assertTrue(
                         torch.equal(
-                            weights[r][1], 1000 + torch.arange(r * PER, (r + 1) * PER)
+                            weights[r][3], 1000 + torch.arange(r * PER, (r + 1) * PER)
                         )
                     )
                 for r in range(EP):
@@ -255,8 +280,10 @@ class TestLayerMove(CustomTestCase):
     def _check(self, weights, new):
         for r in range(EP):
             expect = torch.tensor(new[r * PER : (r + 1) * PER], dtype=torch.float32)
-            self.assertTrue(torch.equal(weights[r][0], expect[:, None].repeat(1, 3)))
-            self.assertTrue(torch.equal(weights[r][1], 1000 + expect))
+            block = self._expert_block(expect)
+            for i, name in enumerate(("contiguous", "permuted", "strided")):
+                self.assertTrue(torch.equal(weights[r][i], block), name)
+            self.assertTrue(torch.equal(weights[r][3], 1000 + expect))
 
     def test_random_permutations(self):
         old = list(range(E))
