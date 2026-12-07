@@ -27,6 +27,10 @@ import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.prefill_pass_fill import (
+    FULL_PASS_FRACTION,
+    UNDERFILL_REASONS,
+)
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
     FORWARD_OVERLAP_NONE,
@@ -882,6 +886,48 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Request latency
         # =================================================================
+        self.prefill_pass_new_tokens = Histogram(
+            name="sglang:prefill_pass_new_tokens",
+            documentation="New prompt tokens of each prefill forward pass on this "
+            "rank (the sum over its requests).",
+            labelnames=labels.keys(),
+            buckets=[
+                0,
+                1024,
+                2048,
+                3072,
+                4096,
+                5120,
+                6144,
+                7168,
+                7680,
+                8000,
+                8192,
+                12288,
+                16384,
+                24576,
+                32768,
+                65536,
+            ],
+        )
+        self.prefill_pass_underfill = Counter(
+            name="sglang:prefill_pass_underfill_total",
+            documentation="Prefill forward passes that ran below "
+            f"{FULL_PASS_FRACTION:.1%} of the pass token budget, by the reason "
+            "admission stopped: the first stop of the admission loop, else the "
+            "most frequent skip, else queue_empty (every waiting request was "
+            "admitted).",
+            labelnames=list(labels.keys()) + ["reason"],
+        )
+        self.prefill_pass_empty = Counter(
+            name="sglang:prefill_pass_empty_total",
+            documentation="Admission passes that admitted no request while "
+            "requests waited, by the same reasons. These passes run no forward.",
+            labelnames=list(labels.keys()) + ["reason"],
+        )
+        for reason in UNDERFILL_REASONS:
+            self.prefill_pass_underfill.labels(**labels, reason=reason)
+            self.prefill_pass_empty.labels(**labels, reason=reason)
         self.queue_time = Histogram(
             name="sglang:queue_time_seconds",
             documentation="Histogram of queueing time in seconds.",
@@ -1539,6 +1585,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def observe_queue_time(self, latency: float) -> None:
         self._log_histogram(self.queue_time, latency)
+
+    def observe_prefill_pass(self, new_tokens: int, reason: Optional[str]) -> None:
+        self.prefill_pass_new_tokens.labels(**self.labels).observe(new_tokens)
+        if reason is not None:
+            self.prefill_pass_underfill.labels(**self.labels, reason=reason).inc()
+
+    def increment_prefill_pass_empty(self, reason: str) -> None:
+        self.prefill_pass_empty.labels(**self.labels, reason=reason).inc()
 
     def observe_weight_load(self, duration_seconds: float, source: str) -> None:
         # Edge-triggered: engine is paused during the update, so log_stats
@@ -2834,6 +2888,32 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         )
         for outcome in ("published", "stopped", "rejected", "released", "failed"):
             self.linker_prefetch_requests.labels(**labels, outcome=outcome)
+        self.linker_prefetch_retries = Counter(
+            name="sglang:linker_prefetch_retries_total",
+            documentation="Requests whose prefetch was refused and owed another "
+            "attempt, by how that ended: published (a later attempt joined the "
+            "cache), exhausted (every attempt was refused), revoked (the request "
+            "was admitted before another attempt).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("published", "exhausted", "revoked"):
+            self.linker_prefetch_retries.labels(**labels, outcome=outcome)
+        self.linker_prefetch_holds = Counter(
+            name="sglang:linker_prefetch_holds_total",
+            documentation="Published prefetches by how their hold ended: admitted "
+            "(the owner was admitted), yielded (given back to a request admission "
+            "refused), capped (not held, the hold budget was full), replaced (a "
+            "new attempt of the same request), released (the owner left).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("admitted", "yielded", "capped", "replaced", "released"):
+            self.linker_prefetch_holds.labels(**labels, outcome=outcome)
+        self.linker_prefetch_lost_tokens = Counter(
+            name="sglang:linker_prefetch_lost_tokens_total",
+            documentation="Published prefetch tokens their request no longer "
+            "matched when it was admitted: restored, then evicted while it waited.",
+            labelnames=labels.keys(),
+        )
 
         # Same coarse boundaries as the backup histogram: downstream metrics
         # gateways with a fixed bucket preset drop series with other boundaries.
@@ -2868,6 +2948,19 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             multiprocess_mode="mostrecent",
         )
 
+        self.linker_owned_state = Gauge(
+            name="sglang:linker_owned_state",
+            documentation="Linker load_mode owned (proof of concept): gauges "
+            "(ledger_tokens, loading, ready, owned_tokens, waiting_*) and "
+            "cumulative counters of the request-owned load path, by key.",
+            labelnames=list(labels.keys()) + ["key"],
+            multiprocess_mode="mostrecent",
+        )
+
+    def set_linker_owned_state(self, state: dict) -> None:
+        for key, value in state.items():
+            self.linker_owned_state.labels(**self.labels, key=key).set(value)
+
     def increment_linker_lookup_tokens(
         self, lookup_tokens: int, hit_tokens: int
     ) -> None:
@@ -2886,6 +2979,15 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_linker_prefetch_requests(self, outcome: str) -> None:
         self.linker_prefetch_requests.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_retries(self, outcome: str) -> None:
+        self.linker_prefetch_retries.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_holds(self, outcome: str) -> None:
+        self.linker_prefetch_holds.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_lost_tokens(self, num_tokens: int) -> None:
+        self.linker_prefetch_lost_tokens.labels(**self.labels).inc(num_tokens)
 
     def observe_linker_load_waits(
         self, forward_wait_seconds: Optional[float], finish_wait_seconds: float
