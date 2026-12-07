@@ -15,7 +15,8 @@ package's planner picks one of two launches:
 
 This module gives the second case the first one's launch: the same whole items
 as a work list, dealt round-robin to the ``C`` CTAs. Nothing is cut, so nothing
-is merged and the output is the direct grid's, byte for byte.
+is merged and the output is the direct grid's, byte for byte. Batches under one
+wave of items keep the direct grid.
 
 The list is installed on the package's plan object after ``plan()`` by a small
 extension compiled against the package's own plan header (the package keeps
@@ -95,10 +96,12 @@ def build_work_list(
 def select_work_list(
     batch_size: int, query_length: int, num_kv_heads: int, num_ctas: int
 ) -> Optional[WorkList]:
-    """The work list to install, or None where the package already runs the
-    persistent kernel (its stream-K plans are faster than whole items)."""
+    """The work list to install, or None to keep the package's plan: where it
+    already runs the persistent kernel (its stream-K plans are faster than
+    whole items), and under one wave of items, where the direct grid starts
+    only the CTAs it needs."""
     num_items = batch_size * query_length * num_kv_heads
-    if package_launch(num_items, num_ctas) != "direct":
+    if num_items < num_ctas or package_launch(num_items, num_ctas) != "direct":
         return None
     return build_work_list(batch_size, query_length, num_kv_heads, num_ctas)
 

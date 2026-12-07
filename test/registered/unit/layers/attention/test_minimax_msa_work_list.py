@@ -73,9 +73,11 @@ class TestMiniMaxMsaWorkList(CustomTestCase):
         for requests in (12, 13, 14, 17, 18, 19, 22, 23):
             self.assertEqual(wl.package_launch(requests * 32, CTAS), "direct")
             self.assertEqual(select(requests).num_items, requests * 32)
-        # Under one wave: 3 and 4 requests are direct, 1 and 2 are cut.
-        self.assertIsNotNone(select(3))
-        self.assertIsNone(select(2))
+        # Under one wave the package's plan stays, direct (3, 4) or cut (1, 2).
+        self.assertEqual(wl.package_launch(96, CTAS), "direct")
+        for requests in (1, 2, 3, 4):
+            self.assertIsNone(select(requests))
+        self.assertIsNotNone(select(8))
 
     def test_rejects_empty_dimensions(self):
         with self.assertRaises(ValueError):
