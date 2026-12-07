@@ -1003,6 +1003,60 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert state["draft_tail_loaded_pages"] == 3
         assert state["draft_tail_loaded_draft_pages"] == 1
 
+    def test_waiting_request_asks_the_store_again_and_takes_a_longer_answer(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0
+        )
+        # Nothing in the store when the request arrives: it would compute.
+        backend.lookup = MagicMock(return_value=[])
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        owned = cache.linker.owned
+        request = req.cache_request_handle
+        assert owned.plain[request] == 0 and not backend.prefetch.called
+        # Another rank has written two pages since.
+        backend.lookup = MagicMock(return_value=[1, 2])
+        ops = []
+        reduce = cache._all_reduce_attn_groups
+        cache._all_reduce_attn_groups = lambda value, op: (
+            ops.append(op),
+            reduce(value, op),
+        )[1]
+        self._load_admission(cache, [req])
+        assert torch.distributed.ReduceOp.MAX in ops
+        assert request not in owned.plain
+        load = owned.loads[request]
+        assert (load.start, load.end) == (0, 2 * PAGE)
+        assert owned.counters["relookups"] == 1
+        assert owned.counters["relookup_longer"] == 1
+        assert owned.counters["relookup_gained_tokens"] == 2 * PAGE
+
+    def test_waiting_request_keeps_its_answer_until_it_is_old(self):
+        for after, calls in ((1000.0, 1), (-1.0, 1), (0.0, 3)):
+            with self.subTest(after=after):
+                cache, backend, allocator = self._fixture(
+                    SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=after
+                )
+                backend.lookup = MagicMock(return_value=[])
+                req = self._request("a")
+                self._enqueue(cache, req)
+                for _ in range(3):
+                    self._load_admission(cache, [req])
+                assert backend.lookup.call_count == calls
+                assert cache.linker.owned.plain[req.cache_request_handle] == 0
+
+    def test_a_request_with_a_read_under_way_is_not_asked_about_again(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0
+        )
+        req = self._request("a")
+        self._enqueue(cache, req)
+        for _ in range(3):
+            self._load_admission(cache, [req])
+        assert backend.lookup.call_count == 1
+        assert backend.prefetch.call_count == 1
+
     def test_lookup_log_names_the_request_and_sampled_pages(self):
         # Sample 1 in 1: every page hash is in the line.
         cache, backend, allocator = self._fixture(

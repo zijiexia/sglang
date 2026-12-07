@@ -131,6 +131,12 @@ class OwnedLoads:
         # SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE: log every lookup and every
         # request that computes; prompt length per request for those lines.
         self.lookup_log_sample = envs.SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE.get()
+        # SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S: waiting requests whose store
+        # answer the ranks agreed is old; they are asked about again.
+        self.relookup_after_s = envs.SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S.get()
+        self.stale: set[CacheRequestHandle] = set()
+        # Store part end of the answer a re-lookup replaced, per request.
+        self.relooked: dict[CacheRequestHandle, int] = {}
         self.prompt_len: dict[CacheRequestHandle, int] = {}
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
@@ -199,6 +205,8 @@ class OwnedLoads:
         """The request left (finished, aborted, or its attempt was abandoned)."""
         self._end_drain(request)
         self.renewed.discard(request)
+        self.stale.discard(request)
+        self.relooked.pop(request, None)
         self.tail_checked.pop(request, None)
         self.prompt_len.pop(request, None)
         lookup = self.pending_lookups.pop(request, None)
@@ -241,6 +249,8 @@ class OwnedLoads:
             future.cancel()
         self.pending_lookups.clear()
         self.renewed.clear()
+        self.stale.clear()
+        self.relooked.clear()
         self.tail_checked.clear()
         self.prompt_len.clear()
         self.lookups.clear()
@@ -332,6 +342,9 @@ class OwnedLoads:
         """Issue the reads the memory gate admits, in arrival order."""
         if self.cache.disable:
             return
+        if self.relookup_after_s >= 0:
+            reqs = list(reqs)
+            self._expire_lookups(reqs)
         candidates = [
             req
             for req in reqs
@@ -402,6 +415,38 @@ class OwnedLoads:
             if self._issue(req, start, hashes, tail, anchor_lock):
                 loading += 1
 
+    def _expire_lookups(self, reqs: Sequence[Req]) -> None:
+        """Mark the waiting requests whose store answer is older than
+        ``relookup_after_s``; requests that were going to compute with no
+        store part go back to planning. Whether an answer is old is a clock
+        reading, so the ranks agree on it (one collective per pass)."""
+        waiting = [
+            req.cache_request_handle
+            for req in reqs
+            if req.cache_request_handle in self.lookups
+            and req.cache_request_handle not in self.loads
+            and req.cache_request_handle not in self.pending_lookups
+            and self.plain.get(req.cache_request_handle) != _PLAIN_FINAL
+        ]
+        if not waiting:
+            return
+        now = time.perf_counter()
+        old = torch.tensor(
+            [now - self.lookups[r].at > self.relookup_after_s for r in waiting],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(old, torch.distributed.ReduceOp.MAX)
+        for request, is_old in zip(waiting, old.tolist()):
+            if not is_old:
+                continue
+            memo = self.lookups[request]
+            if request in self.plain:
+                if memo.end > memo.start:
+                    # Plain for another reason than an empty store answer.
+                    continue
+                del self.plain[request]
+            self.stale.add(request)
+
     def _plan(
         self, req: Req, lookups_left: int
     ) -> tuple[Optional[tuple[int, list[str]]], int]:
@@ -455,6 +500,16 @@ class OwnedLoads:
             self._set_plain(request, start, "device_hit")
             return None, lookups_left
         memo = self.lookups.get(request)
+        if memo is not None and request in self.stale:
+            if request in self.pending_lookups or lookups_left <= 0:
+                # Asked again already, or no lookup left in this pass: the
+                # request goes on with the answer it has.
+                pass
+            else:
+                self.stale.discard(request)
+                self.counters["relookups"] += 1
+                self.relooked[request] = memo.end
+                memo = None
         if memo is None or start < memo.start:
             # First look, or the device prefix shrank below what the last
             # lookup covered: the split is taken again from where it is now.
@@ -481,14 +536,14 @@ class OwnedLoads:
         page = cache.page_size
         last_hash = cache.get_last_hash_value(req.last_node)
         if start and last_hash is None:
-            return _Lookup(start, start, [])
+            return _Lookup(start, start, [], time.perf_counter())
         hashes = get_storage_hash_str(key[start:], last_hash, page_size=page)
         lookups = [
             c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
             for c in wrapper._components
         ]
         if any(t is None for t in lookups):
-            return _Lookup(start, start, [])
+            return _Lookup(start, start, [], time.perf_counter())
         wrapper.set_draft_tail(lookups, req, start)
         if self.async_lookup:
             future = None
@@ -503,7 +558,7 @@ class OwnedLoads:
             if not accepted.item():
                 if future is not None:
                     future.cancel()
-                return _Lookup(start, start, [])
+                return _Lookup(start, start, [], time.perf_counter())
             self.pending_lookups[req.cache_request_handle] = (
                 future,
                 start,
@@ -576,6 +631,14 @@ class OwnedLoads:
         )
         self.wrapper._record_lookup(len(hashes) * page, pages * page)
         self.counters["lookups"] += 1
+        before = self.relooked.pop(request, None) if request is not None else None
+        if before is not None:
+            gained = start + pages * page - max(before, start)
+            if gained > 0:
+                self.counters["relookup_longer"] += 1
+                self.counters["relookup_gained_tokens"] += gained
+            elif gained < 0:
+                self.counters["relookup_shorter"] += 1
         if self.lookup_log_sample > 0 and request is not None:
             # The shallowest sampled pages on each side of the hit: the store's
             # key events of those pages say what became of the chain.

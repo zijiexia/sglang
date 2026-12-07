@@ -1043,6 +1043,12 @@ class Envs:
     # the store again first (renews the leases its read relies on; for a store
     # that may evict leased objects). Negative disables.
     SGLANG_LINKER_OWNED_REPROBE_AFTER_S = EnvFloat(-1.0)
+    # Owned load mode: a request still waiting (for memory, a reader or its turn
+    # to compute) asks the store again when its last answer is older than this
+    # many seconds, and takes the new answer, longer or shorter. A copy of a
+    # prompt that another rank is still computing finds the pages that rank
+    # has written since. Negative disables.
+    SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S = EnvFloat(-1.0)
     # Owned load mode: one log line per store lookup and per request that
     # computes its prompt (request id, prompt length, device prefix, pages asked
     # and found, and a 1-in-N sample of page hashes for joining with the
