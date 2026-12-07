@@ -142,6 +142,9 @@ class OwnedLoads:
         self.follow_max_s = envs.SGLANG_LINKER_OWNED_FOLLOW_MAX_S.get()
         self.following: dict[CacheRequestHandle, float] = {}
         self.prompt_len: dict[CacheRequestHandle, int] = {}
+        # With the lookup log: when each request reached its stages, and what
+        # its store calls cost on this thread ("Linker owned admit" line).
+        self.timeline: dict[CacheRequestHandle, dict[str, float]] = {}
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
         # hashes, submit time) until every rank has its answer.
@@ -204,11 +207,14 @@ class OwnedLoads:
         if request not in self.arrival:
             self.arrival[request] = self._seq
             self._seq += 1
+            if self.lookup_log_sample > 0:
+                self.timeline[request] = {"arrived": time.perf_counter()}
 
     def release(self, request: CacheRequestHandle) -> None:
         """The request left (finished, aborted, or its attempt was abandoned)."""
         self._end_drain(request)
         self.renewed.discard(request)
+        self.timeline.pop(request, None)
         self.stale.discard(request)
         self.relooked.pop(request, None)
         self.following.pop(request, None)
@@ -254,6 +260,7 @@ class OwnedLoads:
             future.cancel()
         self.pending_lookups.clear()
         self.renewed.clear()
+        self.timeline.clear()
         self.stale.clear()
         self.relooked.clear()
         self.following.clear()
@@ -320,6 +327,7 @@ class OwnedLoads:
         ):
             if done and landed:
                 load.ready = True
+                self._mark(request, "landed")
                 tokens = load.end - load.start
                 self.counters["loads_landed"] += 1
                 self.counters["loaded_tokens"] += tokens
@@ -408,6 +416,7 @@ class OwnedLoads:
                     self.drain_need = need
                 self._set_waiting(request, "gate")
                 self.counters["gate_refusals"] += 1
+                self._mark(request, "gate_refusals", 1.0)
                 refused += 1
                 closed = refused >= self.scan
                 continue
@@ -423,6 +432,17 @@ class OwnedLoads:
                 tail = self._tail(req, end)
             if self._issue(req, start, hashes, tail, anchor_lock):
                 loading += 1
+
+    def _mark(self, request: CacheRequestHandle, stage: str, add: float = 0.0) -> None:
+        """Lookup log: the first time ``request`` reached ``stage``, or, with
+        ``add``, seconds added to a per-request total."""
+        line = self.timeline.get(request)
+        if line is None:
+            return
+        if add:
+            line[stage] = line.get(stage, 0.0) + add
+        else:
+            line.setdefault(stage, time.perf_counter())
 
     def _expire_lookups(self, reqs: Sequence[Req]) -> None:
         """Mark the waiting requests whose store answer is older than
@@ -474,6 +494,7 @@ class OwnedLoads:
         start = req.prefix_len
         if self.lookup_log_sample > 0:
             self.prompt_len[request] = len(req.full_untruncated_fill_ids)
+            self._mark(request, "planned")
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             self._set_plain(request, _PLAIN_FINAL, "unsupported")
             return None, lookups_left
@@ -511,7 +532,9 @@ class OwnedLoads:
             # renew_prefix_on_lookup each request renews them once, device
             # hits included.
             self.renewed.add(request)
+            began = time.perf_counter()
             self.wrapper._renew_device_prefix(req, start // page)
+            self._mark(request, "renew_s", time.perf_counter() - began)
         if start % page or len(key) <= start:
             self._set_plain(request, start, "device_hit")
             return None, lookups_left
@@ -582,6 +605,7 @@ class OwnedLoads:
                 time.perf_counter(),
             )
             return None
+        began = time.perf_counter()
         try:
             restorable = wrapper.cache_linker.lookup(req.rid, lookups)
         except Exception:
@@ -589,6 +613,7 @@ class OwnedLoads:
             if wrapper.metrics is not None:
                 wrapper.metrics.increment_linker_failures("lookup")
             restorable = []
+        self._mark(req.cache_request_handle, "lookup_s", time.perf_counter() - began)
         return self._agreed_lookup(
             start, list(hashes), restorable, req.cache_request_handle, "sync"
         )
@@ -647,6 +672,9 @@ class OwnedLoads:
         )
         self.wrapper._record_lookup(len(hashes) * page, pages * page)
         self.counters["lookups"] += 1
+        if request is not None:
+            self._mark(request, "looked")
+            self._mark(request, "lookups", 1.0)
         before = self.relooked.pop(request, None) if request is not None else None
         if before is not None:
             gained = start + pages * page - max(before, start)
@@ -674,11 +702,12 @@ class OwnedLoads:
                 if zlib.crc32(h.encode()) % self.lookup_log_sample == 0
             ]
             logger.info(
-                "Linker owned lookup: rid=%s how=%s prompt=%d device=%d asked=%d "
-                "hit=%d rank_hit=%d first_asked=%s first_missing=%s "
+                "Linker owned lookup: rid=%s how=%s lookup_ms=%.1f prompt=%d device=%d "
+                "asked=%d hit=%d rank_hit=%d first_asked=%s first_missing=%s "
                 "sampled_hit=%s sampled_missing=%s",
                 request.rid,
                 how,
+                self.timeline.get(request, {}).get("lookup_s", 0.0) * 1e3,
                 self.prompt_len.get(request, -1),
                 start,
                 len(hashes),
@@ -796,6 +825,7 @@ class OwnedLoads:
             return False
         self._end_drain(request)
         self.waiting.pop(request, None)
+        self._mark(request, "issued")
         self.counters["loads_admitted"] += 1
         self.counters["admitted_tokens"] += end - start
         return True
@@ -1005,8 +1035,39 @@ class OwnedLoads:
         self.arrival.pop(request, None)
         self.lookups.pop(request, None)
         self.waiting.pop(request, None)
-        if self.plain.pop(request, None) is not None:
+        was_plain = self.plain.pop(request, None) is not None
+        if was_plain:
             self.counters["plain_admitted"] += 1
+        line = self.timeline.pop(request, None)
+        if line is not None:
+            # Seconds from arrival to each stage the request went through, and
+            # what its own store calls cost on the scheduler thread.
+            now, t0 = time.perf_counter(), line["arrived"]
+            load = self.loads.get(request) if req.rid in self.adopted else None
+
+            def since(stage: str) -> str:
+                return f"{line[stage] - t0:.3f}" if stage in line else "-"
+
+            logger.info(
+                "Linker owned admit: rid=%s room=%s prompt=%d device=%d store=%d "
+                "path=%s planned=%s looked=%s issued=%s landed=%s admitted=%.3f "
+                "lookups=%d lookup_ms=%.1f renew_ms=%.1f gate_refusals=%d",
+                req.rid,
+                getattr(req, "bootstrap_room", None),
+                self.prompt_len.get(request, len(req.full_untruncated_fill_ids)),
+                load.start if load is not None else req.prefix_len,
+                load.end - load.start if load is not None else 0,
+                "load" if load is not None else ("plain" if was_plain else "other"),
+                since("planned"),
+                since("looked"),
+                since("issued"),
+                since("landed"),
+                now - t0,
+                int(line.get("lookups", 0)),
+                line.get("lookup_s", 0.0) * 1e3,
+                line.get("renew_s", 0.0) * 1e3,
+                int(line.get("gate_refusals", 0)),
+            )
         if self.adopted.pop(req.rid, None) is None:
             return
         # The slots are the request's own KV from here on. Its admission lock
