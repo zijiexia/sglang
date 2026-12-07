@@ -103,6 +103,9 @@ class _Lookup(NamedTuple):
     start: int
     end: int
     hashes: list[str]
+    # When the store was asked (time.perf_counter()): its read leases date
+    # from then.
+    at: float = 0.0
 
 
 class OwnedLoads:
@@ -143,6 +146,9 @@ class OwnedLoads:
         self.scan = max(1, envs.SGLANG_LINKER_OWNED_SCAN.get())
         self.max_lookups = max(1, envs.SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS.get())
         self.gate_wait_s = envs.SGLANG_LINKER_OWNED_GATE_WAIT_S.get()
+        # A load issued this long after its lookup asks the store again first,
+        # so the leases its read relies on are fresh. Negative disables.
+        self.reprobe_after_s = envs.SGLANG_LINKER_OWNED_REPROBE_AFTER_S.get()
         # Drain rule: the gate-refused request that has waited this long (the
         # earliest arrival among them) stops later arrivals from loading and
         # reserves its need against requests without a load, so the pool
@@ -372,6 +378,16 @@ class OwnedLoads:
                 refused += 1
                 closed = refused >= self.scan
                 continue
+            if self.reprobe_after_s >= 0:
+                hashes = self._reprobe(req, start, hashes)
+                if not hashes:
+                    # The store dropped the head of the span while the request
+                    # waited: nothing to read, it computes.
+                    self.cache.dec_lock_ref(req.last_node, anchor_lock)
+                    self._set_plain(request, start, "reprobe_empty")
+                    continue
+                end = start + len(hashes) * self.cache.page_size
+                tail = self._tail(req, end)
             if self._issue(req, start, hashes, tail, anchor_lock):
                 loading += 1
 
@@ -471,6 +487,44 @@ class OwnedLoads:
             restorable = []
         return self._agreed_lookup(start, list(hashes), restorable)
 
+    def _reprobe(self, req: Req, start: int, hashes: list[str]) -> list[str]:
+        """The pages of ``hashes`` the store still has, asked again when the
+        request's lookup is older than ``reprobe_after_s``. A store that may
+        evict leased objects (the lease only orders them) can drop a span
+        between the lookup and a read that waited for memory or a reader;
+        asking again renews the leases right before the read. Whether a
+        lookup is old is a clock reading, so the ranks agree on it first."""
+        request = req.cache_request_handle
+        memo = self.lookups.get(request)
+        asked_at = memo.at if memo is not None else 0.0
+        stale = torch.tensor(
+            [time.perf_counter() - asked_at > self.reprobe_after_s], dtype=torch.int
+        )
+        self.cache._all_reduce_attn_groups(stale, torch.distributed.ReduceOp.MAX)
+        if not stale.item():
+            return hashes
+        wrapper = self.wrapper
+        lookups = [
+            c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
+            for c in wrapper._components
+        ]
+        restorable: list[int] = []
+        if not any(t is None for t in lookups):
+            try:
+                restorable = wrapper.cache_linker.lookup(req.rid, lookups)
+            except Exception:
+                logger.warning("External linker owned re-probe failed", exc_info=True)
+                if wrapper.metrics is not None:
+                    wrapper.metrics.increment_linker_failures("lookup")
+        fresh = self._agreed_lookup(start, list(hashes), restorable)
+        self.lookups[request] = fresh
+        self.counters["reprobes"] += 1
+        lost = len(hashes) - len(fresh.hashes)
+        if lost:
+            self.counters["reprobe_shrunk"] += 1
+            self.counters["reprobe_lost_pages"] += lost
+        return fresh.hashes
+
     def _agreed_lookup(
         self, start: int, hashes: list[str], restorable: list[int]
     ) -> _Lookup:
@@ -481,7 +535,7 @@ class OwnedLoads:
         )
         self.wrapper._record_lookup(len(hashes) * page, pages * page)
         self.counters["lookups"] += 1
-        return _Lookup(start, start + pages * page, hashes[:pages])
+        return _Lookup(start, start + pages * page, hashes[:pages], time.perf_counter())
 
     def _poll_lookups(self) -> None:
         """Take the answers every rank has. The pending lookups and their

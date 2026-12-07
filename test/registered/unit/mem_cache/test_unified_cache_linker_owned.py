@@ -689,6 +689,84 @@ class TestLinkerOwnedLoad(CustomTestCase):
         cache.reset()
         assert not owned.pending_lookups and backend.lookup_futures[1].cancelled()
 
+    def test_load_issued_long_after_its_lookup_asks_the_store_again(self):
+        for case, answer, pages in (("whole", [1, 2, 3], 3), ("shorter", [1], 1)):
+            with self.subTest(case=case):
+                cache, backend, allocator = self._fixture(
+                    SGLANG_LINKER_OWNED_REPROBE_AFTER_S=0.0,
+                    SGLANG_LINKER_OWNED_DRAIN_AFTER_S=-1.0,
+                )
+                owned = cache.linker.owned
+                held = allocator.alloc(KV - 10)
+                req = self._request("a")
+                handle = req.cache_request_handle
+                self._enqueue(cache, req)
+                # Refused by the gate: looked up once, nothing issued.
+                self._load_admission(cache, [req])
+                assert backend.lookup.call_count == 1 and not owned.loads
+                allocator.free(held)
+                backend.lookup.side_effect = lambda rid, transfers: list(answer)
+                ops = []
+                reduce = cache._all_reduce_attn_groups
+                cache._all_reduce_attn_groups = lambda value, op: (
+                    ops.append(op),
+                    reduce(value, op),
+                )[1]
+                self._load_admission(cache, [req])
+                # The clock reading is agreed, then the store is asked about
+                # exactly the pages about to be read.
+                assert torch.distributed.ReduceOp.MAX in ops
+                assert backend.lookup.call_count == 2
+                assert len(backend.lookup.call_args.args[1][0].keys) == 3
+                load = owned.loads[handle]
+                assert (load.start, load.end) == (0, pages * PAGE)
+                assert len(backend.prefetch.call_args.args[0][0].keys) == pages
+                assert owned.counters["reprobes"] == 1
+                assert owned.counters["reprobe_lost_pages"] == 3 - pages
+                assert owned.ledger_tokens() == self._tail_of(req, pages * PAGE)
+                backend.futures[0].set_result(True)
+                cache.check_hicache_events()
+                adder, _ = self._admission_pass(cache, allocator, [req])
+                assert adder.can_run_list == [req]
+                assert req.storage_hit_length == pages * PAGE
+                cache.unlock(req.lock)
+                cache.linker.private_load_indices.pop(req.rid)
+
+    def _tail_of(self, req, end):
+        return len(req.origin_input_ids) - end + 1 + 2 * PAGE
+
+    def test_span_the_store_dropped_while_waiting_is_computed(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_REPROBE_AFTER_S=0.0,
+            SGLANG_LINKER_OWNED_DRAIN_AFTER_S=-1.0,
+        )
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 10)
+        req = self._request("a")
+        handle = req.cache_request_handle
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        allocator.free(held)
+        backend.lookup.side_effect = lambda rid, transfers: []
+        self._load_admission(cache, [req])
+        assert not owned.loads and not backend.prefetch.called
+        assert owned.plain[handle] == 0 and owned.counters["plain_reprobe_empty"] == 1
+        assert owned.counters["reprobe_lost_pages"] == 3
+        assert cache.check_prefetch_progress(handle)
+        # The prefix lock taken for the gate was given back.
+        self._assert_balanced(cache, allocator)
+
+    def test_fresh_lookup_is_not_asked_again_and_the_switch_is_off_by_default(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_REPROBE_AFTER_S=3600.0
+        )
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        assert backend.lookup.call_count == 1 and cache.linker.owned.loads
+        assert cache.linker.owned.counters["reprobes"] == 0
+        assert envs.SGLANG_LINKER_OWNED_REPROBE_AFTER_S.default < 0
+
     # ---- failure, timeout, abort ----
 
     def test_failed_read_frees_slots_ledger_and_lock_and_the_request_computes(self):

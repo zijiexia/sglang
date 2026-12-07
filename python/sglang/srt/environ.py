@@ -1035,6 +1035,10 @@ class Envs:
     SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS = EnvInt(32)
     # A request the load gate has refused this long computes instead.
     SGLANG_LINKER_OWNED_GATE_WAIT_S = EnvFloat(30.0)
+    # A load issued more than this many seconds after its store lookup asks
+    # the store again first (renews the leases its read relies on; for a store
+    # that may evict leased objects). Negative disables.
+    SGLANG_LINKER_OWNED_REPROBE_AFTER_S = EnvFloat(-1.0)
     # Seconds a gate-refused request waits before the pool drains towards it
     # (later arrivals stop loading, its need is reserved). Negative disables.
     SGLANG_LINKER_OWNED_DRAIN_AFTER_S = EnvFloat(3.0)
