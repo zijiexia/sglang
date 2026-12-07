@@ -108,6 +108,8 @@ class WorkerPortHandshake:
     worker_ports: list[int]
     attn_tp_size: int
     attn_cp_size: int
+    # Port of node 0's late decode-rank bind socket; 0 when the switch is off.
+    rank_bind_port: int = 0
 
 
 class LoadBalanceMethod(Enum):
@@ -169,6 +171,8 @@ class DataParallelController:
     # Late decode-rank binding; set in __init__ when enabled.
     rank_binder: DecodeRankBinder | None = None
     recv_rank_bind: zmq.Socket | None = None
+    _rank_bind_port: int = 0
+    _rank_bind_host: str = "127.0.0.1"
 
     def __init__(
         self,
@@ -250,9 +254,13 @@ class DataParallelController:
                 stay_slack=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK.get(),
                 pin_cap=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP.get(),
             )
-            self.recv_rank_bind = get_zmq_socket(
-                self.context, zmq.PULL, port_args.dp_rank_bind_ipc_name, True
-            )
+            if not get_parallel().attn_dp_enabled:
+                # Plain DP: an ipc name every scheduler's PortArgs carries. With
+                # DP attention the socket is bound next to the worker sockets
+                # and its port travels in the worker-port handshake.
+                self.recv_rank_bind = get_zmq_socket(
+                    self.context, zmq.PULL, port_args.dp_rank_bind_ipc_name, True
+                )
             logger.info(
                 "Late decode-rank binding is on: ranks are chosen at prefill "
                 "completion (stay_slack=%d, pin_cap=%d).",
@@ -598,15 +606,20 @@ class DataParallelController:
             )
         else:
             # Other nodes: Receive worker ports from node 0
-            return self._receive_ports_as_client(endpoint).worker_ports
+            handshake = self._receive_ports_as_client(endpoint)
+            self._rank_bind_port = handshake.rank_bind_port
+            return handshake.worker_ports
 
     @staticmethod
-    def _make_worker_port_handshake(worker_ports: list[int]) -> WorkerPortHandshake:
+    def _make_worker_port_handshake(
+        worker_ports: list[int], rank_bind_port: int = 0
+    ) -> WorkerPortHandshake:
         parallel = get_parallel()
         return WorkerPortHandshake(
             worker_ports=worker_ports,
             attn_tp_size=parallel.attn_tp_size,
             attn_cp_size=parallel.attn_cp_size,
+            rank_bind_port=rank_bind_port,
         )
 
     def _broadcast_ports_as_server(
@@ -615,7 +628,7 @@ class DataParallelController:
         """Broadcast worker ports to all client nodes."""
         logger.debug(f"Broadcasting worker ports to {expected_clients} client nodes")
         logger.debug(f"Worker ports: {worker_ports}")
-        handshake = self._make_worker_port_handshake(worker_ports)
+        handshake = self._make_worker_port_handshake(worker_ports, self._rank_bind_port)
 
         rep_socket = get_zmq_socket(self.context, zmq.REP, endpoint, True)
 
@@ -708,6 +721,7 @@ class DataParallelController:
                 primary.host, primary.port + DP_ATTENTION_HANDSHAKE_PORT_DELTA
             ).to_tcp()
             handshake = self._receive_ports_as_client(primary_endpoint)
+            self._rank_bind_port = handshake.rank_bind_port
             parallel = get_parallel()
             validate_matching_attention_topology(
                 primary_attn_tp_size=handshake.attn_tp_size,
@@ -749,9 +763,16 @@ class DataParallelController:
                     slot,
                     bind_host,
                 )
+            if self.rank_binder is not None:
+                # A port the OS picks, like the worker ports: a fixed derived
+                # port can already be some connection's ephemeral source port.
+                self._rank_bind_port, self.recv_rank_bind = get_zmq_socket_on_host(
+                    self.context, zmq.PULL, host=bind_host, restrict_peers=True
+                )
             broadcasted_ports = self._broadcast_worker_ports(server_args, worker_ports)
         else:
             broadcasted_ports = self._broadcast_worker_ports(server_args, None)
+        self._rank_bind_host = bind_host
 
         self.launch_tensor_parallel_group(
             server_args, port_args, 0, None, broadcasted_ports
@@ -808,6 +829,13 @@ class DataParallelController:
                     # compute zmq ports for this dp rank
                     rank_port_args = PortArgs.init_new(
                         server_args, dp_rank, worker_ports
+                    )
+                    rank_port_args.dp_rank_bind_ipc_name = (
+                        NetworkAddress(
+                            self._rank_bind_host, self._rank_bind_port
+                        ).to_tcp()
+                        if self._rank_bind_port
+                        else ""
                     )
                     if get_exec().moe.is_ep_scale_joiner:
                         # Scale-joiner outputs return through the primary tokenizer.

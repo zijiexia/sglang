@@ -847,8 +847,10 @@ class PortArgs:
     # empty when IPC mode derives the address from instance_id).
     load_collector_ipc_name: str = ""
 
-    # zmq address the DP controller binds for late decode-rank bind queries from
-    # the DP ranks (SGLANG_DISAGG_DECODE_LATE_RANK_BIND); empty when unused.
+    # zmq address of the DP controller's socket for late decode-rank bind queries
+    # from the DP ranks (SGLANG_DISAGG_DECODE_LATE_RANK_BIND); empty when unused.
+    # Plain DP: an ipc name set here. DP attention: the controller binds a free
+    # port and fills this in for each scheduler it launches.
     dp_rank_bind_ipc_name: str = ""
 
     # Stable token shared by all processes in one server instance, used to
@@ -941,8 +943,7 @@ class PortArgs:
                 port_base = dist_init_port + 1
 
             detokenizer_port = port_base + 1
-            # port_base + 2: late decode-rank bind queries, DP ranks -> DP controller.
-            dp_rank_bind_port = port_base + 2
+            # port_base + 2 is unused; the slot stays so the ports below keep their offsets.
             metrics_port = port_base + 3
             load_collector_port = port_base + 5
             if dp_rank is None:
@@ -999,9 +1000,6 @@ class PortArgs:
                 decoupled_spec_ipc_config=decoupled_spec_ipc_config,
                 load_collector_ipc_name=NetworkAddress(
                     dist_init_host, load_collector_port
-                ).to_tcp(),
-                dp_rank_bind_ipc_name=NetworkAddress(
-                    dist_init_host, dp_rank_bind_port
                 ).to_tcp(),
                 instance_id=instance_id,
             )

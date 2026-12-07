@@ -25,6 +25,7 @@ from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
     LoadBalanceMethod,
+    WorkerPortHandshake,
 )
 from sglang.srt.managers.decode_rank_binder import DecodeRankBinder
 from sglang.srt.managers.io_struct import (
@@ -503,6 +504,78 @@ class TestController(CustomTestCase):
             self.sent(ctl, 0)[-1], DecodeRankBindOutput(rid="a", target_rank=0)
         )
         self.assertEqual(self.sent(ctl, 1), [abort])
+
+
+class TestQuerySocket(CustomTestCase):
+    """The controller's socket sits on a port the OS picks; the port reaches the
+    other nodes in the worker-port handshake."""
+
+    def test_handshake_carries_the_port_to_the_other_nodes(self):
+        ctl = DataParallelController.__new__(DataParallelController)
+        handshake = WorkerPortHandshake(
+            worker_ports=[1, 2], attn_tp_size=1, attn_cp_size=1, rank_bind_port=4321
+        )
+        ctl._receive_ports_as_client = Mock(return_value=handshake)
+        parallel = SimpleNamespace(
+            dist_init_addr="10.0.0.1:5000", node_rank=1, nnodes=2
+        )
+        with (
+            patch(
+                "sglang.srt.managers.data_parallel_controller.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.data_parallel_controller.get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(is_ep_scale_joiner=False)
+                ),
+            ),
+        ):
+            ports = ctl._broadcast_worker_ports(SimpleNamespace(), None)
+        self.assertEqual(ports, [1, 2])
+        self.assertEqual(ctl._rank_bind_port, 4321)
+
+    def test_handshake_defaults_to_no_port(self):
+        self.assertEqual(
+            WorkerPortHandshake(
+                worker_ports=[], attn_tp_size=1, attn_cp_size=1
+            ).rank_bind_port,
+            0,
+        )
+        self.assertEqual(DataParallelController._rank_bind_port, 0)
+
+    def test_question_and_answer_cross_real_sockets(self):
+        import zmq
+
+        from sglang.srt.utils.network import (
+            NetworkAddress,
+            get_zmq_socket,
+            get_zmq_socket_on_host,
+        )
+
+        for pickle_ipc in (True, False):
+            with (
+                self.subTest(pickle_ipc=pickle_ipc),
+                patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc),
+            ):
+                context = zmq.Context(1)
+                port, pull = get_zmq_socket_on_host(
+                    context, zmq.PULL, host="127.0.0.1", restrict_peers=True
+                )
+                push = get_zmq_socket(
+                    context, zmq.PUSH, NetworkAddress("127.0.0.1", port).to_tcp(), False
+                )
+                try:
+                    question = DecodeRankBindReq(
+                        rid="a", home_rank=3, prefill_dp_rank=1
+                    )
+                    io_struct.sock_send(push, question)
+                    self.assertTrue(pull.poll(5000))
+                    self.assertEqual(io_struct.sock_recv(pull), question)
+                finally:
+                    push.close(0)
+                    pull.close(0)
+                    context.term()
 
 
 class TestWire(CustomTestCase):
