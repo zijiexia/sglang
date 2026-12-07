@@ -1043,6 +1043,11 @@ class Envs:
     # the store again first (renews the leases its read relies on; for a store
     # that may evict leased objects). Negative disables.
     SGLANG_LINKER_OWNED_REPROBE_AFTER_S = EnvFloat(-1.0)
+    # Owned load mode: one log line per store lookup and per request that
+    # computes its prompt (request id, prompt length, device prefix, pages asked
+    # and found, and a 1-in-N sample of page hashes for joining with the
+    # store's key events). 0 disables; 64 matches the store observer's sample.
+    SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE = EnvInt(0)
     # Seconds a gate-refused request waits before the pool drains towards it
     # (later arrivals stop loading, its need is reserved). Negative disables.
     SGLANG_LINKER_OWNED_DRAIN_AFTER_S = EnvFloat(3.0)

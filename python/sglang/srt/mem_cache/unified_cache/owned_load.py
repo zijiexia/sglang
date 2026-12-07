@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import zlib
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future
@@ -127,6 +128,10 @@ class OwnedLoads:
         self.renewed: set[CacheRequestHandle] = set()
         # Draft tail: the device prefix length each request was last checked at.
         self.tail_checked: dict[CacheRequestHandle, int] = {}
+        # SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE: log every lookup and every
+        # request that computes; prompt length per request for those lines.
+        self.lookup_log_sample = envs.SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE.get()
+        self.prompt_len: dict[CacheRequestHandle, int] = {}
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
         # hashes, submit time) until every rank has its answer.
@@ -195,6 +200,7 @@ class OwnedLoads:
         self._end_drain(request)
         self.renewed.discard(request)
         self.tail_checked.pop(request, None)
+        self.prompt_len.pop(request, None)
         lookup = self.pending_lookups.pop(request, None)
         if lookup is not None:
             # A lookup writes no device memory: nothing to wait for.
@@ -236,6 +242,7 @@ class OwnedLoads:
         self.pending_lookups.clear()
         self.renewed.clear()
         self.tail_checked.clear()
+        self.prompt_len.clear()
         self.lookups.clear()
         self.arrival.clear()
         self.adopted.clear()
@@ -404,6 +411,8 @@ class OwnedLoads:
         request = req.cache_request_handle
         req.init_next_round_input(cache, cow_mamba=False)
         start = req.prefix_len
+        if self.lookup_log_sample > 0:
+            self.prompt_len[request] = len(req.full_untruncated_fill_ids)
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             self._set_plain(request, _PLAIN_FINAL, "unsupported")
             return None, lookups_left
@@ -509,7 +518,9 @@ class OwnedLoads:
             if wrapper.metrics is not None:
                 wrapper.metrics.increment_linker_failures("lookup")
             restorable = []
-        return self._agreed_lookup(start, list(hashes), restorable)
+        return self._agreed_lookup(
+            start, list(hashes), restorable, req.cache_request_handle, "sync"
+        )
 
     def _reprobe(self, req: Req, start: int, hashes: list[str]) -> list[str]:
         """The pages of ``hashes`` the store still has, asked again when the
@@ -541,7 +552,7 @@ class OwnedLoads:
                 logger.warning("External linker owned re-probe failed", exc_info=True)
                 if wrapper.metrics is not None:
                     wrapper.metrics.increment_linker_failures("lookup")
-        fresh = self._agreed_lookup(start, list(hashes), restorable)
+        fresh = self._agreed_lookup(start, list(hashes), restorable, request, "reprobe")
         self.lookups[request] = fresh
         self.counters["reprobes"] += 1
         lost = len(hashes) - len(fresh.hashes)
@@ -551,7 +562,12 @@ class OwnedLoads:
         return fresh.hashes
 
     def _agreed_lookup(
-        self, start: int, hashes: list[str], restorable: list[int]
+        self,
+        start: int,
+        hashes: list[str],
+        restorable: list[int],
+        request: Optional[CacheRequestHandle] = None,
+        how: str = "",
     ) -> _Lookup:
         """Intersect this rank's answer with its peers' (a collective)."""
         page = self.cache.page_size
@@ -560,6 +576,30 @@ class OwnedLoads:
         )
         self.wrapper._record_lookup(len(hashes) * page, pages * page)
         self.counters["lookups"] += 1
+        if self.lookup_log_sample > 0 and request is not None:
+            # The shallowest sampled pages on each side of the hit: the store's
+            # key events of those pages say what became of the chain.
+            sampled = [
+                (i, h)
+                for i, h in enumerate(hashes)
+                if zlib.crc32(h.encode()) % self.lookup_log_sample == 0
+            ]
+            logger.info(
+                "Linker owned lookup: rid=%s how=%s prompt=%d device=%d asked=%d "
+                "hit=%d rank_hit=%d first_asked=%s first_missing=%s "
+                "sampled_hit=%s sampled_missing=%s",
+                request.rid,
+                how,
+                self.prompt_len.get(request, -1),
+                start,
+                len(hashes),
+                pages,
+                max(restorable or [0]),
+                hashes[0] if hashes else "-",
+                hashes[pages] if pages < len(hashes) else "-",
+                ",".join([f"{i}:{h}" for i, h in sampled if i < pages][-2:]) or "-",
+                ",".join([f"{i}:{h}" for i, h in sampled if i >= pages][:4]) or "-",
+            )
         return _Lookup(start, start + pages * page, hashes[:pages], time.perf_counter())
 
     def _poll_lookups(self) -> None:
@@ -598,7 +638,9 @@ class OwnedLoads:
                 # Some rank has no answer in time: every rank computes.
                 future.cancel()
                 self.counters["lookups_timed_out"] += 1
-            self.lookups[request] = self._agreed_lookup(start, hashes, restorable)
+            self.lookups[request] = self._agreed_lookup(
+                start, hashes, restorable, request, "async" if is_done else "timeout"
+            )
 
     def _tail(self, req: Req, end: int) -> int:
         page = self.cache.page_size
@@ -714,6 +756,14 @@ class OwnedLoads:
         self.waiting.pop(request, None)
         self.plain[request] = start
         self.counters[f"plain_{reason}"] += 1
+        if self.lookup_log_sample > 0:
+            logger.info(
+                "Linker owned plain: rid=%s prompt=%d device=%d reason=%s",
+                request.rid,
+                self.prompt_len.get(request, -1),
+                start,
+                reason,
+            )
 
     def _set_waiting(self, request: CacheRequestHandle, reason: str) -> None:
         previous = self.waiting.get(request)

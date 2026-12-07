@@ -1003,6 +1003,37 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert state["draft_tail_loaded_pages"] == 3
         assert state["draft_tail_loaded_draft_pages"] == 1
 
+    def test_lookup_log_names_the_request_and_sampled_pages(self):
+        # Sample 1 in 1: every page hash is in the line.
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE=1
+        )
+        # The store has the first two of the three pages asked for.
+        backend.lookup = MagicMock(return_value=[1, 2])
+        req = self._request("a")
+        hit = self._request("h", 5, start=400)
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        self._enqueue(cache, req, hit)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.owned_load", "INFO"
+        ) as logs:
+            self._load_admission(cache, [req, hit])
+        lookup = next(m for m in logs.output if "Linker owned lookup: rid=a " in m)
+        self.assertIn("how=sync prompt=7 device=0 asked=3 hit=2 rank_hit=2", lookup)
+        hashes = cache.linker.owned.lookups[req.cache_request_handle].hashes
+        self.assertIn(f"sampled_hit=0:{hashes[0]},1:{hashes[1]}", lookup)
+        self.assertRegex(lookup, r"first_missing=[0-9a-f]{64} ")
+        self.assertRegex(lookup, r"sampled_missing=2:[0-9a-f]{64}$")
+        plain = next(m for m in logs.output if "Linker owned plain: rid=h " in m)
+        self.assertIn("prompt=5 device=4 reason=device_hit", plain)
+
+    def test_lookup_log_is_off_by_default(self):
+        cache, backend, allocator = self._fixture()
+        req = self._request("a")
+        self._enqueue(cache, req)
+        with self.assertNoLogs("sglang.srt.mem_cache.unified_cache.owned_load", "INFO"):
+            self._load_admission(cache, [req])
+
     def test_draft_tail_is_off_without_the_switch(self):
         cache, backend, allocator = self._fixture()
         req = self._request("a")
