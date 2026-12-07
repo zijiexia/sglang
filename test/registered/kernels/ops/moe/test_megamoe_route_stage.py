@@ -142,6 +142,76 @@ class TestMegaMoERouteStage(CustomTestCase):
                     torch.cuda.synchronize()
                     self._assert_same_bytes(got, ref, num_tokens)
 
+    def test_placement_map_and_gated_load(self):
+        # dispatch: stored ids are the mapped ones, everything else unchanged.
+        # load: one count per valid (token, logical expert) pair, only while the flag is set.
+        device = torch.device("cuda")
+        gen = torch.Generator(device=device).manual_seed(5)
+        dispatch = torch.randperm(NUM_EXPERTS, device=device, generator=gen)
+        for num_tokens, pad in ((1, None), (48, None), (80, 61), (ROWS, 200)):
+            with self.subTest(num_tokens=num_tokens, pad=pad):
+                logits, bias, hidden = _inputs(num_tokens, num_tokens, device)
+                non_padded = (
+                    None
+                    if pad is None
+                    else torch.tensor([pad], dtype=torch.int32, device=device)
+                )
+                ref, got = _buffer(device), _buffer(device)
+                _fused(logits, bias, hidden, non_padded, ref)
+                load = torch.zeros(NUM_EXPERTS, dtype=torch.int32, device=device)
+                record = torch.zeros(1, dtype=torch.int32, device=device)
+                kwargs = dict(
+                    renormalize=True,
+                    routed_scaling_factor=RSF,
+                    apply_routed_scaling_factor_on_output=True,
+                    num_token_non_padded=non_padded,
+                    dispatch=dispatch,
+                    load=load,
+                    record=record,
+                )
+                megamoe_route_stage.route_and_stage_nvfp4(
+                    logits, bias, hidden, got, TOP_K, **kwargs
+                )
+                torch.cuda.synchronize()
+                self.assertEqual(int(load.sum()), 0, "flag clear: nothing recorded")
+                logical = ref.topk_idx
+                expected_ids = torch.where(
+                    logical >= 0, dispatch[logical.clamp(min=0)], logical
+                )
+                torch.testing.assert_close(got.topk_idx, expected_ids, rtol=0, atol=0)
+                got.topk_idx.copy_(ref.topk_idx)
+                self._assert_same_bytes(got, ref, num_tokens)
+
+                record.fill_(1)
+                for _ in range(2):
+                    megamoe_route_stage.route_and_stage_nvfp4(
+                        logits, bias, hidden, got, TOP_K, **kwargs
+                    )
+                torch.cuda.synchronize()
+                valid = logical[:num_tokens]
+                valid = valid[valid >= 0]
+                expected_load = 2 * torch.bincount(valid, minlength=NUM_EXPERTS)
+                torch.testing.assert_close(load.long(), expected_load, rtol=0, atol=0)
+
+    def test_placement_identity_map_matches_no_map(self):
+        device = torch.device("cuda")
+        logits, bias, hidden = _inputs(64, 9, device)
+        ref, got = _buffer(device), _buffer(device)
+        _fused(logits, bias, hidden, None, ref)
+        megamoe_route_stage.route_and_stage_nvfp4(
+            logits,
+            bias,
+            hidden,
+            got,
+            TOP_K,
+            renormalize=True,
+            routed_scaling_factor=RSF,
+            apply_routed_scaling_factor_on_output=True,
+            dispatch=torch.arange(NUM_EXPERTS, device=device),
+        )
+        torch.cuda.synchronize()
+        self._assert_same_bytes(got, ref, 64)
+
     def test_routing_against_fp64(self):
         # The stock router is itself the reference above; this pins the semantics.
         device = torch.device("cuda")

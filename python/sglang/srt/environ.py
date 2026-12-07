@@ -1545,6 +1545,37 @@ class Envs:
     # Chunk size for the rebalance expert-weight P2P exchange; set
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
+    # Placement-only EPLB for MegaMoE decode (eplb/fitted_placement.py). Needs
+    # --enable-eplb, --ep-num-redundant-experts 0 and
+    # SGLANG_OPT_MEGAMOE_FUSED_ROUTING=1. The interval between fits is
+    # --eplb-rebalance-num-iterations (forward passes).
+    SGLANG_EPLB_FITTED_PLACEMENT = EnvBool(False)
+    # Forward passes recorded before each fit (the tail of the interval).
+    SGLANG_EPLB_FITTED_WINDOW = EnvInt(1000)
+    # A layer is rearranged only if its busiest rank's load drops by this share.
+    SGLANG_EPLB_FITTED_MIN_GAIN = EnvFloat(0.03)
+    # Nothing moves unless the fit lowers the window's summed busiest-rank load
+    # by this share (the guard against chasing drift).
+    SGLANG_EPLB_FITTED_MIN_TOTAL_GAIN = EnvFloat(0.05)
+    # A window is used only if at least this share of its passes decode, and
+    # every MoE layer saw at least MIN_PAIRS routed (token, expert) pairs.
+    SGLANG_EPLB_FITTED_MIN_DECODE_FRACTION = EnvFloat(0.5)
+    SGLANG_EPLB_FITTED_MIN_PAIRS = EnvInt(4096)
+    # Layers fitted per forward pass (host only, about 0.7 ms each).
+    SGLANG_EPLB_FITTED_FIT_LAYERS = EnvInt(4)
+    # False: each layer moves between two forward passes. True: its transfer
+    # runs beside the next pass. Not safe: when a rank falls behind, the transfer
+    # in flight keeps the MegaMoE kernel's grid from forming and DeepGEMM's
+    # barrier timeout asserts.
+    SGLANG_EPLB_FITTED_ASYNC_MOVE = EnvBool(False)
+    # Record and log balancedness but never move an expert.
+    SGLANG_EPLB_FITTED_FREEZE = EnvBool(False)
+    # Stop moving after this many rebalances (0: no limit); recording goes on.
+    SGLANG_EPLB_FITTED_MAX_REBALANCES = EnvInt(0)
+    # A communicator of its own for the counts and the weight transfers, set up
+    # (with every peer pair) at start-up.
+    SGLANG_EPLB_FITTED_OWN_GROUP = EnvBool(True)
+    SGLANG_EPLB_FITTED_WARM_COMM = EnvBool(True)
 
     # ===================================================================
     # DeepGEMM
@@ -1712,6 +1743,10 @@ class Envs:
     # MegaMoE nvfp4 (MiniMax-M3): route and stage the dispatch inputs in one
     # launch instead of the top-k kernel, its padding mask and the pre-dispatch.
     SGLANG_OPT_MEGAMOE_FUSED_ROUTING = EnvBool(False)
+    # With it: also apply a static expert placement (--init-expert-location, or
+    # EPLB with --ep-dispatch-algorithm static) inside that launch instead of
+    # falling back to the top-k kernel plus an index kernel.
+    SGLANG_OPT_MEGAMOE_FUSED_ROUTING_MAP = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================

@@ -80,11 +80,19 @@ def route_and_stage_nvfp4(
     apply_routed_scaling_factor_on_output: bool,
     num_token_non_padded: Optional[torch.Tensor] = None,
     pad_rows: Optional[int] = None,
+    dispatch: Optional[torch.Tensor] = None,
+    load: Optional[torch.Tensor] = None,
+    record: Optional[torch.Tensor] = None,
 ) -> None:
     """Route ``logits`` and stage ``hidden_states`` into ``buf`` (a DeepGEMM
     nvfp4 MegaMoE ``SymmBuffer``). ``pad_rows`` (default: all of ``buf``'s
     rows) is where the (-1, 0) top-k fill past the tokens stops, as the
-    pre-dispatch kernel's. Caller must have checked :func:`covered`."""
+    pre-dispatch kernel's. Caller must have checked :func:`covered`.
+
+    Expert placement, all optional: ``dispatch`` (int64 ``[E]``) maps each routed
+    logical id to the physical slot stored in ``buf.topk_idx``; ``load`` (int32
+    ``[E]``) receives one count per valid (token, logical expert) pair while the
+    int32 device scalar ``record`` is non-zero."""
     num_tokens, num_experts = logits.shape
     hidden = hidden_states.shape[1]
     rows = buf.topk_idx.shape[0]
@@ -102,4 +110,7 @@ def route_and_stage_nvfp4(
         float(routed_scaling_factor),
         bool(renormalize),
         bool(apply_routed_scaling_factor_on_output),
+        dispatch,
+        load,
+        record,
     )
