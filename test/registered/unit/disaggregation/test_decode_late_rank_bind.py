@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import PrefillServerInfo
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
@@ -446,6 +447,9 @@ class TestController(CustomTestCase):
         ctl.round_robin_scheduler(_tokenized("a"))
         ctl.round_robin_scheduler(_tokenized("no-room", room=None))
         ctl.round_robin_scheduler(_tokenized("HEALTH_CHECK_1"))
+        warmup = _tokenized("warmup")
+        warmup.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        ctl.round_robin_scheduler(warmup)
         self.assertEqual(list(ctl.rank_binder.parked), ["a"])
         self.assertEqual(ctl.rank_binder.parked["a"].home, 0)
 

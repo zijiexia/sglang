@@ -29,6 +29,7 @@ import psutil
 import setproctitle
 import zmq
 
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -453,6 +454,8 @@ class DataParallelController:
             and getattr(req, "bootstrap_room", None) is not None
             and getattr(req, "rid", None)
             and not is_health_check_generate_req(req)
+            # Warmup and health requests use a fake transfer and never ask.
+            and getattr(req, "bootstrap_host", None) != FAKE_BOOTSTRAP_HOST
         ):
             self.rank_binder.park(req, rank)
         sock_send(self.workers[rank], req)
