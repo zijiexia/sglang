@@ -46,7 +46,7 @@ SLOT_BYTES = 16 * 128 * 2 + 16 * 4
 # short costs a query load and a pipeline restart for almost no KV work.
 MIN_SEGMENT_TILES = 2
 
-MODES = ("off", "direct", "all")
+MODES = ("off", "whole", "cut", "cut-all")
 
 
 @dataclass(frozen=True)
@@ -95,6 +95,63 @@ def _chunk_bounds(tail_items: int, num_ctas: int, min_segment: int) -> List[int]
     return bounds
 
 
+def _pack(
+    per_cta: List[List[tuple]],
+    segments: List[int],
+    first_tail_item: int,
+    query_length: int,
+    num_kv_heads: int,
+) -> Schedule:
+    """Flatten per-CTA (item, tile begin, tile end, segment) works."""
+    items_per_request = query_length * num_kv_heads
+    work_range: List[int] = []
+    work_info: List[int] = []
+    kv_begin: List[int] = []
+    kv_end: List[int] = []
+    split_idx: List[int] = []
+    split_count: List[int] = []
+    for works in per_cta:
+        begin = len(work_info)
+        for item, tile_begin, tile_end, segment in works:
+            request, rest = divmod(item, items_per_request)
+            query, head = divmod(rest, num_kv_heads)
+            work_info.append((query << 32) | (head << 16) | request)
+            kv_begin.append(tile_begin)
+            kv_end.append(tile_end)
+            split_idx.append(segment)
+            split_count.append(
+                segments[item - first_tail_item] if item >= first_tail_item else 1
+            )
+        work_range.append((len(work_info) << 32) | begin)
+    return Schedule(
+        work_range=work_range,
+        work_info=work_info,
+        kv_begin=kv_begin,
+        kv_end=kv_end,
+        split_idx=split_idx,
+        split_count=split_count,
+        max_segments=max(segments, default=1),
+        first_tail_item=first_tail_item,
+        tail_items=len(segments),
+    )
+
+
+def build_whole_schedule(
+    batch_size: int, query_length: int, num_kv_heads: int, num_ctas: int
+) -> Schedule:
+    """Every item whole, dealt round-robin to the CTAs: the direct grid's work
+    on the persistent kernel. No item is cut, so nothing is merged and the
+    output is the direct grid's, byte for byte."""
+    if min(batch_size, query_length, num_kv_heads, num_ctas) <= 0:
+        raise ValueError("schedule dimensions must be positive")
+    num_items = batch_size * query_length * num_kv_heads
+    per_cta = [
+        [(item, 0, TILES_PER_ITEM, 0) for item in range(cta, num_items, num_ctas)]
+        for cta in range(num_ctas)
+    ]
+    return _pack(per_cta, [], num_items, query_length, num_kv_heads)
+
+
 def build_contiguous_schedule(
     batch_size: int,
     query_length: int,
@@ -138,40 +195,7 @@ def build_contiguous_schedule(
             begin = item_end
     if max(segments) > MAX_SEGMENTS:
         return None
-
-    items_per_request = query_length * num_kv_heads
-    work_range, work_info, kv_begin, kv_end, split_idx, split_count = (
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-    )
-    for works in per_cta:
-        begin = len(work_info)
-        for item, tile_begin, tile_end, segment in works:
-            request, rest = divmod(item, items_per_request)
-            query, head = divmod(rest, num_kv_heads)
-            work_info.append((query << 32) | (head << 16) | request)
-            kv_begin.append(tile_begin)
-            kv_end.append(tile_end)
-            split_idx.append(segment)
-            split_count.append(
-                segments[item - first_tail_item] if item >= first_tail_item else 1
-            )
-        work_range.append((len(work_info) << 32) | begin)
-    return Schedule(
-        work_range=work_range,
-        work_info=work_info,
-        kv_begin=kv_begin,
-        kv_end=kv_end,
-        split_idx=split_idx,
-        split_count=split_count,
-        max_segments=max(segments),
-        first_tail_item=first_tail_item,
-        tail_items=tail_items,
-    )
+    return _pack(per_cta, segments, first_tail_item, query_length, num_kv_heads)
 
 
 def select_schedule(
@@ -183,9 +207,10 @@ def select_schedule(
 ) -> Optional[Schedule]:
     """The schedule to install for ``mode``, or None to keep the package's.
 
-    ``direct`` replaces only the plans the package would launch as a direct
-    grid with a partial last wave; ``all`` also replaces its uniform stream-K
-    plans (for measurements)."""
+    ``whole`` and ``cut`` replace only the plans the package launches as a
+    direct grid: ``whole`` with the same whole items on the persistent kernel,
+    ``cut`` with the balanced tail. ``cut-all`` also replaces the package's
+    uniform stream-K plans (for measurements)."""
     if mode not in MODES:
         raise ValueError(
             f"SGLANG_MINIMAX_M3_MSA_STREAM_K_TAIL must be one of {MODES}, got {mode!r}"
@@ -193,8 +218,11 @@ def select_schedule(
     if mode == "off":
         return None
     num_items = batch_size * query_length * num_kv_heads
-    if mode == "direct" and package_tail_mode(num_items, num_ctas) != "direct":
+    direct = package_tail_mode(num_items, num_ctas) == "direct"
+    if mode != "cut-all" and not direct:
         return None
+    if mode == "whole":
+        return build_whole_schedule(batch_size, query_length, num_kv_heads, num_ctas)
     schedule = build_contiguous_schedule(
         batch_size, query_length, num_kv_heads, num_ctas
     )
@@ -238,6 +266,11 @@ def install(backend_plan, schedule: Schedule, *, device, gqa_group_size: int) ->
     slot_elements = gqa_group_size * (128 * 2 + 4) // 2
     if slot_elements * 2 != SLOT_BYTES:
         raise ValueError("the in-kernel merge is built for 16 query heads per KV head")
+    # The kernel reads its work list only on the split path (more than one
+    # split and a merge workspace); a schedule of whole items claims two slots
+    # it never writes.
+    slots = max(schedule.max_segments, 2)
+    merge_items = max(schedule.tail_items, 1)
     _plan_extension().install(
         backend_plan,
         gpu(schedule.work_range, torch.int64),
@@ -246,13 +279,11 @@ def install(backend_plan, schedule: Schedule, *, device, gqa_group_size: int) ->
         gpu(schedule.kv_end, torch.int32),
         gpu(schedule.split_idx, torch.int32),
         gpu(schedule.split_count, torch.int32),
-        torch.zeros(schedule.tail_items, dtype=torch.int32, device=device),
+        torch.zeros(merge_items, dtype=torch.int32, device=device),
         torch.empty(
-            schedule.tail_items * schedule.max_segments * slot_elements,
-            dtype=torch.bfloat16,
-            device=device,
+            merge_items * slots * slot_elements, dtype=torch.bfloat16, device=device
         ),
-        schedule.max_segments,
+        slots,
         schedule.first_tail_item,
     )
 

@@ -106,24 +106,42 @@ class TestMiniMaxMsaStreamKTail(CustomTestCase):
                 if count > 1:
                     self.assertGreaterEqual(end - begin, sk.MIN_SEGMENT_TILES)
 
+    def test_whole_schedule_is_the_direct_grid_work(self):
+        for requests in (3, 17, 18, 19, 23):
+            schedule = sk.build_whole_schedule(requests, QUERY_LEN, KV_HEADS, CTAS)
+            works = _works(schedule)
+            num_items = requests * QUERY_LEN * KV_HEADS
+            self.assertEqual(sorted(w[1] for w in works), list(range(num_items)))
+            for cta, item, begin, end, segment, count in works:
+                self.assertEqual((begin, end, segment, count), (0, 16, 0, 1))
+                self.assertEqual(item % CTAS, cta)
+            self.assertEqual(schedule.max_segments, 1)
+            self.assertEqual(schedule.tail_items, 0)
+            per_cta = [(p >> 32) - (p & 0xFFFFFFFF) for p in schedule.work_range]
+            self.assertLessEqual(max(per_cta) - min(per_cta), 1)
+
     def test_mode_selection(self):
+        def select(mode, requests):
+            return sk.select_schedule(mode, requests, QUERY_LEN, KV_HEADS, CTAS)
+
         # 16 requests: 512 items = 3 waves + 56, which the package already cuts in two.
         self.assertEqual(sk.package_tail_mode(512, CTAS), "uniform")
-        self.assertIsNone(sk.select_schedule("direct", 16, QUERY_LEN, KV_HEADS, CTAS))
-        self.assertIsNotNone(sk.select_schedule("all", 16, QUERY_LEN, KV_HEADS, CTAS))
+        for mode in ("whole", "cut"):
+            self.assertIsNone(select(mode, 16))
+        self.assertGreater(select("cut-all", 16).max_segments, 1)
         # 17 and 18 requests: 88 and 120 leftover items, direct grid in the package.
         for requests in (17, 18):
-            self.assertEqual(
-                sk.package_tail_mode(requests * 32, CTAS), "direct", requests
-            )
-            self.assertIsNotNone(
-                sk.select_schedule("direct", requests, QUERY_LEN, KV_HEADS, CTAS)
-            )
+            self.assertEqual(sk.package_tail_mode(requests * 32, CTAS), "direct")
+            self.assertEqual(select("whole", requests).max_segments, 1)
+            self.assertGreater(select("cut", requests).max_segments, 1)
         # 19 requests: 608 items are exactly four waves; nothing to cut.
-        self.assertIsNone(sk.select_schedule("all", 19, QUERY_LEN, KV_HEADS, CTAS))
-        self.assertIsNone(sk.select_schedule("off", 17, QUERY_LEN, KV_HEADS, CTAS))
+        self.assertEqual(sk.package_tail_mode(608, CTAS), "direct")
+        self.assertIsNone(select("cut", 19))
+        self.assertIsNone(select("cut-all", 19))
+        self.assertEqual(select("whole", 19).tail_items, 0)
+        self.assertIsNone(select("off", 17))
         with self.assertRaises(ValueError):
-            sk.select_schedule("on", 17, QUERY_LEN, KV_HEADS, CTAS)
+            select("on", 17)
 
 
 if __name__ == "__main__":

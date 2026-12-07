@@ -47,7 +47,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
                            at::Tensor split_count, at::Tensor merge_counter,
                            at::Tensor merge_workspace, int max_segments,
                            int64_t first_tail_item) {
-    TORCH_CHECK(max_segments > 1, "a balanced schedule cuts at least one item");
+    TORCH_CHECK(max_segments > 1,
+                "the kernel reads a work list only with more than one split");
     TORCH_CHECK(work_range.is_cuda() && work_range.scalar_type() == at::kLong &&
                     work_info.scalar_type() == at::kLong,
                 "work ranges and work items must be CUDA int64 tensors");

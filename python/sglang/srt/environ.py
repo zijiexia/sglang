@@ -2661,14 +2661,17 @@ class Envs:
     #         epilogue rounds the projection to BF16 first, as that GEMM stores it
     #   f32   the epilogue works on the f32 accumulator. Same output formats, but not the
     #         bytes of the unfused chain (its inputs skip that BF16 rounding); faster
-    # MiniMax-M3 decode on the MSA-v1 Q8KV4 attention with 16 query heads per KV head: the
-    # schedule of the work items left over after the whole waves (one item per SM).
-    #   off    (default) the package's: stream-K when the leftover items fit half the SMs,
-    #          else the direct grid, whose last wave runs partly idle (129-152 rows, ...)
-    #   direct replaces only those direct-grid plans: the leftover items' KV tiles are cut
-    #          into one equal contiguous chunk per SM and merged in the kernel
-    #   all    replaces the package's stream-K plans too (for measurements)
-    # Not the bytes of the package's plan: a cut item is merged from partial softmaxes.
+    # MiniMax-M3 decode on the MSA-v1 Q8KV4 attention with 16 query heads per KV head: what
+    # replaces the package's direct-grid plans (the row counts whose work items do not fill
+    # a whole number of waves of one item per SM and whose leftover is more than half a wave,
+    # e.g. 129-152 rows on 152 SMs).
+    #   off     (default) the package's plan
+    #   whole   the same whole items as a precomputed work list on the persistent kernel;
+    #           the bytes of the package's plan
+    #   cut     the leftover items' KV tiles cut into one equal contiguous chunk per SM and
+    #           merged in the kernel; not the bytes of the package's plan (a cut item is
+    #           merged from partial softmaxes, as in the package's own stream-K plans)
+    #   cut-all cut, also in place of the package's stream-K plans (for measurements)
     SGLANG_MINIMAX_M3_MSA_STREAM_K_TAIL = EnvStr("off")
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
