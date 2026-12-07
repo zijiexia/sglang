@@ -79,33 +79,40 @@ def _reason(**overrides):
 
 class TestDSparkDraftKVTailRing(CustomTestCase):
     def test_floor(self):
-        self.assertEqual(draft_tail_floor(100, WINDOW_LEFT), 0)
-        self.assertEqual(draft_tail_floor(4096, WINDOW_LEFT), 0)
-        self.assertEqual(draft_tail_floor(4097, WINDOW_LEFT), 1)
-        self.assertEqual(draft_tail_floor(150000, WINDOW_LEFT), 150000 - 4096)
-        self.assertEqual(draft_tail_floor(150000, WINDOW_LEFT, 512), 150000 - 512)
-        self.assertEqual(draft_tail_floor(300, WINDOW_LEFT, 512), 0)
+        self.assertEqual(draft_tail_floor(100, WINDOW_LEFT, PAGE), 0)
+        self.assertEqual(draft_tail_floor(4096 + 127, WINDOW_LEFT, PAGE), 0)
+        self.assertEqual(draft_tail_floor(4096 + 128, WINDOW_LEFT, PAGE), 128)
+        self.assertEqual(
+            draft_tail_floor(150000, WINDOW_LEFT, PAGE), (150000 - 4096) // PAGE * PAGE
+        )
+        self.assertEqual(draft_tail_floor(150000, WINDOW_LEFT, PAGE, 512), 149376)
+        self.assertEqual(draft_tail_floor(300, WINDOW_LEFT, PAGE, 512), 0)
 
-    def test_decode_rows_are_the_ring_locs_of_the_window(self):
+    def test_decode_pages_hold_the_ring_locs_of_the_window(self):
         ring = _ring()
         for req, seq_len in ((0, 5), (2, 4096), (3, 4097), (5, 123457)):
-            rows = ring.transfer_rows(req, seq_len)
-            floor = draft_tail_floor(seq_len, WINDOW_LEFT)
+            pages = ring.transfer_rows(req, seq_len)
+            floor = draft_tail_floor(seq_len, WINDOW_LEFT, PAGE)
             self.assertEqual(int(ring.min_pos[req]), floor)
+            self.assertEqual(pages.dtype, np.int32)
+            self.assertEqual(len(pages), -(-(seq_len - floor) // PAGE))
+            self.assertLessEqual(len(pages), ring.pages_per_req - 1)
+            # Page j of the transfer is where the ring keeps positions
+            # floor + j * PAGE ...: the rows the draft reads them from.
             positions = torch.arange(floor, seq_len)
             want = ring.locs(torch.full_like(positions, req), positions)
-            self.assertEqual(rows.dtype, np.int32)
-            self.assertTrue(np.array_equal(rows, want.numpy()))
-            # Distinct rows inside the request's block, never the sink page.
-            self.assertEqual(len(set(rows.tolist())), seq_len - floor)
-            base = PAGE + req * ring.rows_per_req
-            self.assertTrue(((rows >= base) & (rows < base + ring.rows_per_req)).all())
+            got = (
+                torch.from_numpy(pages).to(torch.int64)[(positions - floor) // PAGE]
+                * PAGE
+                + (positions - floor) % PAGE
+            )
+            self.assertTrue(torch.equal(got, want))
             # The rows a later draft block writes do not alias a key its window
             # still reads.
             block = torch.arange(seq_len, seq_len + BLOCK)
             block_rows = ring.locs(torch.full_like(block, req), block)
-            read_from = seq_len + BLOCK - (WINDOW_LEFT + 1)
-            still_read = rows[max(0, read_from - floor) :]
+            read_from = max(floor, seq_len + BLOCK - (WINDOW_LEFT + 1))
+            still_read = want[read_from - floor :]
             self.assertFalse(set(block_rows.tolist()) & set(still_read.tolist()))
 
     def test_window_rows_equal_locs_and_are_shared_within_a_step(self):
@@ -125,49 +132,48 @@ class TestDSparkDraftKVTailRing(CustomTestCase):
         positions_2d = starts[:2, None] + torch.arange(BLOCK)[None, :]
         self.assertEqual(ring.window_rows(reqs, positions_2d).shape, (2, BLOCK))
 
-    def test_rows_fit_the_pool(self):
+    def test_pages_fit_the_pool(self):
         ring = _ring()
         pool_rows = draft_kv_ring_pool_rows(
             req_to_token_rows=REQ_ROWS, rows_per_req=ring.rows_per_req, page_size=PAGE
         )
-        rows = ring.transfer_rows(REQ_ROWS - 1, 99999)
-        self.assertLess(int(rows.max()), pool_rows)
+        pages = ring.transfer_rows(REQ_ROWS - 1, 99999)
+        self.assertLessEqual((int(pages.max()) + 1) * PAGE, pool_rows)
 
-    def test_prefill_rows_pair_with_decode_rows(self):
-        req_to_token = torch.arange(1, 1 + 3 * 200000, dtype=torch.int32).view(3, -1)
+    def test_prefill_pages_pair_with_decode_pages(self):
+        req_to_token = torch.arange(PAGE, PAGE + 3 * 200064, dtype=torch.int32).view(
+            3, -1
+        )
         sender = DSparkDraftTailSender(pool=_pool(), window_left=WINDOW_LEFT)
         ring = _ring()
         for seq_len in (7, 4096, 150001):
             src = sender.target_rows(req_to_token, 1, seq_len).numpy()
             dst = ring.transfer_rows(4, seq_len)
-            floor = draft_tail_floor(seq_len, WINDOW_LEFT)
-            self.assertTrue(np.array_equal(src, req_to_token[1, floor:seq_len].numpy()))
+            floor = draft_tail_floor(seq_len, WINDOW_LEFT, PAGE)
+            want = (req_to_token[1, floor:seq_len:PAGE] // PAGE).numpy()
+            self.assertTrue(np.array_equal(src, want))
             a, b = draft_kv_ring_row_pairs(src, dst)
-            self.assertEqual(len(a), seq_len - floor)
-            self.assertEqual(len(b), seq_len - floor)
+            self.assertEqual(len(a), len(dst))
+            self.assertEqual(len(b), len(dst))
 
     def test_context_cap(self):
         ring = _ring(context_cap=512)
-        rows = ring.transfer_rows(1, 10000)
-        self.assertEqual(len(rows), 512)
-        self.assertEqual(int(ring.min_pos[1]), 10000 - 512)
-        self.assertEqual(
-            int(ring.relative_seq_lens(torch.tensor([1]), torch.tensor([10000]))), 512
-        )
+        pages = ring.transfer_rows(1, 10000)
+        self.assertEqual(int(ring.min_pos[1]), (10000 - 512) // PAGE * PAGE)
+        self.assertEqual(len(pages), 5)
 
-    def test_sender_registers_one_item_per_token_row(self):
+    def test_both_sides_register_one_item_per_page(self):
         pool = _pool()
-        pool.get_contiguous_buf_infos = lambda: (
-            [10, 20],
-            [1 << 20, 1 << 20],
-            [PAGE * 512] * 2,
-        )
+        infos = ([10, 20], [1 << 20, 1 << 20], [PAGE * 512] * 2)
+        pool.get_contiguous_buf_infos = lambda: infos
         sender = DSparkDraftTailSender(pool=pool, window_left=WINDOW_LEFT)
-        self.assertEqual(
-            sender.ring_buf_infos(), ([10, 20], [1 << 20, 1 << 20], [512, 512])
-        )
+        self.assertEqual(sender.ring_buf_infos(), infos)
         self.assertEqual(sender.floor_buf_infos(), ([], [], []))
         self.assertTrue(sender.paged)
+        ring = _ring()
+        ring.pool = pool
+        self.assertEqual(ring.ring_buf_infos(), infos)
+        self.assertEqual(ring.floor_buf_infos(), ([], [], []))
 
     def test_unsupported_reasons(self):
         self.assertIsNone(_reason())

@@ -10,15 +10,17 @@ still brings its draft KV back) and sends each request's last window of draft
 rows into the decode ring as a ``DRAFT_RING`` state, in place of the request's
 whole draft KV.
 
-Both sides derive the window from the transferred length alone:
+Both sides derive the window from the transferred length alone, in whole pages:
 
-    floor(seq_len) = max(0, seq_len - (window_left + 1))
-    prefill rows   = req_to_token[req, floor:seq_len]      (draft pool slots)
-    decode rows    = ring rows of positions [floor, seq_len)
+    floor(seq_len) = max(0, seq_len - (window_left + 1)) rounded down to a page
+    prefill pages  = the request's KV pages from floor on   (draft pool pages)
+    decode pages   = the request's ring pages 0, 1, ...     (ring positions are
+                                                             relative to floor)
 
 so no floor travels on the wire; the decode side records it when it builds its
-rows. The first draft step attends ``[seq_len + block - window, seq_len +
-block)``, which the transferred rows cover.
+pages. The first draft step attends ``[seq_len + block - window, seq_len +
+block)``, which the transferred pages cover. A last partial page carries rows
+past ``seq_len`` that decode writes before it reads them.
 """
 
 from typing import Any, Callable, List, Optional, Tuple
@@ -32,13 +34,16 @@ from sglang.srt.speculative.dflash_draft_ring import (
 )
 
 
-def draft_tail_floor(seq_len: int, window_left: int, context_cap: int = 0) -> int:
-    """First position of the draft rows a transfer of ``seq_len`` tokens carries.
-    ``context_cap`` > 0 keeps fewer rows (measurement only)."""
+def draft_tail_floor(
+    seq_len: int, window_left: int, page_size: int, context_cap: int = 0
+) -> int:
+    """First position of the draft pages a transfer of ``seq_len`` tokens
+    carries, a page boundary. ``context_cap`` > 0 keeps fewer rows (measurement
+    only)."""
     keep = window_left + 1
     if context_cap > 0:
         keep = min(keep, context_cap)
-    return max(0, seq_len - keep)
+    return max(0, seq_len - keep) // page_size * page_size
 
 
 def draft_kv_tail_ring_unsupported_reason(
@@ -145,15 +150,18 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
         return rows
 
     def transfer_rows(self, req_pool_idx: int, seq_len: int) -> np.ndarray:
-        """Ring rows of positions ``[floor, seq_len)`` in position order, and
+        """Ring pages of positions ``[floor, seq_len)`` in position order, and
         records ``floor`` for the slot. Idempotent."""
-        floor = draft_tail_floor(seq_len, self.window_left, self.context_cap)
+        page = self.sink_rows
+        floor = draft_tail_floor(seq_len, self.window_left, page, self.context_cap)
         self._set_floor(req_pool_idx, floor)
-        rel = np.arange(seq_len - floor, dtype=np.int64)
-        rows = (
-            self.sink_rows + req_pool_idx * self.rows_per_req + rel % self.rows_per_req
-        )
-        return rows.astype(np.int32)
+        num_pages = -(-(seq_len - floor) // page)
+        first = 1 + req_pool_idx * self.pages_per_req
+        return np.arange(first, first + num_pages, dtype=np.int32)
+
+    def ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
+        """The draft pool's buffers with one item per ring page."""
+        return self.pool.get_contiguous_buf_infos()
 
     def floor_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         return [], [], []
@@ -161,7 +169,7 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
 
 class DSparkDraftTailSender:
     """The prefill server's side: the per-token draft pool, registered with one
-    item per token row, and a request's last window of rows."""
+    item per page, and a request's last window of pages."""
 
     paged = True
     sends_floor = False
@@ -173,8 +181,7 @@ class DSparkDraftTailSender:
         self.context_cap = int(context_cap)
 
     def ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
-        ptrs, lens, item_lens = self.pool.get_contiguous_buf_infos()
-        return ptrs, lens, [n // self.pool.page_size for n in item_lens]
+        return self.pool.get_contiguous_buf_infos()
 
     def floor_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         return [], [], []
@@ -182,7 +189,8 @@ class DSparkDraftTailSender:
     def target_rows(
         self, req_to_token: torch.Tensor, req_pool_idx: int, seq_len: int
     ) -> torch.Tensor:
-        """Draft pool slots of positions ``[floor, seq_len)``: the draft KV of a
+        """Draft pool pages of positions ``[floor, seq_len)``: the draft KV of a
         token lives at the target's slot id."""
-        floor = draft_tail_floor(seq_len, self.window_left, self.context_cap)
-        return req_to_token[req_pool_idx, floor:seq_len].to(torch.int32)
+        page = self.pool.page_size
+        floor = draft_tail_floor(seq_len, self.window_left, page, self.context_cap)
+        return (req_to_token[req_pool_idx, floor:seq_len:page] // page).to(torch.int32)
