@@ -610,6 +610,9 @@ class Envs:
     # threshold can differ from the full search only where the kept mass is within float
     # rounding of top_p.
     SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT = EnvBool(False)
+    # Debug: log every N-th one-call top-p's kept-token counts and the rows the compact
+    # search could not take (a device read; 0 = off).
+    SGLANG_DSPARK_TOP_P_COMPACT_LOG_EVERY = EnvInt(0)
     # DSpark draft KV commit into an FP8 draft pool (--speculative-draft-kv-cache-dtype
     # fp8_e4m3): quantize inside the fused one-launch write instead of falling back to
     # the per-layer write. V stores the same bits as that write; K comes from the fused

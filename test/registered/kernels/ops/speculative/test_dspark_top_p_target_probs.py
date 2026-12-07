@@ -351,20 +351,27 @@ class TestTopPOneCallCompact(CustomTestCase):
                         self.assertFalse(fell_back, where)
 
     def test_verify_sized_batches(self):
-        # 12 and 16 requests of 8 rows, each request with its own top_p and temperature.
+        # 12 and 16 requests of 8 rows. Peaked rows at temperature 1 stay within the
+        # buffer; a hot, wide request (many tokens above the floor) sends the call to
+        # the full rows. Same probabilities either way.
         for requests in (1, 12, 16, 24):
             rows = requests * 8
-            g = torch.Generator(device=DEVICE).manual_seed(requests)
-            top_ps = 0.5 + 0.49 * torch.rand(requests, device=DEVICE, generator=g)
-            temperatures = 0.6 + torch.rand(requests, 1, device=DEVICE, generator=g)
             logits = _peaked(rows, 100 + requests)
-            full, compact = self._both(logits, top_ps, temperatures, 8)
+            g = torch.Generator(device=DEVICE).manual_seed(requests)
+            top_ps = 0.5 + 0.45 * torch.rand(requests, device=DEVICE, generator=g)
+            full, compact = self._both(
+                logits, top_ps, torch.ones(requests, 1, device=DEVICE), 8
+            )
             self.assertTrue(torch.equal(full, compact), requests)
             self.assertFalse(bool(compact_fell_back(logits).any()), requests)
             kept = (compact > 0).sum(dim=-1)
             self.assertGreater(int(kept.min()), 0)
-            # The rows of this test are not flat: far fewer kept tokens than a slice holds.
             self.assertLess(int(kept.max()), 512)
+
+            temperatures = 0.6 + torch.rand(requests, 1, device=DEVICE, generator=g)
+            top_ps = 0.5 + 0.49 * torch.rand(requests, device=DEVICE, generator=g)
+            full, compact = self._both(logits, top_ps, temperatures, 8)
+            self.assertTrue(torch.equal(full, compact), requests)
 
     def test_one_flat_row_sends_the_call_to_the_full_rows(self):
         logits = _peaked(16, 5)

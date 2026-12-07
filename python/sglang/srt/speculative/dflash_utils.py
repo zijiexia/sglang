@@ -1249,6 +1249,41 @@ def _warn_top_p_one_call_fallback(logits: torch.Tensor) -> None:
     )
 
 
+_TOP_P_COMPACT_STATS_CALLS = 0
+
+
+def _log_top_p_compact_stats(logits: torch.Tensor, target_probs: torch.Tensor) -> None:
+    """SGLANG_DSPARK_TOP_P_COMPACT_LOG_EVERY=N: every N-th one-call top-p, how many
+    rows the compact search could not take and how many tokens top-p kept. Reads the
+    device, so it waits for the call: a one-off check, not for serving."""
+    every = envs.SGLANG_DSPARK_TOP_P_COMPACT_LOG_EVERY.get()
+    if every <= 0:
+        return
+    global _TOP_P_COMPACT_STATS_CALLS
+    _TOP_P_COMPACT_STATS_CALLS += 1
+    if _TOP_P_COMPACT_STATS_CALLS % every:
+        return
+    from sglang.kernels.ops.speculative.dspark.top_p_probs import compact_fell_back
+
+    kept = (target_probs > 0).sum(dim=-1).sort().values
+    rows = kept.numel()
+    fell_back = (
+        int(compact_fell_back(logits).sum())
+        if envs.SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT.get()
+        else -1
+    )
+    logger.info(
+        "DSpark top-p: %d rows, %d over the compact buffer; kept tokens "
+        "min %d p50 %d p90 %d max %d",
+        rows,
+        fell_back,
+        int(kept[0]),
+        int(kept[rows // 2]),
+        int(kept[(rows * 9) // 10]),
+        int(kept[-1]),
+    )
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1288,6 +1323,7 @@ def build_speculative_verify_target_probs(
                 top_ps=sampling_info.top_ps,
                 rows_per_request=draft_token_num,
             )
+            _log_top_p_compact_stats(next_token_logits, target_probs)
             return target_probs.view(bs, draft_token_num, -1)
         _warn_top_p_one_call_fallback(next_token_logits)
 
