@@ -162,6 +162,42 @@ class TestShortestPrefillFirst(CustomTestCase):
             queue = self.policy.calc_priority(queue)
         self.assertEqual([req.rid for req in queue], ["cached", "short", "long"])
 
+    def _rank_three_times(self, req, matched_tokens, probes_external_store):
+        probes = []
+
+        def match(r, tree_cache, token_ids=None, *, probe_external=True, **kwargs):
+            probes.append(probe_external)
+            r.num_matched_prefix_tokens = matched_tokens[len(probes) - 1]
+
+        with (
+            patch(
+                "sglang.srt.managers.schedule_policy.match_kv_cache", side_effect=match
+            ),
+            patch.object(
+                self.policy.tree_cache,
+                "probes_external_store",
+                return_value=probes_external_store,
+            ),
+        ):
+            for _ in matched_tokens:
+                self.policy._compute_prefix_matches(
+                    [req], CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+                )
+        return probes
+
+    def test_ranking_looks_up_the_external_store_once(self):
+        req = self.make_req("a", 64)
+        probes = self._rank_three_times(req, [48, 16, 16], True)
+        self.assertEqual(probes, [True, False, False])
+        self.assertEqual(req.num_matched_prefix_tokens, 48)
+        req.reset_for_retract()
+        self.assertIsNone(req.external_hit_end)
+
+    def test_ranking_without_an_external_store_uses_the_latest_match(self):
+        req = self.make_req("a", 64)
+        self._rank_three_times(req, [48, 16, 16], False)
+        self.assertEqual(req.num_matched_prefix_tokens, 16)
+
     def test_equal_work_uses_arrival_time(self):
         older = self.make_req("z", 32, arrived=1)
         newer = self.make_req("a", 32, arrived=2)
@@ -199,65 +235,34 @@ class TestShortestPrefillFirst(CustomTestCase):
         self.policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
         self.assertEqual(queue, [short, replay])
 
-    def test_chunk_limit_reserves_complete_short_prefills(self):
-        continuation = self.make_req("continuation", 16384)
-        waiting = [self.make_req("a", 512), self.make_req("b", 1024)]
-        self.assertEqual(
-            self.policy.shortest_prefill_chunk_limit(
-                continuation, waiting, 4096, 256, processed_tokens=0
-            ),
-            2560,
-        )
-
-    def test_reservation_rounds_to_pages_and_keeps_continuation_progress(self):
-        continuation = self.make_req("continuation", 16384)
-        self.assertEqual(
-            self.policy.shortest_prefill_chunk_limit(
-                continuation,
-                [self.make_req("short", 257)],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
-            3584,
-        )
-        self.assertEqual(
-            self.policy.shortest_prefill_chunk_limit(
-                continuation,
-                [self.make_req("short", 3840)],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
-            256,
-        )
-
-    def test_no_reservation_when_request_cannot_fit_or_is_not_shorter(self):
+    def test_split_ahead_of_chunked_selects_shorter_requests(self):
         continuation = self.make_req("continuation", 8192)
-        for waiting, budget in [
-            ([], 4096),
-            ([self.make_req("same", 8192)], 4096),
-            ([self.make_req("too-large", 4096)], 4096),
-            ([self.make_req("short", 1)], 256),
-        ]:
-            with self.subTest(budget=budget, waiting=[req.rid for req in waiting]):
-                self.assertIsNone(
-                    self.policy.shortest_prefill_chunk_limit(
-                        continuation, waiting, budget, 256, processed_tokens=0
-                    )
-                )
-
-    def test_other_policy_keeps_normal_chunk_limit(self):
-        self.policy.policy = CacheAwarePolicy.HRRN
-        self.assertIsNone(
-            self.policy.shortest_prefill_chunk_limit(
-                self.make_req("continuation", 8192),
-                [self.make_req("short", 512)],
-                4096,
-                256,
-                processed_tokens=0,
-            )
+        a = self.make_req("a", 512)
+        b = self.make_req("b", 1024)
+        same = self.make_req("same", 8192)
+        longer = self.make_req("longer", 16384)
+        ahead, behind = self.policy.split_ahead_of_chunked(
+            [a, b, same, longer], continuation, processed_tokens=0
         )
+        self.assertEqual([r.rid for r in ahead], ["a", "b"])
+        self.assertEqual([r.rid for r in behind], ["same", "longer"])
+
+        ahead_empty, behind_empty = self.policy.split_ahead_of_chunked(
+            [], continuation, processed_tokens=0
+        )
+        self.assertEqual(ahead_empty, [])
+        self.assertEqual(behind_empty, [])
+
+        ahead_none, behind_all = self.policy.split_ahead_of_chunked(
+            [same, longer], continuation, processed_tokens=0
+        )
+        self.assertEqual(ahead_none, [])
+        self.assertEqual([r.rid for r in behind_all], ["same", "longer"])
+
+    def test_other_policy_has_no_preemptive_chunk_order(self):
+        self.assertTrue(self.policy.has_preemptive_chunk_order)
+        self.policy.policy = CacheAwarePolicy.HRRN
+        self.assertFalse(self.policy.has_preemptive_chunk_order)
 
     def test_staged_storage_prefix_counts_as_cached(self):
         # A buffer-mode storage hit stays outside the tree until admission.
@@ -280,16 +285,13 @@ class TestShortestPrefillFirst(CustomTestCase):
             self.policy.poll_storage_prefetches(queue)
             self.policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
             self.assertEqual(queue, [staged, short])
-            self.assertEqual(
-                self.policy.shortest_prefill_chunk_limit(
-                    self.make_req("continuation", 16384),
-                    [staged],
-                    4096,
-                    256,
-                    processed_tokens=0,
-                ),
-                3840,
+            ahead, behind = self.policy.split_ahead_of_chunked(
+                [staged],
+                self.make_req("continuation", 100),
+                processed_tokens=0,
             )
+            self.assertEqual(ahead, [staged])
+            self.assertEqual(behind, [])
             # Neither a stop policy that polling would cut short nor another
             # schedule policy polls.
             can_poll.return_value = False
@@ -321,19 +323,18 @@ class TestShortestPrefillFirst(CustomTestCase):
         self.assertEqual(queue, [old_long, new_short])
 
         continuation = self.make_req("continuation", 16384)
-        self.assertEqual(
-            policy.shortest_prefill_chunk_limit(
-                continuation, [new_short], 4096, 256, processed_tokens=3000
-            ),
-            3840,
+        ahead, behind = policy.split_ahead_of_chunked(
+            [new_short], continuation, processed_tokens=3000
         )
+        self.assertEqual(ahead, [new_short])
+        self.assertEqual(behind, [])
         fresh_short = self.make_req("fresh_short", 10)
         fresh_short.arrival_processed_tokens = 40000
-        self.assertIsNone(
-            policy.shortest_prefill_chunk_limit(
-                continuation, [fresh_short], 4096, 256, processed_tokens=40000
-            )
+        ahead_aged, behind_aged = policy.split_ahead_of_chunked(
+            [fresh_short], continuation, processed_tokens=40000
         )
+        self.assertEqual(ahead_aged, [])
+        self.assertEqual(behind_aged, [fresh_short])
 
     def test_invalid_aging_factor_is_rejected(self):
         for schedule_policy, factor in [

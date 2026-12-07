@@ -21,6 +21,8 @@ A layer-wise load lands in device slots private to the loading request and joins
 only when that request inserts it like any computed KV. A failed load therefore
 reaches nothing but its own requests, which the scheduler aborts.
 Prefetch publishes complete KV before admission and recomputes failed reads.
+Owned (:mod:`owned_load`) reads before admission like prefetch, into slots the
+request keeps like layer-wise.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -54,6 +57,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     LinkerTransferPhase,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.owned_load import OwnedLoads
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
@@ -182,6 +186,7 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
+    prefetch_async_lookup = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -204,6 +209,21 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    def submit_lookup(
+        self, rid: str, transfers: list[PoolTransfer]
+    ) -> Future[list[int]] | None:
+        """Submit a non-blocking lookup."""
+        logger.warning_once(
+            "External linker %s.%s is using the default submit_lookup() "
+            "implementation, which calls synchronous lookup(). Override "
+            "submit_lookup() to implement actual asynchronous lookup.",
+            type(self).__module__,
+            type(self).__name__,
+        )
+        future = Future()
+        future.set_result(self.lookup(rid, transfers))
+        return future
+
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
@@ -217,6 +237,13 @@ class UnifiedCacheLinker(ABC):
 
         Local to this rank; the tree intersects the sets across ranks.
         """
+
+    renew_prefix_on_lookup = False
+    # With it: device-held pages a renewal finds missing are written back.
+    heal_prefix_on_renew = False
+
+    def renew(self, transfers: list[PoolTransfer]) -> None:
+        """Renew the store leases of pages this rank already holds on device."""
 
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
@@ -280,15 +307,22 @@ class ExternalCacheHitMarker(NamedTuple):
 @dataclass
 class _ExternalCachePrefetch:
     key: RadixKey
+    hashes: list[str]
+    device_hit_len: int
     anchor_node_id: NodeId
     anchor_lock: DecLockRefParams
+    lookup_future: Future[list[int]] | None
     component_transfers: list[tuple[TreeComponent, PoolTransfer]]
-    future: Future[bool] | None = None
+    load_future: Future[bool] | None = None
     timeout_s: float = 0.0
     wait_started: float | None = None
     discard: bool = False
+    # Retries a rejected read still has; see `_RejectedPrefetch`.
+    retries_left: int = 0
     # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
     stop_reason: str = ""
+    # Issued again after an earlier attempt of the same request was refused.
+    is_retry: bool = False
 
 
 class _RejectedPrefetch(NamedTuple):
@@ -298,15 +332,29 @@ class _RejectedPrefetch(NamedTuple):
     retries_left: int
 
 
+class _HeldPrefetch(NamedTuple):
+    """A published prefetch kept locked until its owner is admitted."""
+
+    node_id: NodeId
+    lock: DecLockRefParams
+    num_tokens: int
+
+
 class _PendingOffload(NamedTuple):
     lock_node_id: NodeId
     lock_params: DecLockRefParams
     publish_node_ids: list[NodeId]
     queued_at: float
+    # A repair of device-held pages the store had lost: the tree already
+    # counts them as stored, so its offload state is not touched.
+    heal: bool = False
 
 
 class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
+
+    # Request-owned loads; None outside load_mode "owned".
+    owned: Optional[OwnedLoads] = None
 
     def __init__(
         self,
@@ -326,10 +374,12 @@ class UnifiedCacheLinkerWrapper:
                 f"components; unsupported: {names}"
             )
 
+        self.renew_stats: Counter = Counter()
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
-        if self.load_mode == "prefetch" and cache.pp_size > 1:
+        self.prefetch_async_lookup = cache_linker.prefetch_async_lookup
+        if self.load_mode in ("prefetch", "owned") and cache.pp_size > 1:
             raise ValueError("External linker prefetch currently requires PP=1.")
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
@@ -370,6 +420,19 @@ class UnifiedCacheLinkerWrapper:
         self.rejected_prefetch_retries = max(
             0, envs.SGLANG_LINKER_PREFETCH_REJECTED_RETRIES.get()
         )
+        # Published prefetches stay locked until their owner is admitted or
+        # leaves, up to this share of the full-attention pool. Off at 0: the
+        # pages are then plain cache another request's allocation may evict.
+        self.prefetch_hold_ratio = min(
+            1.0, max(0.0, envs.SGLANG_LINKER_PREFETCH_HOLD_RATIO.get())
+        )
+        self.held_prefetches: dict[CacheRequestHandle, _HeldPrefetch] = {}
+        self.held_prefetch_tokens = 0
+        # Where each published prefetch ended, until its request is admitted.
+        self.published_prefetch_ends: dict[CacheRequestHandle, int] = {}
+
+        if self.load_mode == "owned":
+            self.owned = OwnedLoads(self)
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -391,8 +454,8 @@ class UnifiedCacheLinkerWrapper:
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size
         device_hit_len = result.device_prefix_len
-        if self.load_mode == "prefetch":
-            # Prefetch is issued on enqueue; only completed GPU KV is matchable.
+        if self.load_mode in ("prefetch", "owned"):
+            # Read before admission; a match reports device KV only.
             return result
         if device_hit_len >= len(key):
             return result
@@ -446,6 +509,9 @@ class UnifiedCacheLinkerWrapper:
 
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
+        if self.owned is not None:
+            self.owned.enqueue(req)
+            return
         if self.load_mode != "prefetch":
             return
         request = req.cache_request_handle
@@ -456,6 +522,9 @@ class UnifiedCacheLinkerWrapper:
             if previous.rid == request.rid and previous != request:
                 del self.deferred_prefetches[previous]
                 self.rejected_prefetches.pop(previous, None)
+        for previous in list(self.held_prefetches):
+            if previous.rid == request.rid and previous != request:
+                self._release_hold(previous, "replaced")
         if self.cache.disable or request in self.prefetches:
             return
         if self.protected_continuation is not None:
@@ -490,55 +559,56 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(t is None for t in lookups):
             return
-        try:
-            # TODO: Run storage lookup asynchronously to avoid blocking scheduling.
-            restorable = self.cache_linker.lookup(req.rid, lookups)
-        except Exception:
-            logger.warning("External linker prefetch lookup failed", exc_info=True)
-            if self.metrics is not None:
-                self.metrics.increment_linker_failures("lookup")
-            restorable = []
-        pages = self._sync_restorable_prefix(
-            restorable, num_pages=len(hashes), device_hit_pages=0
-        )
-        self._record_lookup(len(hashes) * page, pages * page)
-        if not pages:
-            return
-        end = start + pages * page
+        anchor_node_id = req.last_node
+        lookup_future = None
+        pages = 0
+        if self.prefetch_async_lookup:
+            try:
+                lookup_future = self.cache_linker.submit_lookup(req.rid, lookups)
+            except Exception:
+                logger.warning(
+                    "External linker prefetch lookup submission failed", exc_info=True
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("lookup")
+            accepted = torch.tensor([lookup_future is not None], dtype=torch.int)
+            self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+            if not accepted.item():
+                if lookup_future is not None:
+                    lookup_future.cancel()
+                return
+            self._renew_device_prefix(req, start // page)
+        else:
+            try:
+                restorable = self.cache_linker.lookup(req.rid, lookups)
+            except Exception:
+                logger.warning("External linker prefetch lookup failed", exc_info=True)
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("lookup")
+                restorable = []
+            pages = self._prefetch_hit_pages(len(hashes), restorable)
+            self._renew_device_prefix(req, start // page)
+            if not pages:
+                return
+        anchor_lock = self.cache.inc_lock_ref(anchor_node_id).to_dec_params()
         state = _ExternalCachePrefetch(
-            key[:end],
-            req.last_node,
-            self.cache.inc_lock_ref(req.last_node).to_dec_params(),
-            [],
+            key=key,
+            hashes=hashes,
+            device_hit_len=start,
+            anchor_node_id=anchor_node_id,
+            anchor_lock=anchor_lock,
+            lookup_future=lookup_future,
+            component_transfers=[],
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
+            retries_left=retries_left,
+            is_retry=rejected is not None,
         )
         self.prefetches[request] = state
-        try:
-            for component in self._components:
-                transfer = component.build_external_linker_transfer(
-                    LinkerTransferPhase.LOAD, None, hashes[:pages]
-                )
-                if transfer is None:
-                    break
-                state.component_transfers.append((component, transfer))
-            if len(state.component_transfers) == len(self._components):
-                state.future = self.cache_linker.prefetch(
-                    [t for _, t in state.component_transfers]
-                )
-        except Exception:
-            logger.warning("External linker prefetch submission failed", exc_info=True)
-        accepted = torch.tensor([state.future is not None], dtype=torch.int)
-        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        if not accepted.item():
-            state.stop_reason = "rejected"
-            self._cancel_prefetch(request)
-            self.check_prefetch_events()
-            if retries_left > 0:
-                self.rejected_prefetches[request] = _RejectedPrefetch(
-                    pages * page, retries_left - 1
-                )
-                self.deferred_prefetches[request] = None
+        if pages:
+            self._start_prefetch_load(request, state, pages)
+            if state.discard:
+                self.check_prefetch_events()
 
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         state = self.prefetches.get(request)
@@ -574,8 +644,9 @@ class UnifiedCacheLinkerWrapper:
             if reason and not state.stop_reason:
                 state.stop_reason = reason
             state.discard = True
-            if state.future is not None:
-                state.future.cancel()
+            future = state.lookup_future or state.load_future
+            if future is not None:
+                future.cancel()
 
     def report_continuation(
         self, *, request: CacheRequestHandle, admitted: bool, parked_for_memory: bool
@@ -598,6 +669,7 @@ class UnifiedCacheLinkerWrapper:
             if not state.discard:
                 self._cancel_prefetch(victim)
                 self.deferred_prefetches[victim] = None
+        self.yield_holds()
 
     def release_protection(
         self, *, chunked_request: Optional[CacheRequestHandle]
@@ -643,11 +715,89 @@ class UnifiedCacheLinkerWrapper:
         return storage.available_units(sub_pool) + self.cache.full_evictable_size()
 
     def revoke_deferred_prefetch(self, request: CacheRequestHandle) -> None:
+        """The request was admitted: it holds its own prefix from here on."""
         self.deferred_prefetches.pop(request, None)
-        self.rejected_prefetches.pop(request, None)
+        if self.rejected_prefetches.pop(request, None) is not None:
+            self._count_retry("revoked")
+        self._release_hold(request, "admitted")
+
+    def _count_retry(self, outcome: str) -> None:
+        if self.metrics is not None:
+            self.metrics.increment_linker_prefetch_retries(outcome)
+
+    def _hold_prefetch(
+        self, request: CacheRequestHandle, node_id: NodeId, num_tokens: int
+    ) -> None:
+        if self.prefetch_hold_ratio <= 0 or request in self.held_prefetches:
+            return
+        storage, sub_pool = self.cache.components[
+            ComponentType.FULL
+        ].storage_and_sub_pool()
+        capacity = (
+            storage.available_units(sub_pool)
+            + self.cache.full_evictable_size()
+            + self.cache.full_protected_size()
+        )
+        if self.held_prefetch_tokens + num_tokens > self.prefetch_hold_ratio * capacity:
+            self._count_hold("capped")
+            return
+        lock = self.cache.inc_lock_ref(node_id).to_dec_params()
+        self.held_prefetches[request] = _HeldPrefetch(node_id, lock, num_tokens)
+        self.held_prefetch_tokens += num_tokens
+
+    def _release_hold(self, request: CacheRequestHandle, outcome: str) -> None:
+        held = self.held_prefetches.pop(request, None)
+        if held is not None:
+            self.held_prefetch_tokens -= held.num_tokens
+            self.cache.dec_lock_ref(held.node_id, held.lock)
+            self._count_hold(outcome)
+
+    def _count_hold(self, outcome: str) -> None:
+        if self.metrics is not None:
+            self.metrics.increment_linker_prefetch_holds(outcome)
+
+    def yield_holds(
+        self,
+        keep: Optional[CacheRequestHandle] = None,
+        need_tokens: Optional[int] = None,
+    ) -> None:
+        """Admission lacked KV for a request: give back held prefetches so a
+        hold never starves the queue.
+
+        With ``need_tokens`` the latest holds go first and the rest stay once
+        the pool has that much room; at least one always goes, so each refused
+        pass makes progress. Without it every other hold goes.
+        """
+        released = 0
+        for request in reversed(list(self.held_prefetches)):
+            if request == keep:
+                continue
+            if need_tokens is not None and released and self._kv_room() >= need_tokens:
+                break
+            self._release_hold(request, "yielded")
+            released += 1
+
+    def yield_holds_for(self, req: Req, chunk_size: Optional[int] = None) -> None:
+        """Admission lacked KV for ``req``: give back other requests' holds
+        until the pool has room for what it computes next, one chunk at most."""
+        need = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if chunk_size is not None and chunk_size > 0:
+            need = min(need, chunk_size)
+        self.yield_holds(keep=req.cache_request_handle, need_tokens=max(need, 0))
+
+    def record_admitted_prefix(
+        self, request: CacheRequestHandle, prefix_len: int
+    ) -> None:
+        """Count published prefetch tokens the request no longer matched at its
+        first admission. Later chunks of the same request are not counted."""
+        end = self.published_prefetch_ends.pop(request, None)
+        if end is not None and self.metrics is not None and end > prefix_len:
+            self.metrics.increment_linker_prefetch_lost_tokens(end - prefix_len)
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
+        if self.owned is not None:
+            return self.owned.size(pool)
         return sum(
             len(transfer.device_indices)
             for state in self.prefetches.values()
@@ -655,13 +805,45 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
+    def reads_in_flight(self) -> bool:
+        """Whether a read issued before admission still owns device slots."""
+        return bool(self.prefetches) or (self.owned is not None and self.owned.busy())
+
     def check_prefetch_events(self) -> None:
+        if self.owned is not None:
+            self.owned.poll()
+            return
         if not self.prefetches:
             return
-        pending = list(self.prefetches.items())
+        if self.prefetch_async_lookup:
+            lookup_pending = [
+                (request, state)
+                for request, state in self.prefetches.items()
+                if state.lookup_future is not None
+            ]
+            if lookup_pending:
+                ready = torch.tensor(
+                    [state.lookup_future.done() for _, state in lookup_pending],
+                    dtype=torch.int,
+                )
+                self.cache._all_reduce_attn_groups(
+                    ready, torch.distributed.ReduceOp.MIN
+                )
+                for (request, _), done in zip(lookup_pending, ready.tolist()):
+                    if done:
+                        self._finish_prefetch_lookup(request)
+            pending = [
+                (request, state)
+                for request, state in self.prefetches.items()
+                if state.lookup_future is None
+            ]
+        else:
+            pending = list(self.prefetches.items())
+        if not pending:
+            return
         progress = []
         for _, state in pending:
-            future = state.future
+            future = state.load_future
             done = future is None or future.done()
             landed = False
             try:
@@ -678,13 +860,81 @@ class UnifiedCacheLinkerWrapper:
             if done:
                 self._finish_prefetch(request, publish=bool(landed))
 
+    def _finish_prefetch_lookup(self, request: CacheRequestHandle) -> None:
+        state = self.prefetches.get(request)
+        if state is None or state.lookup_future is None:
+            return
+        future = state.lookup_future
+        assert future.done()
+        try:
+            restorable = [] if future.cancelled() else future.result()
+        except Exception:
+            logger.warning("External linker prefetch lookup failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("lookup")
+            restorable = []
+        if state.discard:
+            restorable = []
+
+        pages = self._prefetch_hit_pages(len(state.hashes), restorable)
+        if not pages:
+            self._finish_prefetch(request, publish=False)
+            return
+
+        state.lookup_future = None
+        self._start_prefetch_load(request, state, pages)
+
+    def _prefetch_hit_pages(self, num_pages: int, restorable: list[int]) -> int:
+        pages = self._sync_restorable_prefix(
+            restorable, num_pages=num_pages, device_hit_pages=0
+        )
+        page_size = self.cache.page_size
+        self._record_lookup(num_pages * page_size, pages * page_size)
+        return pages
+
+    def _start_prefetch_load(
+        self, request: CacheRequestHandle, state: _ExternalCachePrefetch, pages: int
+    ) -> None:
+        page = self.cache.page_size
+        end = state.device_hit_len + pages * page
+        state.key = state.key[:end]
+        try:
+            for component in self._components:
+                transfer = component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOAD, None, state.hashes[:pages]
+                )
+                if transfer is None:
+                    break
+                state.component_transfers.append((component, transfer))
+            if len(state.component_transfers) == len(self._components):
+                state.load_future = self.cache_linker.prefetch(
+                    [transfer for _, transfer in state.component_transfers]
+                )
+        except Exception:
+            logger.warning("External linker prefetch submission failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("load")
+        accepted = torch.tensor([state.load_future is not None], dtype=torch.int)
+        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+        if not accepted.item():
+            state.stop_reason = "rejected"
+            self._cancel_prefetch(request)
+            if state.retries_left > 0:
+                self.rejected_prefetches[request] = _RejectedPrefetch(
+                    pages * page, state.retries_left - 1
+                )
+                self.deferred_prefetches[request] = None
+            elif state.is_retry:
+                self._count_retry("exhausted")
+
     def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
         state = self.prefetches.pop(request, None)
         if state is None:
             return
-        # Event polling or reset/close has already quiesced every device writer.
-        if state.future is not None:
-            assert state.future.done()
+        # Event polling or reset/close has quiesced the active backend operation.
+        for future in (state.lookup_future, state.load_future):
+            if future is not None:
+                assert future.done()
         end = len(state.key)
         if self.metrics is not None:
             outcome = "published" if publish else (state.stop_reason or "failed")
@@ -735,10 +985,107 @@ class UnifiedCacheLinkerWrapper:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
+            if state.is_retry:
+                self._count_retry("published")
+            self.published_prefetch_ends[request] = end
+            if inserted.last_device_node is not None:
+                self._hold_prefetch(request, inserted.last_device_node, len(full))
             if self.metrics is not None:
                 self.metrics.increment_linker_load_tokens(len(full), "prefetch")
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+
+    def _renew_device_prefix(self, req: Req, device_pages: int) -> None:
+        """Renew the store leases of the prefix the device holds for ``req``.
+
+        Lookups probe only what the device lacks, so without this the head of a
+        chain keeps the oldest lease in the store and is evicted before its
+        tail, which then cannot be restored.
+        """
+        if not device_pages or not self.cache_linker.renew_prefix_on_lookup:
+            return
+        cache = self.cache
+        hashes = (
+            cache.get_prefix_hash_values(req.last_node)
+            + cache.tree_core.get_hash_values(req.last_node)
+        )[:device_pages]
+        if len(hashes) < device_pages:
+            return
+        transfers = [
+            c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
+            for c in self._components
+        ]
+        if any(t is None for t in transfers):
+            return
+        present = None
+        try:
+            present = self.cache_linker.renew(transfers)
+        except Exception:
+            logger.warning("External linker prefix renewal failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("renew")
+        if not isinstance(present, int):
+            present = device_pages
+        if self.cache_linker.heal_prefix_on_renew:
+            # A repair takes a tree lock and an offload slot, so every rank of
+            # the attention group acts on the same answer.
+            agreed = torch.tensor([present], dtype=torch.int)
+            cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+            present = int(agreed.item())
+        # How much of what the device holds the store has lost: the part a
+        # later lookup from the head of the chain could not restore.
+        self.renew_stats["requests"] += 1
+        self.renew_stats["pages"] += device_pages
+        if present < device_pages:
+            self.renew_stats["broken_requests"] += 1
+            self.renew_stats["missing_pages"] += device_pages - present
+            if self.cache_linker.heal_prefix_on_renew:
+                self._heal_device_prefix(req, hashes, present, device_pages)
+
+    def _heal_device_prefix(
+        self, req: Req, hashes: Sequence[str], present: int, device_pages: int
+    ) -> None:
+        """Write back the device-held pages from ``present`` on that the store
+        no longer has. The tree marks a stored node once and never offers it
+        again, so the write is built from the request's own prefix; the put
+        path skips every page the store still holds."""
+        if len(self._components) != 1:
+            # Window and state pools keep their own slots; not covered.
+            return
+        cache = self.cache
+        page = cache.page_size
+        indices = cache.path_device_indices(req.last_node)
+        if len(indices) < device_pages * page:
+            return
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            device_indices=indices[present * page : device_pages * page].to(
+                torch.int64
+            ),
+            keys=list(hashes[present:device_pages]),
+        )
+        # The pages stay on the device until the write has been acknowledged.
+        lock_params = cache.inc_lock_ref(req.last_node).to_dec_params()
+        try:
+            queued = self.cache_linker.offload([transfer])
+        except BaseException:
+            cache.dec_lock_ref(req.last_node, lock_params)
+            raise
+        if not queued:
+            cache.dec_lock_ref(req.last_node, lock_params)
+            return
+        self.pending_offloads.append(
+            _PendingOffload(
+                req.last_node, lock_params, [], time.perf_counter(), heal=True
+            )
+        )
+        self.renew_stats["heal_writes"] += 1
+        self.renew_stats["heal_pages"] += device_pages - present
+        if self.metrics is not None:
+            self.metrics.increment_linker_offload_tokens(
+                (device_pages - present) * page
+            )
+            self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
@@ -979,7 +1326,7 @@ class UnifiedCacheLinkerWrapper:
         self, ack_id: NodeId, old_node_id: NodeId, new_node_ids: list[NodeId]
     ) -> None:
         for index, pending in enumerate(self.pending_offloads):
-            if pending.lock_node_id != ack_id:
+            if pending.lock_node_id != ack_id or pending.heal:
                 continue
             publish_node_ids = []
             for node_id in pending.publish_node_ids:
@@ -1006,9 +1353,12 @@ class UnifiedCacheLinkerWrapper:
         now = time.perf_counter()
         for success in successes:
             pending = self.pending_offloads.pop(0)
-            self.cache.tree_core.finish_external_linker_offload(
-                pending.publish_node_ids, pending.lock_node_id, success
-            )
+            if pending.heal:
+                self.renew_stats["heal_done" if success else "heal_failed"] += 1
+            else:
+                self.cache.tree_core.finish_external_linker_offload(
+                    pending.publish_node_ids, pending.lock_node_id, success
+                )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
             if self.metrics is not None:
                 self.metrics.observe_linker_offload_duration(now - pending.queued_at)
@@ -1031,6 +1381,11 @@ class UnifiedCacheLinkerWrapper:
         none enter the reduction. The verdict is reduced because an MLA dedup
         peer only receives the broadcast and never sees the source's error.
         """
+        if self.owned is not None:
+            # Owned loads landed before admission; the batch that took them
+            # has built its inputs, so the references can go.
+            for rid in self.owned.take_committed_rids():
+                self.private_load_indices.pop(rid, None)
         rids, self.inflight_load_rids = self.inflight_load_rids, []
         if not rids:
             return []
@@ -1076,17 +1431,22 @@ class UnifiedCacheLinkerWrapper:
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
+        if self.owned is not None:
+            self.owned.clear()
         self.hit_markers.clear()
         self._clear_protection()
         self.deferred_prefetches.clear()
         self.rejected_prefetches.clear()
+        self.yield_holds()
+        self.published_prefetch_ends.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
         for pending in self.pending_offloads:
-            self.cache.tree_core.finish_external_linker_offload(
-                pending.publish_node_ids, pending.lock_node_id, False
-            )
+            if not pending.heal:
+                self.cache.tree_core.finish_external_linker_offload(
+                    pending.publish_node_ids, pending.lock_node_id, False
+                )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
         self.pending_offloads.clear()
         if self.metrics is not None:
@@ -1097,9 +1457,13 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         self.deferred_prefetches.pop(request, None)
         self.rejected_prefetches.pop(request, None)
+        self._release_hold(request, "released")
+        self.published_prefetch_ends.pop(request, None)
         if request == self.protected_continuation:
             self._clear_protection()
         self._cancel_prefetch(request, reason="released")
+        if self.owned is not None:
+            self.owned.release(request)
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):
