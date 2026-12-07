@@ -122,6 +122,16 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
     def shared_read_ends(self, fm):
         return SharedReadEnds.PRE_REPLAY
 
+    def glue_target_verify_metadata(self) -> str:
+        # The verify prep is the decode plan refresh: device launches that read the
+        # runner's slots, req_to_token and the plan's own buffers. Nothing is computed
+        # on the host per step, so one captured graph per replay key can replace it.
+        if not envs.SGLANG_MINIMAX_M3_GLUE_VERIFY_METADATA.get():
+            return "SGLANG_MINIMAX_M3_GLUE_VERIFY_METADATA is off"
+        if get_parallel().attn_dp_enabled:
+            return "attention DP"
+        return ""
+
     def init_forward_metadata_out_graph(self, forward_batch, in_capture=False):
         self.forward_metadata = SimpleNamespace(
             msa_v1_decode_plan=None,

@@ -567,6 +567,10 @@ class Envs:
     # DSpark opt-in: apply the simulated correct_len / bonus inside the folded verify epilogue
     # (CUDA/HIP graph) instead of falling back to the eager accept + commit path.
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
+    # Diagnostic: every N DSpark decode steps, log the p50/p90 host time of each stage of
+    # the step (draft, verify planning, target metadata, graph launches, accept) and the
+    # device time between the draft and target graphs. 0 = off.
+    SGLANG_DSPARK_STEP_TIMING_EVERY = EnvInt(0)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
 
@@ -599,6 +603,22 @@ class Envs:
     # call. Same tie-preserving softmax and the same threshold as the switch above; the
     # renorm adds the kept mass in a different order.
     SGLANG_DSPARK_TOP_P_ONE_CALL = EnvBool(False)
+    # With SGLANG_DSPARK_TOP_P_ONE_CALL: the threshold search reads only the tokens that
+    # can be kept (those at or above 0.5 * (1 - top_p) / vocab, at most 512 per 4096-token
+    # slice) instead of every row in full. A call with a nearly flat row reads the full
+    # rows as before. The fraction it asks for is rescaled by the copied mass, so the
+    # threshold can differ from the full search only where the kept mass is within float
+    # rounding of top_p.
+    SGLANG_DSPARK_TOP_P_ONE_CALL_COMPACT = EnvBool(False)
+    # With SGLANG_DSPARK_TOP_P_ONE_CALL, on ranks that sample only their own requests
+    # (attention DP with one attention TP rank, where the stock renorm is not the
+    # deterministic one either): FlashInfer's plain AIR radix search instead of its
+    # deterministic one. A row whose kept mass is within float rounding of top_p may get
+    # either neighbouring threshold from call to call.
+    SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX = EnvBool(False)
+    # Debug: log every N-th one-call top-p's kept-token counts and the rows the compact
+    # search could not take (a device read; 0 = off).
+    SGLANG_DSPARK_TOP_P_COMPACT_LOG_EVERY = EnvInt(0)
     # DSpark draft KV commit into an FP8 draft pool (--speculative-draft-kv-cache-dtype
     # fp8_e4m3): quantize inside the fused one-launch write instead of falling back to
     # the per-layer write. V stores the same bits as that write; K comes from the fused
@@ -1784,6 +1804,12 @@ class Envs:
     # EPLB with --ep-dispatch-algorithm static) inside that launch instead of
     # falling back to the top-k kernel plus an index kernel.
     SGLANG_OPT_MEGAMOE_FUSED_ROUTING_MAP = EnvBool(False)
+    # Experiment knob for the MegaMoE (DEP) shared expert of MiniMax-M3; default keeps
+    # today's behavior. "fork": beside the router and the MegaMoE kernel on the alt
+    # stream. "serial": on the main stream before the router. "lead": forked, but the
+    # MegaMoE pre-dispatch and main kernel launch only after the shared chain is done.
+    # "skip_timing_only": not computed at all (WRONG outputs; kernel timing arms only).
+    SGLANG_MINIMAX_M3_MEGAMOE_SHARED_MODE = EnvStr("fork")
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
@@ -2663,6 +2689,11 @@ class Envs:
     # the pages for the Q8K8 kernel. Needs the MSA heads-per-KV patch
     # (docker/patches/minimax-msa); without it the Q8K8 path stays, with a warning.
     SGLANG_MINIMAX_M3_PREFILL_Q8KV4_HALF_HEADS = EnvBool(False)
+    # MiniMax-M3 DSpark: replay the target verify's attention metadata prep (the MSA
+    # decode plan refresh) as one captured graph per replay key instead of running
+    # its Python and kernel launches every step. Also needs
+    # SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.
+    SGLANG_MINIMAX_M3_GLUE_VERIFY_METADATA = EnvBool(False)
     # TP4 MiniMax-M3.1-Flash decode at 1-32 rows: the attention output's all-reduce + residual add
     # + post-attention RMSNorm on FlashInfer's one-shot Lamport kernel ("trtllm" or "mnnvl";
     # empty keeps the push-plane kernel). Same BF16 in and out, FP32 accumulation.

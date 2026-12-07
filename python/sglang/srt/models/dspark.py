@@ -34,6 +34,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 if TYPE_CHECKING:
@@ -959,6 +960,7 @@ class DSparkDraftMixin:
             else self.project_target_hidden(target_hidden)
         )
 
+        STEP_TIMER.mark("commit_project")
         bundle = self._fused_kv_write_bundle(pool)
         if bundle is not None:
             from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
@@ -993,6 +995,7 @@ class DSparkDraftMixin:
                 k_scale_is_tensor=bundle.k_scale_is_tensor,
                 v_scale_is_tensor=bundle.v_scale_is_tensor,
             )
+            STEP_TIMER.mark("commit_fused_write")
             return
 
         stacked = self._stacked_ctx_kv_params()
@@ -1000,6 +1003,7 @@ class DSparkDraftMixin:
             k_all, v_all = self._project_ctx_kv_stacked(
                 ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
             )
+        STEP_TIMER.mark("commit_stacked_project")
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if isinstance(attn, DFlashMLAAttention):

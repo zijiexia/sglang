@@ -404,6 +404,7 @@ from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -2288,6 +2289,7 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
+            STEP_TIMER.gap_mark("gap_ingest")
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2312,13 +2314,16 @@ class Scheduler(
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
+            STEP_TIMER.gap_mark("gap_next_batch")
 
             # Launch the current batch
             if batch:
                 batch_result = self.run_batch(batch)
+                STEP_TIMER.gap_mark("gap_run_post")
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
+                STEP_TIMER.gap_mark("gap_war_copy")
             else:
                 batch_result = None
                 self._sched_idled = True
@@ -2327,6 +2332,7 @@ class Scheduler(
             if self.last_batch:
                 if not process_last_batch_early:
                     pop_and_process()
+                    STEP_TIMER.gap_mark("gap_process_result")
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
@@ -2340,6 +2346,7 @@ class Scheduler(
             self.last_batch = batch
 
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+            STEP_TIMER.gap_mark("gap_sample_check")
 
     def should_process_last_batch_early(
         self, last_batch: Optional[ScheduleBatch]

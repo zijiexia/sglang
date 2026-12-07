@@ -47,6 +47,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dspark_components.dspark_step_timing import STEP_TIMER
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
@@ -1154,7 +1155,7 @@ class SchedulerBatchResultProcessor:
         result: GenerationBatchResult,
     ):
         if result.copy_done is not None:
-            result.copy_done.synchronize()
+            STEP_TIMER.timed_wait("result_wait", result.copy_done.synchronize)
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         auxiliary_output = result.auxiliary_host_output
@@ -1295,7 +1296,9 @@ class SchedulerBatchResultProcessor:
                 auxiliary_output_starts,
             )
 
+        STEP_TIMER.gap_mark("gap_proc_before_stream")
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
+        STEP_TIMER.gap_mark("gap_proc_stream")
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
