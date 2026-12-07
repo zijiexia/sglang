@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
+from dataclasses import replace
 from queue import Empty, Queue
 
 import numpy as np
@@ -25,6 +26,10 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
+)
+from sglang.srt.mem_cache.unified_cache.draft_store_tail import (
+    DraftStoreTail,
+    draft_sliding_window,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -140,10 +145,13 @@ def _bytes_at(ptr: int, size: int, device: torch.device) -> torch.Tensor:
     return torch.frombuffer(ctypes.string_at(ptr, size), dtype=torch.uint8)
 
 
-def _page_pack_layout(pools, pool_suffixes, storage_suffix: str, split: bool = False):
+def _page_pack_layout(
+    pools, pool_suffixes, storage_suffix: str, split: bool = False, apart=()
+):
     """Pools that share a page's Mooncake object, the object's key suffix,
     each pool's byte offset inside the page, and the size of the first object
-    when the page is stored as two (0: one object).
+    when the page is stored as two (0: one object). Pools in ``apart`` keep
+    their own object per page.
 
     The store allocator rounds every object up to a size bin (a 4-bit mantissa
     times a power of two), so one object per page wastes less than one per
@@ -155,6 +163,7 @@ def _page_pack_layout(pools, pool_suffixes, storage_suffix: str, split: bool = F
         for name, pool in pools.items()
         if pool.indices_from_pool == PoolName.KV
         and name not in pool_suffixes
+        and name not in apart
         and pool.packed
     ]
     if len(members) < 2:
@@ -233,6 +242,31 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.heal_prefix_on_renew = bool(
             extra_config.pop("heal_prefix_on_renew", False)
         )
+        # Keep the draft KV of a page in the store only for the last
+        # `draft_tail_tokens` tokens of each prompt (0: for every page). See
+        # draft_store_tail.py.
+        draft_tail_tokens = int(extra_config.pop("draft_tail_tokens", 0) or 0)
+        self.draft_tail = None
+        if draft_tail_tokens:
+            if self.load_mode != "owned":
+                raise ValueError("draft_tail_tokens requires load_mode 'owned'.")
+            if PoolName.DRAFT not in self.pools:
+                raise ValueError("draft_tail_tokens requires a sidecar draft KV pool.")
+            window = draft_sliding_window(
+                getattr(server_args, "speculative_draft_model_path", None)
+            )
+            if window is not None and draft_tail_tokens < window:
+                raise ValueError(
+                    f"draft_tail_tokens={draft_tail_tokens} is below the draft "
+                    f"model's sliding window of {window} tokens."
+                )
+            self.draft_tail = DraftStoreTail(draft_tail_tokens, self.page_size)
+            logger.info(
+                "Mooncake direct linker draft tail: draft KV stored for the last "
+                "%d tokens of a prompt (draft window %s)",
+                draft_tail_tokens,
+                window,
+            )
         # Store the pools of a page as one object instead of one per pool.
         pack_page_objects = bool(extra_config.pop("pack_page_objects", False))
         # With it: two objects per page, cut where the allocator wastes least.
@@ -263,6 +297,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.storage = storage
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
+        self.storage.tail_pools = (PoolName.DRAFT,) if self.draft_tail else ()
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
@@ -293,6 +328,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.storage.pool_suffixes,
                 storage_suffix,
                 split=pack_page_split,
+                apart=self.storage.tail_pools,
             )
             if pack_page_objects
             else ((), "", {}, 0)
@@ -450,6 +486,31 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.lookup_queue.put((future, rid, list(transfers)))
         return future
 
+    def _tail_only(self, expanded: list[PoolTransfer]) -> list[PoolTransfer]:
+        """Cut the transfers of tail-only pools down to the pages they are
+        stored for (a read or a write; an exists query keeps its page list)."""
+        if getattr(self, "draft_tail", None) is None:
+            return expanded
+        kept = []
+        for transfer in expanded:
+            if transfer.name in self.storage.tail_pools:
+                if transfer.tail_from is None:
+                    raise ValueError(
+                        f"Transfer of tail-only pool {transfer.name} has no tail."
+                    )
+                first = min(len(transfer.keys), max(0, transfer.tail_from))
+                if first == len(transfer.keys):
+                    continue
+                per_page = len(transfer.host_indices) // len(transfer.keys)
+                transfer = replace(
+                    transfer,
+                    keys=transfer.keys[first:],
+                    host_indices=transfer.host_indices[first * per_page :],
+                    tail_from=0,
+                )
+            kept.append(transfer)
+        return kept
+
     def renew(self, transfers: list[PoolTransfer]) -> int | None:
         """Renew the leases of these pages; returns how many leading pages the
         store still holds (None when nothing was asked)."""
@@ -486,8 +547,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return None
         if self._fault("refuse"):
             return None
-        expanded = self.pool_group.resolve_transfers(
-            transfers, allow_partial=True, allow_missing_kv=True
+        expanded = self._tail_only(
+            self.pool_group.resolve_transfers(
+                transfers, allow_partial=True, allow_missing_kv=True
+            )
         )
         if not expanded:
             return None
@@ -965,7 +1028,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if not expanded:
             return False
         self.freeze_gc_once()
-        expanded = [t for t in expanded if t.name in self.offload_pools]
+        expanded = [
+            t for t in self._tail_only(expanded) if t.name in self.offload_pools
+        ]
         if not expanded:
             self.offload_results.put(True)
             return True
