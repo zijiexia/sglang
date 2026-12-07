@@ -1772,34 +1772,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         return out
 
-    def _draft_window_cut(
-        self, page_table, seq_lens, window_left: int, forward_batch, batch: int
-    ):
-        """(KV lengths, block table) of the first ``batch`` requests restricted
-        to the pages a window of ``window_left + 1`` tokens ending at each
-        request's last token reaches, renumbered from the first kept page.
-        Computed once per forward and layer page table (a captured graph
-        replays the same few launches), not once per layer."""
-        cached = self.__dict__.get("_draft_cut")
-        key = (page_table.data_ptr(), window_left, batch)
-        if cached is not None and cached[0] is forward_batch and cached[1] == key:
-            return cached[2]
-        seq = seq_lens[:batch]
-        table = page_table[:batch]
-        start = torch.clamp_min(
-            (seq - (window_left + 1)).div(self.page_size, rounding_mode="floor"), 0
-        )
-        cols = torch.arange(table.shape[1], device=table.device, dtype=torch.int64)
-        idx = (start.unsqueeze(1).to(torch.int64) + cols.unsqueeze(0)).clamp_max(
-            table.shape[1] - 1
-        )
-        value = (
-            (seq - start.to(seq.dtype) * self.page_size).contiguous(),
-            table.gather(1, idx).contiguous(),
-        )
-        self._draft_cut = (forward_batch, key, value)
-        return value
-
     def _decline_draft_prims_ts(self, why: str) -> None:
         seen = self.__dict__.setdefault("_draft_prims_ts_declined", set())
         if why not in seen and len(seen) < 8:
@@ -2208,67 +2180,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     and kv_cache_block_scales is None
                     and not uses_native_fp4
                 ):
+                    # The same single-token rows, tables and window as the
+                    # TRT-LLM launch below. (One dense launch per request block,
+                    # the reference's shape, was tried: 9.7 us against 30 here,
+                    # but the draft it produced was rejected every step, so it is
+                    # not in this tree.)
                     window = layer.sliding_window_size
-                    windowed = window is not None and window >= 0
-                    if windowed and envs.SGLANG_OPT_DRAFT_PRIMS_TS_WINDOW_CUT.get():
-                        # The window as a page-aligned cut of the block table:
-                        # one dense launch per request block over the pages the
-                        # window reaches. Not the exact window: up to
-                        # page_size - 1 older tokens stay visible.
-                        cut_lens, cut_table = self._draft_window_cut(
-                            page_table,
-                            self.forward_metadata.cache_seqlens_int32,
-                            window,
-                            forward_batch,
-                            q.shape[0] // self.forward_metadata.max_seq_len_q,
-                        )
-                        o = self._run_draft_prims_ts(
-                            q,
-                            kv_cache,
-                            cut_table,
-                            cut_lens,
-                            bmm1_scale=bmm1_scale,
-                            bmm2_scale=bmm2_scale,
-                            window_left=-1,
-                            q_len=self.forward_metadata.max_seq_len_q,
-                            out=None,
-                            out_dtype=self.q_data_type,
-                            mask_type="dense",
-                        )
-                    elif windowed:
-                        # A windowed layer: prims_ts carries a window only with
-                        # its causal mask, so keep one single-token row per query
-                        # (the same rows, tables and window as the TRT-LLM launch).
-                        o = self._run_draft_prims_ts(
-                            q,
-                            kv_cache,
-                            self.forward_metadata.encoder_page_table,
-                            self.forward_metadata.encoder_cache_seqlens,
-                            bmm1_scale=bmm1_scale,
-                            bmm2_scale=bmm2_scale,
-                            window_left=window,
-                            q_len=1,
-                            out=None,
-                            out_dtype=self.q_data_type,
-                            mask_type="causal",
-                        )
-                    else:
-                        # One launch per request block instead of one row per
-                        # query: with a dense mask every query of the block attends
-                        # the whole window, as the expanded single-token rows do.
-                        o = self._run_draft_prims_ts(
-                            q,
-                            kv_cache,
-                            page_table,
-                            self.forward_metadata.cache_seqlens_int32,
-                            bmm1_scale=bmm1_scale,
-                            bmm2_scale=bmm2_scale,
-                            window_left=-1,
-                            q_len=self.forward_metadata.max_seq_len_q,
-                            out=None,
-                            out_dtype=self.q_data_type,
-                            mask_type="dense",
-                        )
+                    o = self._run_draft_prims_ts(
+                        q,
+                        kv_cache,
+                        self.forward_metadata.encoder_page_table,
+                        self.forward_metadata.encoder_cache_seqlens,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        window_left=-1 if window is None else window,
+                        q_len=1,
+                        out=None,
+                        out_dtype=self.q_data_type,
+                        mask_type="causal",
+                    )
                 if o is None:
                     o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                         query=q,
