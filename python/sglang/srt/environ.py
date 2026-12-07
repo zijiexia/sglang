@@ -1049,6 +1049,12 @@ class Envs:
     # prompt that another rank is still computing finds the pages that rank
     # has written since. Negative disables.
     SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S = EnvFloat(-1.0)
+    # With the re-lookup: when a new answer is longer than the last one (another
+    # rank is writing this prompt's pages now) and still short of the prompt,
+    # the request keeps waiting and asking instead of reading the part there is
+    # and computing the rest, until an answer stops growing or this many
+    # seconds have passed since the first longer one. 0: read at once.
+    SGLANG_LINKER_OWNED_FOLLOW_MAX_S = EnvFloat(0.0)
     # Owned load mode: one log line per store lookup and per request that
     # computes its prompt (request id, prompt length, device prefix, pages asked
     # and found, and a 1-in-N sample of page hashes for joining with the

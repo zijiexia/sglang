@@ -1032,6 +1032,63 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert owned.counters["relookup_longer"] == 1
         assert owned.counters["relookup_gained_tokens"] == 2 * PAGE
 
+    def test_request_waits_while_its_store_answer_keeps_growing(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0,
+            SGLANG_LINKER_OWNED_FOLLOW_MAX_S=1000,
+        )
+        req = self._request("a", BIG)  # 10 pages in the prompt
+        request = req.cache_request_handle
+        owned = None
+        # Another rank is writing the prompt: 0, 2, 5 pages, then it stops.
+        for answer, reading in (
+            ([], False),
+            ([1, 2], False),
+            ([1, 2, 3, 4, 5], False),
+            ([1, 2, 3, 4, 5], True),
+        ):
+            backend.lookup = MagicMock(return_value=answer)
+            if owned is None:
+                self._enqueue(cache, req)
+            self._load_admission(cache, [req])
+            owned = cache.linker.owned
+            assert (request in owned.loads) == reading, answer
+        assert owned.loads[request].end == 5 * PAGE
+        assert owned.counters["follows"] == 1
+        assert request not in owned.following
+
+    def test_following_ends_after_the_limit_and_when_the_prompt_is_covered(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S=0,
+            SGLANG_LINKER_OWNED_FOLLOW_MAX_S=1000,
+        )
+        owned = cache.linker.owned
+        req = self._request("a", BIG)
+        backend.lookup = MagicMock(return_value=[])
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        backend.lookup = MagicMock(return_value=[1, 2])
+        self._load_admission(cache, [req])
+        request = req.cache_request_handle
+        assert request in owned.following and request not in owned.loads
+        # The wait has lasted longer than the limit: it reads what there is.
+        owned.following[request] -= 2000
+        backend.lookup = MagicMock(return_value=[1, 2, 3])
+        self._load_admission(cache, [req])
+        assert owned.counters["follows_timed_out"] == 1
+        # The longer answer of this pass starts a new wait, so it reads next
+        # time the answer stands still.
+        self._load_admission(cache, [req])
+        assert owned.loads[request].end == 3 * PAGE
+        # A longer answer that covers the whole prompt is read at once.
+        full = self._request("b", SMALL, start=500)
+        backend.lookup = MagicMock(return_value=[])
+        self._enqueue(cache, full)
+        self._load_admission(cache, [full])
+        backend.lookup = MagicMock(return_value=[1, 2, 3])
+        self._load_admission(cache, [full])
+        assert owned.loads[full.cache_request_handle].end == 3 * PAGE
+
     def test_waiting_request_keeps_its_answer_until_it_is_old(self):
         for after, calls in ((1000.0, 1), (-1.0, 1), (0.0, 3)):
             with self.subTest(after=after):

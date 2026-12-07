@@ -137,6 +137,10 @@ class OwnedLoads:
         self.stale: set[CacheRequestHandle] = set()
         # Store part end of the answer a re-lookup replaced, per request.
         self.relooked: dict[CacheRequestHandle, int] = {}
+        # SGLANG_LINKER_OWNED_FOLLOW_MAX_S: requests whose store answer is
+        # growing, with the time they started to wait for it to stop.
+        self.follow_max_s = envs.SGLANG_LINKER_OWNED_FOLLOW_MAX_S.get()
+        self.following: dict[CacheRequestHandle, float] = {}
         self.prompt_len: dict[CacheRequestHandle, int] = {}
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
@@ -207,6 +211,7 @@ class OwnedLoads:
         self.renewed.discard(request)
         self.stale.discard(request)
         self.relooked.pop(request, None)
+        self.following.pop(request, None)
         self.tail_checked.pop(request, None)
         self.prompt_len.pop(request, None)
         lookup = self.pending_lookups.pop(request, None)
@@ -251,6 +256,7 @@ class OwnedLoads:
         self.renewed.clear()
         self.stale.clear()
         self.relooked.clear()
+        self.following.clear()
         self.tail_checked.clear()
         self.prompt_len.clear()
         self.lookups.clear()
@@ -376,6 +382,9 @@ class OwnedLoads:
                 # No pool state admits it: it computes from its device prefix.
                 self._set_plain(request, _PLAIN_FINAL, "oversize")
                 continue
+            if request in self.following:
+                self._set_waiting(request, "follow")
+                continue
             if (
                 self.draining is not None
                 and self.arrival[request] > self.arrival[self.draining]
@@ -431,12 +440,19 @@ class OwnedLoads:
         if not waiting:
             return
         now = time.perf_counter()
+        # Per request: its answer is old, and its wait for a growing answer
+        # has lasted long enough.
         old = torch.tensor(
-            [now - self.lookups[r].at > self.relookup_after_s for r in waiting],
+            [now - self.lookups[r].at > self.relookup_after_s for r in waiting]
+            + [now - self.following.get(r, now) > self.follow_max_s for r in waiting],
             dtype=torch.int,
         )
         self.cache._all_reduce_attn_groups(old, torch.distributed.ReduceOp.MAX)
-        for request, is_old in zip(waiting, old.tolist()):
+        flags = old.tolist()
+        for request, over in zip(waiting, flags[len(waiting) :]):
+            if over and self.following.pop(request, None) is not None:
+                self.counters["follows_timed_out"] += 1
+        for request, is_old in zip(waiting, flags[: len(waiting)]):
             if not is_old:
                 continue
             memo = self.lookups[request]
@@ -637,8 +653,18 @@ class OwnedLoads:
             if gained > 0:
                 self.counters["relookup_longer"] += 1
                 self.counters["relookup_gained_tokens"] += gained
-            elif gained < 0:
-                self.counters["relookup_shorter"] += 1
+                if self.follow_max_s > 0 and pages < len(hashes):
+                    # Someone is writing this prompt: wait for the rest.
+                    if request not in self.following:
+                        self.counters["follows"] += 1
+                    self.following.setdefault(request, time.perf_counter())
+                else:
+                    self.following.pop(request, None)
+            else:
+                # The answer stopped growing: read what there is.
+                self.following.pop(request, None)
+                if gained < 0:
+                    self.counters["relookup_shorter"] += 1
         if self.lookup_log_sample > 0 and request is not None:
             # The shallowest sampled pages on each side of the hit: the store's
             # key events of those pages say what became of the chain.
