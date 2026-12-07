@@ -1554,15 +1554,20 @@ class Envs:
     SGLANG_EPLB_FITTED_WINDOW = EnvInt(1000)
     # A layer is rearranged only if its busiest rank's load drops by this share.
     SGLANG_EPLB_FITTED_MIN_GAIN = EnvFloat(0.03)
+    # Nothing moves unless the fit lowers the window's summed busiest-rank load
+    # by this share (the guard against chasing drift).
+    SGLANG_EPLB_FITTED_MIN_TOTAL_GAIN = EnvFloat(0.05)
     # A window is used only if at least this share of its passes decode, and
     # every MoE layer saw at least MIN_PAIRS routed (token, expert) pairs.
     SGLANG_EPLB_FITTED_MIN_DECODE_FRACTION = EnvFloat(0.5)
     SGLANG_EPLB_FITTED_MIN_PAIRS = EnvInt(4096)
-    # Layers fitted per forward pass until one of them has to move.
-    SGLANG_EPLB_FITTED_FIT_LAYERS = EnvInt(1)
-    # Transfers run beside the next forward pass; False finishes each layer
-    # inside the pass that started it.
-    SGLANG_EPLB_FITTED_ASYNC_MOVE = EnvBool(True)
+    # Layers fitted per forward pass (host only, about 0.7 ms each).
+    SGLANG_EPLB_FITTED_FIT_LAYERS = EnvInt(4)
+    # False: each layer moves between two forward passes. True: its transfer
+    # runs beside the next pass. Not safe: when a rank falls behind, the transfer
+    # in flight keeps the MegaMoE kernel's grid from forming and DeepGEMM's
+    # barrier timeout asserts.
+    SGLANG_EPLB_FITTED_ASYNC_MOVE = EnvBool(False)
     # Record and log balancedness but never move an expert.
     SGLANG_EPLB_FITTED_FREEZE = EnvBool(False)
     # A communicator of its own for the counts and the weight transfers, set up

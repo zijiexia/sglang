@@ -12,11 +12,17 @@ anything on the per-layer MoE launch path:
   nothing per step.
 - At the window end the counts are all-reduced once. Each layer is refitted
   starting from its current placement (experts swap between ranks only while
-  that lowers the busiest rank), so a placement that still fits moves nothing.
-- Weights move one layer at a time: the transfer of a layer is launched after a
-  forward pass and runs beside the next one; the layer is committed (local copy
-  of the received slots plus its map row) after that pass. Every rank does the
-  same work at the same step, keyed by the step counter.
+  that lowers the busiest rank), a few layers per forward pass. Nothing moves
+  unless the whole rearrangement lowers the summed busiest-rank load of the
+  window by ``SGLANG_EPLB_FITTED_MIN_TOTAL_GAIN``: traffic drifts, and chasing
+  the last few percent costs more transfers than it saves.
+- Weights then move one layer per forward pass, between two passes: transfer,
+  local copy of the received slots, the layer's map rows. Every rank does the
+  same work at the same pass, keyed by the pass counter.
+  ``SGLANG_EPLB_FITTED_ASYNC_MOVE`` instead lets a layer's transfer run beside
+  the next pass. It is off by default and not safe: a transfer in flight shares
+  the GPU with the MegaMoE kernel, whose grid and NVLink barriers assert on a
+  timeout when one rank falls behind (seen on hardware).
 
 Every decision is taken from all-reduced data, so all ranks agree.
 """
@@ -446,6 +452,7 @@ class FittedPlacementManager:
         self._rank = get_parallel().tp_rank
         assert self._rank == dist.get_rank()
         self._min_gain = envs.SGLANG_EPLB_FITTED_MIN_GAIN.get()
+        self._min_total_gain = envs.SGLANG_EPLB_FITTED_MIN_TOTAL_GAIN.get()
         self._min_decode_fraction = envs.SGLANG_EPLB_FITTED_MIN_DECODE_FRACTION.get()
         self._min_pairs = envs.SGLANG_EPLB_FITTED_MIN_PAIRS.get()
         self._async_move = envs.SGLANG_EPLB_FITTED_ASYNC_MOVE.get()
@@ -488,10 +495,12 @@ class FittedPlacementManager:
         self.num_rebalances = 0
         logger.info(
             "[FittedPlacement] on: interval=%d window=%d min_gain=%.3f "
-            "min_decode_fraction=%.2f min_pairs=%d async_move=%s freeze=%s",
+            "min_total_gain=%.3f min_decode_fraction=%.2f min_pairs=%d "
+            "async_move=%s freeze=%s",
             self._schedule.interval,
             self._schedule.window,
             self._min_gain,
+            self._min_total_gain,
             self._min_decode_fraction,
             self._min_pairs,
             self._async_move,
@@ -655,11 +664,53 @@ class FittedPlacementManager:
             return
         yield
 
-        weights_of_layer = self._get_model().routed_experts_weights_of_layer
+        # Phase 1, fit only: a few layers per pass, on the host while the GPU
+        # runs the pass. Nothing moves until every layer is fitted.
         stats = dict(layers=0, slots=0, steps=0, host_ms=0.0, max_ms=0.0, fit_ms=0.0)
         planned = current.copy()
-        pending = None  # (layer_id, weights, plan, new map, remaining batches, handle)
+        changed: List[int] = []
         todo = list(active)
+        while todo:
+            tick = time.perf_counter()
+            for layer_id in todo[: self._fit_layers_per_step]:
+                new = fit_layer(
+                    loads[layer_id],
+                    current[layer_id],
+                    self._ep_size,
+                    min_gain=self._min_gain,
+                )
+                if new is not None:
+                    planned[layer_id] = new
+                    changed.append(layer_id)
+            todo = todo[self._fit_layers_per_step :]
+            stats["fit_ms"] += (time.perf_counter() - tick) * 1e3
+            yield
+
+        # The churn guard: the whole rearrangement must pay on the window it
+        # was fitted on, or nothing moves. Traffic drifts; a placement that is
+        # a few percent off is cheaper to keep than to chase.
+        after = balancedness(loads[active], planned[active], self._ep_size)
+        total_gain = 1.0 - before / after if after > 0 else 0.0
+        if not changed or total_gain < self._min_total_gain:
+            if self._rank == 0:
+                logger.info(
+                    "[FittedPlacement] kept: predicted balancedness %.3f -> %.3f "
+                    "(busiest-rank load -%.1f%%, below %.1f%%), %d layers would "
+                    "change, fit_ms=%.2f",
+                    before,
+                    after,
+                    100 * total_gain,
+                    100 * self._min_total_gain,
+                    len(changed),
+                    stats["fit_ms"],
+                )
+            return
+
+        # Phase 2, one changed layer per pass.
+        weights_of_layer = self._get_model().routed_experts_weights_of_layer
+        per_rank = self._metadata.num_local_physical_experts
+        pending = None  # (layer_id, weights, plan, new map, remaining batches, handle)
+        todo = list(changed)
         while todo or pending is not None:
             tick = time.perf_counter()
             if pending is not None:
@@ -672,46 +723,33 @@ class FittedPlacementManager:
                     self._mover.commit(weights, plan)
                     write_layer_placement(self._metadata, layer_id, new)
                     pending = None
-            fitted = 0
-            while pending is None and todo and fitted < self._fit_layers_per_step:
+            if pending is None and todo:
                 layer_id = todo.pop(0)
-                fitted += 1
-                fit_tick = time.perf_counter()
-                new = fit_layer(
-                    loads[layer_id],
-                    current[layer_id],
-                    self._ep_size,
-                    min_gain=self._min_gain,
-                )
-                stats["fit_ms"] += (time.perf_counter() - fit_tick) * 1e3
-                if new is None:
-                    continue
-                planned[layer_id] = new
+                new = planned[layer_id].tolist()
                 plan = plan_layer_move(
-                    current[layer_id].tolist(),
-                    new,
-                    rank=self._rank,
-                    per_rank=self._metadata.num_local_physical_experts,
+                    current[layer_id].tolist(), new, rank=self._rank, per_rank=per_rank
                 )
                 stats["layers"] += 1
                 stats["slots"] += int((planned[layer_id] != current[layer_id]).sum())
                 weights = list(weights_of_layer[layer_id])
                 self._mover.stage_local(weights, plan)
                 batches = self._mover.batches(plan)
-                handle = (
-                    self._mover.launch(weights, batches.pop(0)) if batches else [[], []]
-                )
-                pending = (layer_id, weights, plan, new, batches, handle)
-                if not self._async_move:
-                    # Blocking variant: finish the layer inside this pass.
-                    while True:
-                        self._mover.wait(handle)
-                        if not batches:
-                            break
-                        handle = self._mover.launch(weights, batches.pop(0))
+                if self._async_move:
+                    handle = (
+                        self._mover.launch(weights, batches.pop(0))
+                        if batches
+                        else [[], []]
+                    )
+                    pending = (layer_id, weights, plan, new, batches, handle)
+                else:
+                    # Finish the layer inside this pass: the transfers start
+                    # after the pass in flight and end before the next one is
+                    # launched, so they never share the GPU with a MegaMoE
+                    # kernel (see SGLANG_EPLB_FITTED_ASYNC_MOVE).
+                    for batch in batches:
+                        self._mover.wait(self._mover.launch(weights, batch))
                     self._mover.commit(weights, plan)
                     write_layer_placement(self._metadata, layer_id, new)
-                    pending = None
             spent = (time.perf_counter() - tick) * 1e3
             stats["steps"] += 1
             stats["host_ms"] += spent
@@ -734,5 +772,5 @@ class FittedPlacementManager:
                 stats["max_ms"],
                 stats["fit_ms"],
                 before,
-                balancedness(loads[active], planned[active], self._ep_size),
+                after,
             )

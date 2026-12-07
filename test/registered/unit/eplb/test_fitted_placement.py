@@ -1,6 +1,8 @@
 """Placement-only EPLB (eplb/fitted_placement.py): the fit, the recording
 window, and the two-phase move of one layer across simulated ranks."""
 
+import queue
+import threading
 import unittest
 from collections import defaultdict, deque
 from types import SimpleNamespace
@@ -169,6 +171,29 @@ class _FakeTransport:
         return works
 
 
+class _BlockingTransport:
+    """One thread per rank: a receive waits for the peer's send, as a blocking
+    P2P wait does."""
+
+    def __init__(self):
+        self.local = threading.local()
+        self.queues = defaultdict(queue.Queue)
+
+    def batch_isend_irecv(self, ops):
+        works = []
+        rank = self.local.rank
+        for op in ops:
+            if op.op is dist.isend:
+                self.queues[(rank, op.peer)].put(op.tensor.clone())
+                works.append(_FakeWork(lambda: None))
+            else:
+                q = self.queues[(op.peer, rank)]
+                works.append(
+                    _FakeWork(lambda q=q, t=op.tensor: t.copy_(q.get(timeout=20)))
+                )
+        return works
+
+
 class TestLayerMove(CustomTestCase):
     def _weights(self):
         # Two tensors per expert; the value encodes (tensor, logical expert).
@@ -309,6 +334,7 @@ class TestManagerAcrossRanks(CustomTestCase):
             _num_experts=E,
             _rank=rank,
             _min_gain=0.03,
+            _min_total_gain=0.05,
             _min_decode_fraction=0.5,
             _min_pairs=1,
             _async_move=True,
@@ -330,7 +356,7 @@ class TestManagerAcrossRanks(CustomTestCase):
         manager.__dict__.update(overrides)
         return manager
 
-    def _run(self, kinds, passes, load, **overrides):
+    def _run(self, kinds, passes, load, threaded=False, **overrides):
         """``kinds[rank]`` is the forward mode of that rank's passes; ``load`` the
         logical pairs one recorded pass adds per layer on each rank."""
         ids = torch.arange(E, dtype=torch.float32)
@@ -342,8 +368,15 @@ class TestManagerAcrossRanks(CustomTestCase):
             for r in range(EP)
         ]
         managers = [self._manager(r, weights[r], **overrides) for r in range(EP)]
-        transport = _FakeTransport()
+        transport = _BlockingTransport() if threaded else _FakeTransport()
         recorded_passes = [0] * EP
+
+        def end_pass(r, errors):
+            try:
+                transport.local.rank = r
+                managers[r].on_forward_pass_end()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
 
         def all_reduce(tensor, group=None):
             # Every rank holds the same counts in this test, plus its own two pass counters.
@@ -394,9 +427,24 @@ class TestManagerAcrossRanks(CustomTestCase):
                             )
                         )
                     mid_move_checked |= manager._pipeline is not None
-                for r, manager in enumerate(managers):
-                    transport.rank = r
-                    manager.on_forward_pass_end()
+                if threaded:
+                    # The window-end reduce is a collective: every rank is in it
+                    # before any rank leaves. Serial here, the moves in threads.
+                    errors = []
+                    threads = [
+                        threading.Thread(target=end_pass, args=(r, errors))
+                        for r in range(EP)
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=30)
+                    self.assertFalse(any(t.is_alive() for t in threads), "deadlock")
+                    self.assertEqual(errors, [])
+                else:
+                    for r, manager in enumerate(managers):
+                        transport.rank = r
+                        manager.on_forward_pass_end()
         maps = [m._metadata.physical_to_logical_map for m in managers]
         for other in maps[1:]:
             self.assertTrue(torch.equal(other, maps[0]))
@@ -420,12 +468,54 @@ class TestManagerAcrossRanks(CustomTestCase):
         hot_ranks = {int((placement[0] == e).nonzero()) // PER for e in range(4)}
         self.assertEqual(len(hot_ranks), 4, "one hot expert per rank")
         # Fitted after the first window: the later windows move nothing.
-        self.assertEqual([m.num_rebalances for m in managers], [3] * EP)
+        self.assertEqual([m.num_rebalances for m in managers], [1] * EP)
         dispatch = managers[1]._metadata.logical_to_rank_dispatch_physical_map
         for layer in range(self.LAYERS):
             self.assertTrue(
                 torch.equal(placement[layer][dispatch[layer]], torch.arange(E))
             )
+
+    def test_blocking_move_matches_async_move(self):
+        # The default: every layer is moved inside one pass end, each rank
+        # waiting for its peers. One thread per rank.
+        a, _, _ = self._run(["decode"] * EP, 30, self._hot_load())
+        b, recorded, mid_move = self._run(
+            ["decode"] * EP, 30, self._hot_load(), threaded=True, _async_move=False
+        )
+        self.assertEqual(recorded, [5] * EP)
+        self.assertEqual([m.num_rebalances for m in b], [1] * EP)
+        self.assertTrue(
+            torch.equal(
+                a[0]._metadata.physical_to_logical_map,
+                b[0]._metadata.physical_to_logical_map,
+            )
+        )
+        self.assertFalse(
+            torch.equal(
+                b[0]._metadata.physical_to_logical_map,
+                torch.arange(E).repeat(self.LAYERS, 1),
+            )
+        )
+
+    def test_small_predicted_gain_moves_nothing(self):
+        # Every layer could shave 4.5% off its busiest rank (above the per-layer
+        # 3%), but the whole rearrangement is below the 5% total guard.
+        load = torch.full((self.LAYERS, E), 100, dtype=torch.int64)
+        load[:, :2] = 140  # rank 0: 880 against 800; one swap gives 840 / 840
+        managers, recorded, _ = self._run(["decode"] * EP, 30, load)
+        self.assertEqual(recorded, [5] * EP)
+        self.assertEqual([m.num_rebalances for m in managers], [0] * EP)
+        self.assertTrue(
+            torch.equal(
+                managers[0]._metadata.physical_to_logical_map,
+                torch.arange(E).repeat(self.LAYERS, 1),
+            )
+        )
+        # The same window moves once the guard allows it.
+        managers, _, _ = self._run(
+            ["decode"] * EP, 30, load, _min_total_gain=0.0, _min_gain=0.0
+        )
+        self.assertEqual([m.num_rebalances for m in managers], [1] * EP)
 
     def test_prefill_dominated_window_is_not_used(self):
         # Three of four ranks prefill: nothing they route is counted, and the
