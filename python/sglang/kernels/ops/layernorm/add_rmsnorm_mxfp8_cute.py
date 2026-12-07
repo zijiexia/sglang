@@ -124,10 +124,13 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         early_release: bool,
         threads_per_row: int = 0,
         mxfp8: bool = True,
+        add_shared: bool = False,
     ):
         super().__init__(dtype, H, weight_bias, sm_version=sm_version)
         self.early_release = early_release
         self.mxfp8 = mxfp8
+        # A second addend: x is bf16(x + shared) before the residual add.
+        self.add_shared = add_shared
         # The geometry whose summation order the result keeps.
         self.sum_threads = self.threads_per_row
         self.sum_vec_blocks = self.num_vec_blocks
@@ -164,12 +167,14 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
     def _smem_size_in_bytes(self) -> int:
         # x and residual tiles, the reduction buffer, and the f32 sum of a row.
         tile = self.rows_per_block * self.cols_per_tile * 2
-        return 2 * tile + self.num_threads // 32 * 4 + (self.H * 4 + 16) * self.wide
+        tiles = 3 if self.add_shared else 2
+        return tiles * tile + self.num_threads // 32 * 4 + (self.H * 4 + 16) * self.wide
 
     @cute.jit
     def __call__(
         self,
         mX: cute.Tensor,
+        mA: cute.Tensor,
         mR: cute.Tensor,
         mW: cute.Tensor,
         mQ: cute.Tensor,
@@ -189,7 +194,9 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         tiler_mn = (self.rows_per_block, self.cols_per_tile)
         # With MXFP8 one more CTA than the rows need: it zeroes the padding
         # scales.
-        self.kernel(mX, mR, mW, mQ, mS, M, eps, enable_pdl, tv_layout, tiler_mn).launch(
+        self.kernel(
+            mX, mA, mR, mW, mQ, mS, M, eps, enable_pdl, tv_layout, tiler_mn
+        ).launch(
             grid=[cute.ceil_div(M, self.rows_per_block) + int(self.mxfp8), 1, 1],
             block=[self.num_threads, 1, 1],
             smem=self._smem_size_in_bytes(),
@@ -201,6 +208,7 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
     def kernel(
         self,
         mX: cute.Tensor,
+        mA: cute.Tensor,
         mR: cute.Tensor,
         mW: cute.Tensor,
         mQ: cute.Tensor,
@@ -273,6 +281,15 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         tWgW = thr_sync.partition_S(gW)
         tWrW = cute.make_fragment_like(tWgW)
         tXrW = thr_load.retile(tWrW)
+        if cutlass.const_expr(self.add_shared):
+            sA = smem.allocate_tensor(
+                mA.element_type,
+                cute.make_ordered_layout(tiler_mn, order=(1, 0)),
+                byte_alignment=16,
+            )
+            tAgA = thr_load.partition_S(cute.local_tile(mA, tiler_mn, (bidx, 0)))
+            tAsA = thr_load.partition_D(sA)
+            tArA = cute.make_fragment_like(tAgA)
         tRgO = thr_sync.partition_D(gR)
         tRrO = cute.make_fragment_like(tRgO)
 
@@ -290,12 +307,19 @@ class AddRMSNormMxfp8Kernel(FusedAddRMSNormKernel):
         if row_in_bounds:
             cute.copy(copy_async, tXgX, tXsX, pred=tXpX)
             cute.copy(copy_async, tRgR, tRsR, pred=tXpX)
+            if cutlass.const_expr(self.add_shared):
+                cute.copy(copy_async, tAgA, tAsA, pred=tXpX)
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         cute.autovec_copy(tXsX, tXrX)
         cute.autovec_copy(tRsR, tRrR)
 
-        h = tXrX.load().to(Float32) + tRrR.load().to(Float32)
+        x = tXrX.load().to(Float32)
+        if cutlass.const_expr(self.add_shared):
+            # The separate BF16 add this replaces rounds its sum to BF16.
+            cute.autovec_copy(tAsA, tArA)
+            x = (x + tArA.load().to(Float32)).to(mX.element_type).to(Float32)
+        h = x + tRrR.load().to(Float32)
         tRrO.store(h.to(mR.element_type))
         if row_in_bounds:
             cute.copy(copy_sync, tRrO, tRgO, pred=tXpX)
@@ -432,18 +456,26 @@ def _compiled(
     early_release: bool,
     threads_per_row: int = 0,
     mxfp8: bool = True,
+    add_shared: bool = False,
 ):
     dtype = cutlass.BFloat16
     kernel = AddRMSNormMxfp8Kernel(
-        dtype, H, weight_bias, sm_version, early_release, threads_per_row, mxfp8
+        dtype,
+        H,
+        weight_bias,
+        sm_version,
+        early_release,
+        threads_per_row,
+        mxfp8,
+        add_shared,
     )
     rows = cute.sym_int(64)
     # Rows are 2 * H bytes, a multiple of 128: any whole-row view keeps it.
-    x, r = (
+    x, a, r = (
         cute.runtime.make_fake_compact_tensor(
             dtype, (rows, H), stride_order=(1, 0), assumed_align=128
         )
-        for _ in range(2)
+        for _ in range(3)
     )
     w = cute.runtime.make_fake_compact_tensor(dtype, (H,), assumed_align=16)
     # Without MXFP8 nothing reads q and s: any byte tensors do.
@@ -459,6 +491,7 @@ def _compiled(
     return cute.compile(
         kernel,
         x,
+        a,
         r,
         w,
         q,
@@ -490,6 +523,7 @@ def precompile(
     early_release: bool = False,
     threads_per_row: int = 0,
     mxfp8: bool = True,
+    add_shared: bool = False,
 ) -> None:
     """Build the kernel ahead of the first batch; raises when it cannot be.
     ``threads_per_row`` 0 is FlashInfer's own geometry."""
@@ -501,6 +535,7 @@ def precompile(
         early_release,
         threads_per_row,
         mxfp8,
+        add_shared,
     )
 
 
@@ -512,13 +547,16 @@ def add_rmsnorm_mxfp8(
     weight_bias: float = 0.0,
     early_release: bool = False,
     threads_per_row: int = 0,
+    shared: torch.Tensor | None = None,
 ):
     """``residual += x`` in place; returns the norm of the sum times
     ``weight + weight_bias`` as (E4M3 ``[rows, hidden]``, swizzled UE8M0
     scales). ``x`` is left as it is. Waits (PDL) for the previous launch before
     it reads ``x`` and ``residual``, and releases the next one at its end.
     ``early_release`` releases it when this kernel starts instead: the next
-    launch must then wait (PDL) before it reads anything written here."""
+    launch must then wait (PDL) before it reads anything written here.
+    With ``shared`` (same shape as ``x``, read only) ``x`` stands for
+    ``bf16(x + shared)``: the bytes of adding the two first, in one launch."""
     rows, hidden = x.shape
     q = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty(
@@ -531,8 +569,19 @@ def add_rmsnorm_mxfp8(
         get_sm_version(x.device),
         early_release,
         threads_per_row,
+        True,
+        shared is not None,
     )
-    kernel(x, residual, weight, q.view(torch.uint8), scales, rows, eps)
+    kernel(
+        x,
+        x if shared is None else shared,
+        residual,
+        weight,
+        q.view(torch.uint8),
+        scales,
+        rows,
+        eps,
+    )
     return q, scales
 
 
@@ -558,4 +607,4 @@ def add_rmsnorm(
     )
     # No MXFP8 outputs: the two byte tensors are placeholders.
     unused = residual.view(torch.uint8)
-    kernel(x, residual, weight, unused, unused.view(-1), x.shape[0], eps)
+    kernel(x, x, residual, weight, unused, unused.view(-1), x.shape[0], eps)

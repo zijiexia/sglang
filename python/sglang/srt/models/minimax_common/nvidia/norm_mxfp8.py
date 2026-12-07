@@ -127,6 +127,49 @@ class DepInputNorm(GemmaRMSNorm):
     armed_for = None
     _usable: Optional[bool] = None
     _announced = False
+    # SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED: (MoE output, shared-expert output)
+    # the previous layer's MoE left for this norm to add; see defer_shared.
+    _deferred = None
+    _announced_shared = False
+
+    def defer_shared(self, routed, shared, forward_batch) -> bool:
+        """Called by the previous layer's MegaMoE block in place of its
+        ``routed + shared``: True when this norm's next call will add
+        ``shared`` itself (the caller then returns ``routed`` as it is).
+        Decode and target-verify batches of 1-128 BF16 rows only, the batches
+        the layer arms this norm for. Host state only."""
+        from sglang.kernels.ops.layernorm import add_rmsnorm_mxfp8_cute as kernel
+
+        mode = forward_batch.forward_mode
+        if (
+            self._usable is False
+            or not (mode.is_decode() or mode.is_target_verify())
+            or not kernel.supports(routed, shared)
+        ):
+            return False
+        if self._deferred is not None:
+            raise RuntimeError(
+                "MiniMax-M3 DEP norm: a deferred shared-expert output was never "
+                "added (SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED)"
+            )
+        object.__setattr__(self, "_deferred", (routed, shared))
+        return True
+
+    def take_deferred(self, x):
+        """The shared-expert output owed to ``x``, or None; clears it."""
+        deferred = self._deferred
+        if deferred is None:
+            return None
+        object.__setattr__(self, "_deferred", None)
+        routed, shared = deferred
+        if x is not routed:
+            # Anything but the MoE output itself would lack the shared expert.
+            raise RuntimeError(
+                "MiniMax-M3 DEP norm: the layer boundary did not hand the MoE "
+                "output to the input norm unchanged; unset "
+                "SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED"
+            )
+        return shared
 
     def arm(self, layer) -> None:
         """``layer`` (None to disarm) as a plain attribute: assigning a module
@@ -152,6 +195,16 @@ class DepInputNorm(GemmaRMSNorm):
                         _early_release(),
                         _threads_per_row(),
                     )
+                    if envs.SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED.get():
+                        kernel.precompile(
+                            x.shape[-1],
+                            1.0,
+                            x.device,
+                            _early_release(),
+                            _threads_per_row(),
+                            True,
+                            True,
+                        )
                 except Exception as e:  # noqa: BLE001 - any build failure declines
                     why = f"kernel build failed: {e!r}"
             self._usable = why is None
@@ -169,6 +222,7 @@ class DepInputNorm(GemmaRMSNorm):
 
     def forward(self, x, residual=None, post_residual_addition=None, **kwargs):
         layer = self.armed_for
+        shared = self.take_deferred(x)
         if (
             layer is None
             or residual is None
@@ -176,10 +230,21 @@ class DepInputNorm(GemmaRMSNorm):
             or kwargs
             or not self._takes(layer, x, residual)
         ):
+            if shared is not None:
+                x = x + shared
             return super().forward(x, residual, post_residual_addition, **kwargs)
         from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import (
             add_rmsnorm_mxfp8,
         )
+
+        if shared is not None and not DepInputNorm._announced_shared:
+            DepInputNorm._announced_shared = True
+            logger.info(
+                "MiniMax-M3 DEP input norm adds the shared expert's output "
+                "(first: layer %s, %d rows)",
+                layer.layer_id,
+                x.shape[0],
+            )
 
         if not DepInputNorm._announced:
             DepInputNorm._announced = True
@@ -192,7 +257,9 @@ class DepInputNorm(GemmaRMSNorm):
             envs.SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE.get()
             and not torch.cuda.is_current_stream_capturing()
         )
-        before = (x.clone(), residual.clone()) if compare else None
+        before = None
+        if compare:
+            before = (x.clone() if shared is None else x + shared, residual.clone())
         data, scales = add_rmsnorm_mxfp8(
             x,
             residual,
@@ -202,6 +269,7 @@ class DepInputNorm(GemmaRMSNorm):
             # The next launch is the QKV + index GEMM.
             early_release=_early_release(),
             threads_per_row=_threads_per_row(),
+            shared=shared,
         )
         if compare:
             normed, stock_residual = before

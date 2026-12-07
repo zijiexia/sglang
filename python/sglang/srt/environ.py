@@ -2664,6 +2664,21 @@ class Envs:
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode under attention DP with MegaMoE (DEP): three independent
+    # switches for the per-layer front.
+    # The Q8KV4 sparse decode attention writes o_proj's MXFP8 input itself at any
+    # row count (not only at the low-batch o_proj's 1-32 rows), so the stock o_proj
+    # GEMM skips its mxfp8_quantize launch. Whether it pays depends on the installed
+    # MSA kernel's MXFP8 epilogue; measure before enabling.
+    SGLANG_MINIMAX_M3_ATTN_OUT_MXFP8 = EnvBool(False)
+    # The decode indexer's top-k writes its ids in the [row, head, 16] order the
+    # attention kernel reads (our port of the MSA-v1 selection, same ids), instead
+    # of [head, row, 16] followed by a strided copy.
+    SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT = EnvBool(False)
+    # The MXFP8-writing input norm adds the MegaMoE output, the shared expert's
+    # output and the residual in one launch (no separate routed + shared add), at
+    # 1-128 rows. Same bytes. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
+    SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
