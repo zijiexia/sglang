@@ -2761,6 +2761,11 @@ class Envs:
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)
+    # MiniMax-M3.1 NVFP4 at TP4 / TP8 on SM100: run the routed experts of 1-32 row
+    # deferred-finalize calls on the low-batch front + FC1 + FC2 kernels.
+    SGLANG_MINIMAX_M3_LOW_BATCH_MOE = EnvBool(False)
+    # Debug: on eager calls also run the stock path and log the output error.
+    SGLANG_MINIMAX_M3_LOW_BATCH_MOE_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

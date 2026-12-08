@@ -771,6 +771,9 @@ class MiniMaxM3MoE(nn.Module):
     ) -> Union[torch.Tensor, MoeDeferredFinalize]:
         defer_finalize = get_forward().defer_moe_finalize
         if hidden_states.shape[0] > 0:
+            low_batch = None
+            if defer_finalize and envs.SGLANG_MINIMAX_M3_LOW_BATCH_MOE.get():
+                low_batch = self._low_batch_moe(hidden_states.shape[0])
             if (
                 self.alt_stream is not None
                 and self.shared_experts is not None
@@ -780,7 +783,12 @@ class MiniMaxM3MoE(nn.Module):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 pre_quant = None
-                if self.router_quant_overlap and not is_in_tc_piecewise_cuda_graph():
+                # The low-batch front quantizes the routed input itself.
+                if (
+                    self.router_quant_overlap
+                    and low_batch is None
+                    and not is_in_tc_piecewise_cuda_graph()
+                ):
                     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                         quantize_nvfp4_per_token_input,
                     )
@@ -794,12 +802,13 @@ class MiniMaxM3MoE(nn.Module):
                         hidden_states,
                         defer_finalize=defer_finalize,
                         pre_quant=pre_quant,
+                        low_batch=low_batch,
                     )
                 current_stream.wait_stream(self.alt_stream)
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
                 final_hidden_states = self._forward_router_experts(
-                    hidden_states, defer_finalize=defer_finalize
+                    hidden_states, defer_finalize=defer_finalize, low_batch=low_batch
                 )
         else:
             shared_output = None
@@ -825,14 +834,47 @@ class MiniMaxM3MoE(nn.Module):
         *,
         defer_finalize: bool = False,
         pre_quant: Optional[Tuple] = None,
+        low_batch=None,
     ):
         router_logits = self._compute_router_logits(hidden_states)
+        if low_batch is not None:
+            return self._forward_low_batch_experts(
+                low_batch, hidden_states, router_logits
+            )
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             return self.experts.forward_deferred_finalize(
                 hidden_states, topk_output, pre_quant_input=pre_quant
             )
         return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+
+    def _low_batch_moe(self, rows: int):
+        """SGLANG_MINIMAX_M3_LOW_BATCH_MOE: the low-batch routed MoE kernels for a
+        deferred-finalize call of 1-32 rows, or None for the stock path."""
+        from sglang.srt.models.minimax_common.nvidia import low_batch_moe
+
+        return low_batch_moe.get_low_batch_moe(self, rows)
+
+    def _forward_low_batch_experts(
+        self, low_batch, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ):
+        """Routing, per-token NVFP4 input, FC1 and FC2 in three launches; returns
+        the deferred output the stock routed experts return."""
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            _make_deferred_finalize_output,
+        )
+        from sglang.srt.models.minimax_common.nvidia import low_batch_moe
+
+        rows = hidden_states.shape[0]
+        capture = get_is_capture_mode()
+        low_batch_moe.log_first_run(self, low_batch, rows, capture)
+        out = low_batch.run(hidden_states.contiguous(), router_logits)
+        if envs.SGLANG_MINIMAX_M3_LOW_BATCH_MOE_COMPARE.get() and not capture:
+            ref = self.experts.forward_deferred_finalize(
+                hidden_states, self.topk(hidden_states, router_logits)
+            )
+            low_batch_moe.log_compare(self, rows, out, ref)
+        return _make_deferred_finalize_output(out, top_k=out[1].shape[1])
 
     def forward_deepep(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
