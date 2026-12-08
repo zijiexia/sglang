@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import zlib
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future
@@ -127,6 +128,23 @@ class OwnedLoads:
         self.renewed: set[CacheRequestHandle] = set()
         # Draft tail: the device prefix length each request was last checked at.
         self.tail_checked: dict[CacheRequestHandle, int] = {}
+        # SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE: log every lookup and every
+        # request that computes; prompt length per request for those lines.
+        self.lookup_log_sample = envs.SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE.get()
+        # SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S: waiting requests whose store
+        # answer the ranks agreed is old; they are asked about again.
+        self.relookup_after_s = envs.SGLANG_LINKER_OWNED_RELOOKUP_AFTER_S.get()
+        self.stale: set[CacheRequestHandle] = set()
+        # Store part end of the answer a re-lookup replaced, per request.
+        self.relooked: dict[CacheRequestHandle, int] = {}
+        # SGLANG_LINKER_OWNED_FOLLOW_MAX_S: requests whose store answer is
+        # growing, with the time they started to wait for it to stop.
+        self.follow_max_s = envs.SGLANG_LINKER_OWNED_FOLLOW_MAX_S.get()
+        self.following: dict[CacheRequestHandle, float] = {}
+        self.prompt_len: dict[CacheRequestHandle, int] = {}
+        # With the lookup log: when each request reached its stages, and what
+        # its store calls cost on this thread ("Linker owned admit" line).
+        self.timeline: dict[CacheRequestHandle, dict[str, float]] = {}
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
         # hashes, submit time) until every rank has its answer.
@@ -189,12 +207,19 @@ class OwnedLoads:
         if request not in self.arrival:
             self.arrival[request] = self._seq
             self._seq += 1
+            if self.lookup_log_sample > 0:
+                self.timeline[request] = {"arrived": time.perf_counter()}
 
     def release(self, request: CacheRequestHandle) -> None:
         """The request left (finished, aborted, or its attempt was abandoned)."""
         self._end_drain(request)
         self.renewed.discard(request)
+        self.timeline.pop(request, None)
+        self.stale.discard(request)
+        self.relooked.pop(request, None)
+        self.following.pop(request, None)
         self.tail_checked.pop(request, None)
+        self.prompt_len.pop(request, None)
         lookup = self.pending_lookups.pop(request, None)
         if lookup is not None:
             # A lookup writes no device memory: nothing to wait for.
@@ -235,7 +260,12 @@ class OwnedLoads:
             future.cancel()
         self.pending_lookups.clear()
         self.renewed.clear()
+        self.timeline.clear()
+        self.stale.clear()
+        self.relooked.clear()
+        self.following.clear()
         self.tail_checked.clear()
+        self.prompt_len.clear()
         self.lookups.clear()
         self.arrival.clear()
         self.adopted.clear()
@@ -297,6 +327,7 @@ class OwnedLoads:
         ):
             if done and landed:
                 load.ready = True
+                self._mark(request, "landed")
                 tokens = load.end - load.start
                 self.counters["loads_landed"] += 1
                 self.counters["loaded_tokens"] += tokens
@@ -325,6 +356,9 @@ class OwnedLoads:
         """Issue the reads the memory gate admits, in arrival order."""
         if self.cache.disable:
             return
+        if self.relookup_after_s >= 0:
+            reqs = list(reqs)
+            self._expire_lookups(reqs)
         candidates = [
             req
             for req in reqs
@@ -356,6 +390,9 @@ class OwnedLoads:
                 # No pool state admits it: it computes from its device prefix.
                 self._set_plain(request, _PLAIN_FINAL, "oversize")
                 continue
+            if request in self.following:
+                self._set_waiting(request, "follow")
+                continue
             if (
                 self.draining is not None
                 and self.arrival[request] > self.arrival[self.draining]
@@ -379,6 +416,7 @@ class OwnedLoads:
                     self.drain_need = need
                 self._set_waiting(request, "gate")
                 self.counters["gate_refusals"] += 1
+                self._mark(request, "gate_refusals", 1.0)
                 refused += 1
                 closed = refused >= self.scan
                 continue
@@ -395,6 +433,56 @@ class OwnedLoads:
             if self._issue(req, start, hashes, tail, anchor_lock):
                 loading += 1
 
+    def _mark(self, request: CacheRequestHandle, stage: str, add: float = 0.0) -> None:
+        """Lookup log: the first time ``request`` reached ``stage``, or, with
+        ``add``, seconds added to a per-request total."""
+        line = self.timeline.get(request)
+        if line is None:
+            return
+        if add:
+            line[stage] = line.get(stage, 0.0) + add
+        else:
+            line.setdefault(stage, time.perf_counter())
+
+    def _expire_lookups(self, reqs: Sequence[Req]) -> None:
+        """Mark the waiting requests whose store answer is older than
+        ``relookup_after_s``; requests that were going to compute with no
+        store part go back to planning. Whether an answer is old is a clock
+        reading, so the ranks agree on it (one collective per pass)."""
+        waiting = [
+            req.cache_request_handle
+            for req in reqs
+            if req.cache_request_handle in self.lookups
+            and req.cache_request_handle not in self.loads
+            and req.cache_request_handle not in self.pending_lookups
+            and self.plain.get(req.cache_request_handle) != _PLAIN_FINAL
+        ]
+        if not waiting:
+            return
+        now = time.perf_counter()
+        # Per request: its answer is old, and its wait for a growing answer
+        # has lasted long enough.
+        old = torch.tensor(
+            [now - self.lookups[r].at > self.relookup_after_s for r in waiting]
+            + [now - self.following.get(r, now) > self.follow_max_s for r in waiting],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(old, torch.distributed.ReduceOp.MAX)
+        flags = old.tolist()
+        for request, over in zip(waiting, flags[len(waiting) :]):
+            if over and self.following.pop(request, None) is not None:
+                self.counters["follows_timed_out"] += 1
+        for request, is_old in zip(waiting, flags[: len(waiting)]):
+            if not is_old:
+                continue
+            memo = self.lookups[request]
+            if request in self.plain:
+                if memo.end > memo.start:
+                    # Plain for another reason than an empty store answer.
+                    continue
+                del self.plain[request]
+            self.stale.add(request)
+
     def _plan(
         self, req: Req, lookups_left: int
     ) -> tuple[Optional[tuple[int, list[str]]], int]:
@@ -404,6 +492,9 @@ class OwnedLoads:
         request = req.cache_request_handle
         req.init_next_round_input(cache, cow_mamba=False)
         start = req.prefix_len
+        if self.lookup_log_sample > 0:
+            self.prompt_len[request] = len(req.full_untruncated_fill_ids)
+            self._mark(request, "planned")
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             self._set_plain(request, _PLAIN_FINAL, "unsupported")
             return None, lookups_left
@@ -441,11 +532,23 @@ class OwnedLoads:
             # renew_prefix_on_lookup each request renews them once, device
             # hits included.
             self.renewed.add(request)
+            began = time.perf_counter()
             self.wrapper._renew_device_prefix(req, start // page)
+            self._mark(request, "renew_s", time.perf_counter() - began)
         if start % page or len(key) <= start:
             self._set_plain(request, start, "device_hit")
             return None, lookups_left
         memo = self.lookups.get(request)
+        if memo is not None and request in self.stale:
+            if request in self.pending_lookups or lookups_left <= 0:
+                # Asked again already, or no lookup left in this pass: the
+                # request goes on with the answer it has.
+                pass
+            else:
+                self.stale.discard(request)
+                self.counters["relookups"] += 1
+                self.relooked[request] = memo.end
+                memo = None
         if memo is None or start < memo.start:
             # First look, or the device prefix shrank below what the last
             # lookup covered: the split is taken again from where it is now.
@@ -472,14 +575,14 @@ class OwnedLoads:
         page = cache.page_size
         last_hash = cache.get_last_hash_value(req.last_node)
         if start and last_hash is None:
-            return _Lookup(start, start, [])
+            return _Lookup(start, start, [], time.perf_counter())
         hashes = get_storage_hash_str(key[start:], last_hash, page_size=page)
         lookups = [
             c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
             for c in wrapper._components
         ]
         if any(t is None for t in lookups):
-            return _Lookup(start, start, [])
+            return _Lookup(start, start, [], time.perf_counter())
         wrapper.set_draft_tail(lookups, req, start)
         if self.async_lookup:
             future = None
@@ -494,7 +597,7 @@ class OwnedLoads:
             if not accepted.item():
                 if future is not None:
                     future.cancel()
-                return _Lookup(start, start, [])
+                return _Lookup(start, start, [], time.perf_counter())
             self.pending_lookups[req.cache_request_handle] = (
                 future,
                 start,
@@ -502,6 +605,7 @@ class OwnedLoads:
                 time.perf_counter(),
             )
             return None
+        began = time.perf_counter()
         try:
             restorable = wrapper.cache_linker.lookup(req.rid, lookups)
         except Exception:
@@ -509,7 +613,10 @@ class OwnedLoads:
             if wrapper.metrics is not None:
                 wrapper.metrics.increment_linker_failures("lookup")
             restorable = []
-        return self._agreed_lookup(start, list(hashes), restorable)
+        self._mark(req.cache_request_handle, "lookup_s", time.perf_counter() - began)
+        return self._agreed_lookup(
+            start, list(hashes), restorable, req.cache_request_handle, "sync"
+        )
 
     def _reprobe(self, req: Req, start: int, hashes: list[str]) -> list[str]:
         """The pages of ``hashes`` the store still has, asked again when the
@@ -541,7 +648,7 @@ class OwnedLoads:
                 logger.warning("External linker owned re-probe failed", exc_info=True)
                 if wrapper.metrics is not None:
                     wrapper.metrics.increment_linker_failures("lookup")
-        fresh = self._agreed_lookup(start, list(hashes), restorable)
+        fresh = self._agreed_lookup(start, list(hashes), restorable, request, "reprobe")
         self.lookups[request] = fresh
         self.counters["reprobes"] += 1
         lost = len(hashes) - len(fresh.hashes)
@@ -551,7 +658,12 @@ class OwnedLoads:
         return fresh.hashes
 
     def _agreed_lookup(
-        self, start: int, hashes: list[str], restorable: list[int]
+        self,
+        start: int,
+        hashes: list[str],
+        restorable: list[int],
+        request: Optional[CacheRequestHandle] = None,
+        how: str = "",
     ) -> _Lookup:
         """Intersect this rank's answer with its peers' (a collective)."""
         page = self.cache.page_size
@@ -560,6 +672,52 @@ class OwnedLoads:
         )
         self.wrapper._record_lookup(len(hashes) * page, pages * page)
         self.counters["lookups"] += 1
+        if request is not None:
+            self._mark(request, "looked")
+            self._mark(request, "lookups", 1.0)
+        before = self.relooked.pop(request, None) if request is not None else None
+        if before is not None:
+            gained = start + pages * page - max(before, start)
+            if gained > 0:
+                self.counters["relookup_longer"] += 1
+                self.counters["relookup_gained_tokens"] += gained
+                if self.follow_max_s > 0 and pages < len(hashes):
+                    # Someone is writing this prompt: wait for the rest.
+                    if request not in self.following:
+                        self.counters["follows"] += 1
+                    self.following.setdefault(request, time.perf_counter())
+                else:
+                    self.following.pop(request, None)
+            else:
+                # The answer stopped growing: read what there is.
+                self.following.pop(request, None)
+                if gained < 0:
+                    self.counters["relookup_shorter"] += 1
+        if self.lookup_log_sample > 0 and request is not None:
+            # The shallowest sampled pages on each side of the hit: the store's
+            # key events of those pages say what became of the chain.
+            sampled = [
+                (i, h)
+                for i, h in enumerate(hashes)
+                if zlib.crc32(h.encode()) % self.lookup_log_sample == 0
+            ]
+            logger.info(
+                "Linker owned lookup: rid=%s how=%s lookup_ms=%.1f prompt=%d device=%d "
+                "asked=%d hit=%d rank_hit=%d first_asked=%s first_missing=%s "
+                "sampled_hit=%s sampled_missing=%s",
+                request.rid,
+                how,
+                self.timeline.get(request, {}).get("lookup_s", 0.0) * 1e3,
+                self.prompt_len.get(request, -1),
+                start,
+                len(hashes),
+                pages,
+                max(restorable or [0]),
+                hashes[0] if hashes else "-",
+                hashes[pages] if pages < len(hashes) else "-",
+                ",".join([f"{i}:{h}" for i, h in sampled if i < pages][-2:]) or "-",
+                ",".join([f"{i}:{h}" for i, h in sampled if i >= pages][:4]) or "-",
+            )
         return _Lookup(start, start + pages * page, hashes[:pages], time.perf_counter())
 
     def _poll_lookups(self) -> None:
@@ -598,7 +756,9 @@ class OwnedLoads:
                 # Some rank has no answer in time: every rank computes.
                 future.cancel()
                 self.counters["lookups_timed_out"] += 1
-            self.lookups[request] = self._agreed_lookup(start, hashes, restorable)
+            self.lookups[request] = self._agreed_lookup(
+                start, hashes, restorable, request, "async" if is_done else "timeout"
+            )
 
     def _tail(self, req: Req, end: int) -> int:
         page = self.cache.page_size
@@ -665,6 +825,7 @@ class OwnedLoads:
             return False
         self._end_drain(request)
         self.waiting.pop(request, None)
+        self._mark(request, "issued")
         self.counters["loads_admitted"] += 1
         self.counters["admitted_tokens"] += end - start
         return True
@@ -714,6 +875,14 @@ class OwnedLoads:
         self.waiting.pop(request, None)
         self.plain[request] = start
         self.counters[f"plain_{reason}"] += 1
+        if self.lookup_log_sample > 0:
+            logger.info(
+                "Linker owned plain: rid=%s prompt=%d device=%d reason=%s",
+                request.rid,
+                self.prompt_len.get(request, -1),
+                start,
+                reason,
+            )
 
     def _set_waiting(self, request: CacheRequestHandle, reason: str) -> None:
         previous = self.waiting.get(request)
@@ -866,8 +1035,39 @@ class OwnedLoads:
         self.arrival.pop(request, None)
         self.lookups.pop(request, None)
         self.waiting.pop(request, None)
-        if self.plain.pop(request, None) is not None:
+        was_plain = self.plain.pop(request, None) is not None
+        if was_plain:
             self.counters["plain_admitted"] += 1
+        line = self.timeline.pop(request, None)
+        if line is not None:
+            # Seconds from arrival to each stage the request went through, and
+            # what its own store calls cost on the scheduler thread.
+            now, t0 = time.perf_counter(), line["arrived"]
+            load = self.loads.get(request) if req.rid in self.adopted else None
+
+            def since(stage: str) -> str:
+                return f"{line[stage] - t0:.3f}" if stage in line else "-"
+
+            logger.info(
+                "Linker owned admit: rid=%s room=%s prompt=%d device=%d store=%d "
+                "path=%s planned=%s looked=%s issued=%s landed=%s admitted=%.3f "
+                "lookups=%d lookup_ms=%.1f renew_ms=%.1f gate_refusals=%d",
+                req.rid,
+                getattr(req, "bootstrap_room", None),
+                self.prompt_len.get(request, len(req.full_untruncated_fill_ids)),
+                load.start if load is not None else req.prefix_len,
+                load.end - load.start if load is not None else 0,
+                "load" if load is not None else ("plain" if was_plain else "other"),
+                since("planned"),
+                since("looked"),
+                since("issued"),
+                since("landed"),
+                now - t0,
+                int(line.get("lookups", 0)),
+                line.get("lookup_s", 0.0) * 1e3,
+                line.get("renew_s", 0.0) * 1e3,
+                int(line.get("gate_refusals", 0)),
+            )
         if self.adopted.pop(req.rid, None) is None:
             return
         # The slots are the request's own KV from here on. Its admission lock
