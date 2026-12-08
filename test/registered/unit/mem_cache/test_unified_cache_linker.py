@@ -1649,6 +1649,8 @@ class TestUnifiedCacheLinkerPythonBackend(
 
         self.assertGreaterEqual(consumer.ready_to_load_host_cache(), 0)
         self._bind_loaded_request(consumer, consumer_req_pool, req, tokens, loaded)
+        # As the scheduler records it after init_load_back.
+        req.storage_hit_start, req.storage_hit_length = 0, loaded_len
         self.assertEqual(consumer.finish_external_linker_loads([req]), [])
         consumer.checkpoint(req, up_to=req.extend_end)
         consumer.unlock(req.lock)
