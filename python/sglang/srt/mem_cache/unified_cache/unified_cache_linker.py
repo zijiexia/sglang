@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import time
+import zlib
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -403,6 +404,13 @@ class UnifiedCacheLinkerWrapper:
         self.private_load_indices: dict[str, torch.Tensor] = {}
         # The request whose insert is walking the tree (draft tail only).
         self.insert_req: Optional[Req] = None
+        # Layer-wise mode, per request id: device prefix length its draft
+        # window was last checked at, whether its device prefix was renewed,
+        # and (lookup log) when it was first matched and what its lookups cost.
+        self.layer_tail_checked: dict[str, int] = {}
+        self.layer_renewed: set[str] = set()
+        self.layer_seen: dict[str, dict[str, float]] = {}
+        self.lookup_log_sample = envs.SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE.get()
         self.inflight_load_index = -1
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
@@ -451,6 +459,67 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- match: probe the remote store and report host_hit_length ----
 
+    def draft_tail_capped_key(
+        self, key: RadixKey, req: Req, result: MatchResult
+    ) -> Optional[RadixKey]:
+        """Layer-wise mode: the key to match again with when ``req``'s device
+        prefix holds a page of its draft window that was read without draft
+        KV. The prefix then stops before that page, on every rank alike, and
+        the cap stays on the request for its later matches."""
+        tail = self.draft_tail
+        if tail is None or self.load_mode != "layer_wise":
+            return None
+        device_len = result.device_prefix_len
+        page = self.cache.page_size
+        first = tail.first_page(len(req.full_untruncated_fill_ids))
+        if first * page >= device_len or (
+            self.layer_tail_checked.get(req.rid, -1) >= device_len
+        ):
+            return None
+        self.layer_tail_checked[req.rid] = device_len
+        cap = self.draft_tail_device_cap(req, device_len, result.last_device_node)
+        agreed = torch.tensor([device_len if cap is None else cap], dtype=torch.int)
+        self.cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+        cap = int(agreed.item())
+        if cap >= device_len:
+            return None
+        req.draft_tail_prefix_cap = cap
+        tail.stats["device_caps"] += 1
+        tail.stats["capped_tokens"] += device_len - cap
+        limit = cap if key.limit is None else min(key.limit, cap)
+        return RadixKey(
+            key.token_ids,
+            key.extra_key,
+            is_bigram=key.is_bigram,
+            limit=limit,
+            cache_salt=key.cache_salt,
+        )
+
+    def _log_layer_lookup(
+        self, req: Req, device: int, hashes: Sequence[str], pages: int, rank_hit: int
+    ) -> None:
+        """The owned lookup line, for a lookup made by a layer-wise match."""
+        sample = self.lookup_log_sample
+        sampled = [
+            (i, h) for i, h in enumerate(hashes) if zlib.crc32(h.encode()) % sample == 0
+        ]
+        logger.info(
+            "Linker owned lookup: rid=%s how=layer lookup_ms=%.1f prompt=%d device=%d "
+            "asked=%d hit=%d rank_hit=%d first_asked=%s first_missing=%s "
+            "sampled_hit=%s sampled_missing=%s",
+            req.rid,
+            self.layer_seen.get(req.rid, {}).get("lookup_s", 0.0) * 1e3,
+            len(req.full_untruncated_fill_ids),
+            device,
+            len(hashes),
+            pages,
+            rank_hit,
+            hashes[0] if hashes else "-",
+            hashes[pages] if pages < len(hashes) else "-",
+            ",".join([f"{i}:{h}" for i, h in sampled if i < pages][-2:]) or "-",
+            ",".join([f"{i}:{h}" for i, h in sampled if i >= pages][:4]) or "-",
+        )
+
     def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
         cache = self.cache
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
@@ -459,6 +528,19 @@ class UnifiedCacheLinkerWrapper:
         if self.load_mode in ("prefetch", "owned"):
             # Read before admission; a match reports device KV only.
             return result
+        seen = None
+        if self.lookup_log_sample > 0:
+            seen = self.layer_seen.setdefault(req.rid, {"arrived": time.perf_counter()})
+        if device_hit_len >= page and req.rid not in self.layer_renewed:
+            # As in owned mode: once per request, the store leases of the
+            # prefix the device holds are renewed (and healed when enabled).
+            self.layer_renewed.add(req.rid)
+            began = time.perf_counter()
+            self._renew_device_prefix(
+                req, device_hit_len // page, result.last_device_node
+            )
+            if seen is not None:
+                seen["renew_s"] = seen.get("renew_s", 0.0) + time.perf_counter() - began
         if device_hit_len >= len(key):
             return result
 
@@ -475,14 +557,24 @@ class UnifiedCacheLinkerWrapper:
                 return result
             lookup_transfers.append(transfer)
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+        self.set_draft_tail(lookup_transfers, req, device_hit_len)
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
+        began = time.perf_counter()
+        restorable = self.cache_linker.lookup(req.rid, lookup_transfers)
         hit_pages = self._sync_restorable_prefix(
-            self.cache_linker.lookup(req.rid, lookup_transfers),
+            restorable,
             num_pages=len(tail_hashes),
             device_hit_pages=0,
         )
         self._record_lookup(len(tail_hashes) * page, hit_pages * page)
+        if seen is not None:
+            seen["lookup_s"] = seen.get("lookup_s", 0.0) + time.perf_counter() - began
+            seen["lookups"] = seen.get("lookups", 0.0) + 1
+            seen.setdefault("looked", time.perf_counter())
+            self._log_layer_lookup(
+                req, device_hit_len, tail_hashes, hit_pages, max(restorable or [0])
+            )
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
@@ -997,7 +1089,9 @@ class UnifiedCacheLinkerWrapper:
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
 
-    def _renew_device_prefix(self, req: Req, device_pages: int) -> None:
+    def _renew_device_prefix(
+        self, req: Req, device_pages: int, node: Optional[NodeId] = None
+    ) -> None:
         """Renew the store leases of the prefix the device holds for ``req``.
 
         Lookups probe only what the device lacks, so without this the head of a
@@ -1007,9 +1101,10 @@ class UnifiedCacheLinkerWrapper:
         if not device_pages or not self.cache_linker.renew_prefix_on_lookup:
             return
         cache = self.cache
+        # The match itself calls this before the request's last_node is set.
+        node = req.last_node if node is None else node
         hashes = (
-            cache.get_prefix_hash_values(req.last_node)
-            + cache.tree_core.get_hash_values(req.last_node)
+            cache.get_prefix_hash_values(node) + cache.tree_core.get_hash_values(node)
         )[:device_pages]
         if len(hashes) < device_pages:
             return
@@ -1043,10 +1138,15 @@ class UnifiedCacheLinkerWrapper:
             self.renew_stats["broken_requests"] += 1
             self.renew_stats["missing_pages"] += device_pages - present
             if self.cache_linker.heal_prefix_on_renew:
-                self._heal_device_prefix(req, hashes, present, device_pages)
+                self._heal_device_prefix(req, hashes, present, device_pages, node)
 
     def _heal_device_prefix(
-        self, req: Req, hashes: Sequence[str], present: int, device_pages: int
+        self,
+        req: Req,
+        hashes: Sequence[str],
+        present: int,
+        device_pages: int,
+        node: Optional[NodeId] = None,
     ) -> None:
         """Write back the device-held pages from ``present`` on that the store
         no longer has. The tree marks a stored node once and never offers it
@@ -1057,7 +1157,8 @@ class UnifiedCacheLinkerWrapper:
             return
         cache = self.cache
         page = cache.page_size
-        indices = cache.path_device_indices(req.last_node)
+        node = req.last_node if node is None else node
+        indices = cache.path_device_indices(node)
         if len(indices) < device_pages * page:
             return
         transfer = PoolTransfer(
@@ -1069,19 +1170,17 @@ class UnifiedCacheLinkerWrapper:
         )
         self.set_draft_tail([transfer], req, present * page)
         # The pages stay on the device until the write has been acknowledged.
-        lock_params = cache.inc_lock_ref(req.last_node).to_dec_params()
+        lock_params = cache.inc_lock_ref(node).to_dec_params()
         try:
             queued = self.cache_linker.offload([transfer])
         except BaseException:
-            cache.dec_lock_ref(req.last_node, lock_params)
+            cache.dec_lock_ref(node, lock_params)
             raise
         if not queued:
-            cache.dec_lock_ref(req.last_node, lock_params)
+            cache.dec_lock_ref(node, lock_params)
             return
         self.pending_offloads.append(
-            _PendingOffload(
-                req.last_node, lock_params, [], time.perf_counter(), heal=True
-            )
+            _PendingOffload(node, lock_params, [], time.perf_counter(), heal=True)
         )
         self.renew_stats["heal_writes"] += 1
         self.renew_stats["heal_pages"] += device_pages - present
@@ -1139,7 +1238,9 @@ class UnifiedCacheLinkerWrapper:
     def end_insert(self) -> None:
         self.insert_req = None
 
-    def draft_tail_device_cap(self, req: Req, device_len: int) -> Optional[int]:
+    def draft_tail_device_cap(
+        self, req: Req, device_len: int, node: Optional[NodeId] = None
+    ) -> Optional[int]:
         """Where ``req``'s device prefix has to stop because a page of its
         draft window was read without draft KV; None when it is whole."""
         tail = self.draft_tail
@@ -1149,7 +1250,7 @@ class UnifiedCacheLinkerWrapper:
         first = tail.first_page(len(req.full_untruncated_fill_ids))
         if first * page >= device_len:
             return None
-        slots = self.cache.path_device_indices(req.last_node)
+        slots = self.cache.path_device_indices(req.last_node if node is None else node)
         window = slots[first * page : device_len // page * page]
         missing = tail.first_missing(self._kv_pages(window))
         return None if missing is None else (first + missing) * page
@@ -1236,6 +1337,34 @@ class UnifiedCacheLinkerWrapper:
 
         full_transfer = component_transfers[0][1]
         assert full_transfer.name == PoolName.KV
+        # Draft KV is read for the request's last window only; the pages read
+        # without it are remembered by their slots.
+        first_tail = self.set_draft_tail(
+            [transfer for _, transfer in component_transfers], req, device_hit_len
+        )
+        if self.draft_tail is not None:
+            self.draft_tail.mark_loaded(
+                self._kv_pages(full_transfer.device_indices), first_tail
+            )
+        seen = self.layer_seen.pop(req.rid, None)
+        if seen is not None:
+            now, t0 = time.perf_counter(), seen["arrived"]
+            logger.info(
+                "Linker owned admit: rid=%s room=%s prompt=%d device=%d store=%d "
+                "path=layer planned=0.000 looked=%s issued=%.3f landed=- admitted=%.3f "
+                "lookups=%d lookup_ms=%.1f renew_ms=%.1f gate_refusals=0",
+                req.rid,
+                getattr(req, "bootstrap_room", None),
+                len(req.full_untruncated_fill_ids),
+                device_hit_len,
+                len(tail_hashes) * cache.page_size,
+                f"{seen['looked'] - t0:.3f}" if "looked" in seen else "-",
+                now - t0,
+                now - t0,
+                int(seen.get("lookups", 0)),
+                seen.get("lookup_s", 0.0) * 1e3,
+                seen.get("renew_s", 0.0) * 1e3,
+            )
         # Queue before PREPARE touches the request, so a refused load only has
         # the allocations to undo before falling back to recompute. The result
         # depends on the transfers alone, so every rank takes the same branch.
@@ -1547,6 +1676,9 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.layer_tail_checked.pop(rid, None)
+        self.layer_renewed.discard(rid)
+        self.layer_seen.pop(rid, None)
         self.deferred_prefetches.pop(request, None)
         self.rejected_prefetches.pop(request, None)
         self._release_hold(request, "released")

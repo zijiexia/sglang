@@ -1599,6 +1599,93 @@ class TestUnifiedCacheLinkerPythonBackend(
         consumer.check_hicache_events()
         consumer.sanity_check()
 
+    def test_layer_wise_reads_draft_for_the_last_window_and_caps_the_prefix(self):
+        from sglang.srt.mem_cache.unified_cache.draft_store_tail import DraftStoreTail
+
+        cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
+        self.cfg = cfg
+        stored_keys = defaultdict(set)
+        producer, producer_allocator, producer_req_pool = build_fixture(cfg)
+        producer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        producer.init_cache_linker(producer_linker)
+        tokens = list(range(1, 9))  # four pages
+        self._insert(producer, producer_allocator, producer_req_pool, tokens)
+        producer_linker.complete_next_offload(True)
+        producer.check_hicache_events()
+
+        consumer, _, consumer_req_pool = build_fixture(cfg)
+        consumer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        # A window of one page: a prompt of L tokens needs draft KV from page
+        # (L - 2) // 2 on.
+        consumer_linker.draft_tail = tail = DraftStoreTail(2, 2)
+        consumer_linker.renew_prefix_on_lookup = True
+        consumer_linker.renew = MagicMock(side_effect=lambda t: len(t[0].keys))
+        consumer.init_cache_linker(consumer_linker)
+        req = self._make_req(consumer_req_pool)
+        req.full_untruncated_fill_ids = array("q", tokens)
+        match = consumer.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
+        )
+        self.assertEqual(match.host_hit_length, len(tokens))
+        # The lookup asks for draft KV from page 3 on only.
+        (_, lookups) = consumer_linker.lookup_calls[-1]
+        self.assertEqual([t.tail_from for t in lookups], [3])
+        self._apply_match_to_req(req, match)
+        loaded_len, _ = consumer.init_load_back(
+            InitLoadBackParams(
+                best_match_node=match.best_match_node,
+                host_hit_length=match.host_hit_length,
+                req=req,
+            )
+        )
+        self.assertEqual(loaded_len, len(tokens))
+        (kv_load,) = consumer_linker.queued_loads[req.rid]
+        self.assertEqual(kv_load.tail_from, 3)
+        loaded = consumer.linker.private_load_indices[req.rid]
+        kv_pages = (loaded[::2] // 2).tolist()
+        self.assertEqual(tail.missing, set(kv_pages[:3]))
+        # Nothing on the device yet: no renewal.
+        consumer_linker.renew.assert_not_called()
+
+        self.assertGreaterEqual(consumer.ready_to_load_host_cache(), 0)
+        self._bind_loaded_request(consumer, consumer_req_pool, req, tokens, loaded)
+        self.assertEqual(consumer.finish_external_linker_loads([req]), [])
+        consumer.checkpoint(req, up_to=req.extend_end)
+        consumer.unlock(req.lock)
+        req.lock = None
+        consumer.linker.release_request(req.cache_request_handle)
+        # The pages read without draft KV are still marked on the device.
+        self.assertEqual(tail.missing, set(kv_pages[:3]))
+
+        # A shorter prompt over the same prefix: its window is page 1, which
+        # the device holds without draft KV. Its prefix stops before it.
+        short = self._make_req(consumer_req_pool)
+        short_tokens = tokens[:5]
+        short.full_untruncated_fill_ids = array("q", short_tokens)
+        match = consumer.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", short_tokens)), req=short)
+        )
+        self.assertEqual(short.draft_tail_prefix_cap, 2)
+        self.assertEqual(match.device_prefix_len, 2)
+        self.assertEqual(tail.stats["device_caps"], 1)
+        # The device prefix it keeps is renewed once, by the match.
+        self.assertEqual(consumer_linker.renew.call_count, 1)
+        (renewed,), _ = consumer_linker.renew.call_args
+        self.assertEqual(len(renewed[0].keys), 1)
+        consumer.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", short_tokens)), req=short)
+        )
+        self.assertEqual(consumer_linker.renew.call_count, 1)
+        # A long prompt's window lies past the marked pages: whole prefix.
+        long = self._make_req(consumer_req_pool)
+        long_tokens = tokens + list(range(100, 110))
+        long.full_untruncated_fill_ids = array("q", long_tokens)
+        match = consumer.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", long_tokens)), req=long)
+        )
+        self.assertEqual(match.device_prefix_len, len(tokens))
+        self.assertIsNone(getattr(long, "draft_tail_prefix_cap", None))
+
     def test_metrics_follow_offload_lookup_and_layer_wise_load(self):
         cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
         self.cfg = cfg

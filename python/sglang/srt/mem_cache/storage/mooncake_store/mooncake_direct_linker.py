@@ -248,8 +248,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         draft_tail_tokens = int(extra_config.pop("draft_tail_tokens", 0) or 0)
         self.draft_tail = None
         if draft_tail_tokens:
-            if self.load_mode != "owned":
-                raise ValueError("draft_tail_tokens requires load_mode 'owned'.")
+            if self.load_mode not in ("owned", "layer_wise"):
+                raise ValueError(
+                    "draft_tail_tokens requires load_mode 'owned' or 'layer_wise'."
+                )
             if PoolName.DRAFT not in self.pools:
                 raise ValueError("draft_tail_tokens requires a sidecar draft KV pool.")
             window = draft_sliding_window(
@@ -528,8 +530,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # Query establishes a boundary at which every component is restorable;
         # insert then removes pages already resident in L1. Loading is therefore
         # intentionally partial and may contain only a side pool such as SWA.
-        expanded = self.pool_group.resolve_transfers(
-            transfers, allow_partial=True, allow_missing_kv=True
+        expanded = self._tail_only(
+            self.pool_group.resolve_transfers(
+                transfers, allow_partial=True, allow_missing_kv=True
+            )
         )
         if not expanded:
             return False

@@ -276,8 +276,8 @@ def prefetch(linker, keys, pages, tail_from=None):
     return linker.prefetch(transfers).result(timeout=5)
 
 
-def load_layer_wise(linker, keys, pages):
-    assert linker.load("rid", page_transfer(keys, pages))
+def load_layer_wise(linker, keys, pages, tail_from=None):
+    assert linker.load("rid", page_transfer(keys, pages, tail_from=tail_from))
     index = linker.start_layer_wise_loading()
     return linker.finish_layer_wise_loading(index)
 
@@ -692,6 +692,36 @@ class TestDraftStoreTail(CustomTestCase):
                     rest = [p for p in range(PAGES) if p not in filled]
                     self.assertFalse(torch.any(view(pool_got)[rest]))
 
+    def test_layer_wise_read_fills_the_draft_of_tail_pages_only(self):
+        for layout in (True, "split", False):
+            with self.subTest(layout=layout):
+                store = MemoryStore()
+                linker = make_linker(
+                    self,
+                    store,
+                    packed=bool(layout),
+                    split=layout == "split",
+                    tail_tokens=2 * PAGE,
+                )
+                self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=1))
+                want = snapshot(linker)
+                for buffer in buffers(linker):
+                    buffer.zero_()
+                dst = [0, 2, 4]
+                self.assertTrue(load_layer_wise(linker, self.KEYS, dst, tail_from=1))
+                got = snapshot(linker)
+                for index, (pool_want, pool_got) in enumerate(zip(want, got)):
+                    rows = pool_want.shape[0] // PAGES
+                    view = lambda t: t.reshape(PAGES, rows, -1)  # noqa: E731
+                    is_draft = index == len(want) - 1
+                    filled = dst[1:] if is_draft else dst
+                    source = self.SRC[1:] if is_draft else self.SRC
+                    self.assertTrue(
+                        torch.equal(view(pool_got)[filled], view(pool_want)[source])
+                    )
+                    rest = [p for p in range(PAGES) if p not in filled]
+                    self.assertFalse(torch.any(view(pool_got)[rest]))
+
     def test_read_fails_when_a_tail_draft_object_is_gone(self):
         store, linker = self._linker()
         self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=1))
@@ -719,8 +749,12 @@ class TestDraftStoreTail(CustomTestCase):
             {"load_mode": "owned", "draft_tail_tokens": 4096}
         )
         self.assertEqual(backend, {"draft_tail_tokens": 4096})
-        with self.assertRaisesRegex(ValueError, "needs load_mode 'owned'"):
-            parse_linker_load_options({"draft_tail_tokens": 4096})
+        # Layer-wise (the default mode) takes it too; prefetch does not.
+        parse_linker_load_options({"draft_tail_tokens": 4096})
+        with self.assertRaisesRegex(ValueError, "'owned' or 'layer_wise'"):
+            parse_linker_load_options(
+                {"load_mode": "prefetch", "draft_tail_tokens": 4096}
+            )
         for bad in (True, -1, "4096"):
             with self.assertRaisesRegex(ValueError, "non-negative integer"):
                 parse_linker_load_options(

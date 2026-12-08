@@ -726,6 +726,11 @@ class UnifiedRadixCache(BasePrefixCache):
             and params.probe_external
             and self.probes_external_store()
         ):
+            capped = self.linker.draft_tail_capped_key(params.key, params.req, result)
+            if capped is not None:
+                # A page of the request's draft window on the device holds no
+                # draft KV: match again with the prefix stopping before it.
+                return self._match_tree(replace(params, key=capped))
             result = self.linker.match(params.key, params.req, result)
         return result
 

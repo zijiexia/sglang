@@ -44,8 +44,10 @@ def parse_linker_load_options(
         or draft_tail_tokens < 0
     ):
         raise ValueError("Linker draft_tail_tokens must be a non-negative integer.")
-    if draft_tail_tokens and load_mode != "owned":
-        raise ValueError("Linker draft_tail_tokens needs load_mode 'owned'.")
+    if draft_tail_tokens and load_mode not in ("owned", "layer_wise"):
+        raise ValueError(
+            "Linker draft_tail_tokens needs load_mode 'owned' or 'layer_wise'."
+        )
     if not isinstance(prefetch_async_lookup, bool):
         raise ValueError("Linker prefetch_async_lookup must be a boolean.")
     return load_mode, prefetch_policy, prefetch_async_lookup, backend_config
