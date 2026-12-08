@@ -321,10 +321,15 @@ _DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
 
 
 def check_deferred_allocation_state_types(state_types) -> None:
+    allowed = _DEFERRED_ALLOCATION_STATE_TYPES
+    if envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+        # The DSpark draft tail ring is addressed by the request row, which a
+        # late reservation takes together with the KV rows; its floor slot is empty.
+        allowed = allowed | {StateType.DRAFT_RING, StateType.REQUEST_ROW}
     unsupported = [
         str(getattr(state, "value", state))
         for state in state_types
-        if state not in _DEFERRED_ALLOCATION_STATE_TYPES
+        if state not in allowed
     ]
     if unsupported:
         raise ValueError(
@@ -391,7 +396,14 @@ class CommonKVManager(BaseKVManager):
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
-        self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
+        # A draft KV ring's entry is counted by its own rows (see
+        # `_record_transfer_indices`), not once per row of every other state.
+        self.state_item_lens_sum = sum(
+            x
+            for st, comp in zip(args.state_types, args.state_item_lens)
+            if st != StateType.DRAFT_RING
+            for x in comp
+        )
         self.is_mla_backend = is_mla_backend
         # Per-sender fan-out of a KV copy onto N decode destinations
         # (MLA under Prefill-CP + Decode-TP, or decode_tp > prefill_tp).
@@ -2360,6 +2372,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
+        self._transfer_ring_bytes = 0
         self._transfer_start_time: Optional[float] = None
         self._early_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
@@ -2480,6 +2493,7 @@ class CommonKVSender(BaseKVSender):
         )
         # Pinned to 1 for MHA (disjoint slices); only MLA replication makes it > 1.
         total_bytes *= self.kv_mgr.get_kv_replica_factor()
+        total_bytes += self._transfer_ring_bytes
         self._transfer_metric.transfer_total_bytes = total_bytes
         return self._transfer_metric
 
@@ -2490,9 +2504,21 @@ class CommonKVSender(BaseKVSender):
     ):
         self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
-            for component_indices in state_indices:
-                if component_indices is not None:
-                    self._transfer_num_state_indices += len(component_indices)
+            kv_args = self.kv_mgr.kv_args
+            for i, component_indices in enumerate(state_indices):
+                if component_indices is None:
+                    continue
+                if (
+                    i < len(kv_args.state_types)
+                    and kv_args.state_types[i] == StateType.DRAFT_RING
+                ):
+                    # Ring rows are one token wide and belong to one entry:
+                    # count their own bytes, not every state entry's.
+                    self._transfer_ring_bytes += len(component_indices) * sum(
+                        kv_args.state_item_lens[i]
+                    )
+                    continue
+                self._transfer_num_state_indices += len(component_indices)
 
     def _prepare_send_indices(
         self,
