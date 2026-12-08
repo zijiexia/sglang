@@ -12,6 +12,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.minimax_vl import (
     MiniMaxM3VLConfig,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.models import minimax_m3
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
