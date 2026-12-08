@@ -3015,6 +3015,11 @@ class KVCacheConfigurator:
     def _prefill_draft_tail_pool_bytes(self) -> int:
         if self.is_draft_worker or not self._prefill_draft_tail_pool():
             return 0
+        if not self.dflash_draft_cell_size_per_token:
+            raise ValueError(
+                "SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL=1, but the draft KV "
+                "bytes per token could not be resolved."
+            )
         from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
             prefill_draft_tail_pool_rows,
         )

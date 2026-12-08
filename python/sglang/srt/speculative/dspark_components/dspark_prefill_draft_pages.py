@@ -163,14 +163,16 @@ class PrefillDraftTailPages:
 
     def draft_pages(self, target_pages: np.ndarray) -> np.ndarray:
         """Draft page of each target page, 0 where it has none."""
-        return self._map[np.asarray(target_pages, dtype=np.int64)]
+        target_pages = np.asarray(target_pages, dtype=np.int64)
+        known = target_pages < len(self._map)
+        return np.where(known, self._map[np.where(known, target_pages, 0)], 0)
 
     def map_indices(self, indices: torch.Tensor) -> torch.Tensor:
         """Target KV slots -> draft pool rows, on the CPU (the linker's page
         lists). Slots of pages without a draft page land on the sink page."""
         slots = indices.detach().to(device="cpu", dtype=torch.int64)
         flat = slots.flatten().numpy()
-        rows = self._map[flat // self.page] * self.page + flat % self.page
+        rows = self.draft_pages(flat // self.page) * self.page + flat % self.page
         return torch.from_numpy(rows).reshape(slots.shape)
 
     def rows(self, cache_loc: torch.Tensor) -> torch.Tensor:
@@ -183,7 +185,11 @@ class PrefillDraftTailPages:
             )
             self._dirty.clear()
         loc = cache_loc.to(device=self.page_of.device, dtype=torch.int64)
-        return self.page_of[loc // self.page] * self.page + loc % self.page
+        # A slot past the table has no draft page (never one that was placed).
+        pages = loc // self.page
+        last = self.page_of.shape[0] - 1
+        draft = torch.where(pages <= last, self.page_of[pages.clamp(max=last)], 0)
+        return draft * self.page + loc % self.page
 
     def state(self) -> dict[str, int]:
         return {
@@ -198,6 +204,11 @@ class PrefillDraftTailPages:
     # ---- changes ----
 
     def _set(self, target_page: int, draft_page: int) -> None:
+        if target_page >= len(self._map):
+            # The target pool has more pages than it reported: grow the table.
+            grow = target_page + 1 - len(self._map)
+            self._map = np.concatenate([self._map, np.zeros(grow, dtype=np.int64)])
+            self.page_of = torch.cat([self.page_of, self.page_of.new_zeros(grow)])
         self._map[target_page] = draft_page
         self._dirty[target_page] = draft_page
 

@@ -723,7 +723,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         page = pool.page_size
         request_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
-        target_tokens = self.model_runner.token_to_kv_pool_allocator.size
+        target_tokens = int(self.model_runner.token_to_kv_pool_allocator.size)
         tail_pages = PrefillDraftTailPages(
             draft_pages=pool.size // page,
             # The target pool's pages, its padding page and a spare.
