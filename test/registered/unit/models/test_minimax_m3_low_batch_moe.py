@@ -336,6 +336,14 @@ class TestLowBatchMoeBinding(CustomTestCase):
             low_batch_moe.log_first_run(moe, low_batch, 8, False)
 
 
+class TestLowBatchMoeCacheName(CustomTestCase):
+    def test_layer_class_does_not_shadow_the_runner_cache(self):
+        # get_low_batch_moe caches the built runner on the layer under
+        # "_low_batch_moe"; a class attribute of that name would be read back
+        # as an already-built runner.
+        self.assertFalse(hasattr(minimax_m3.MiniMaxM3MoE, "_low_batch_moe"))
+
+
 class TestLowBatchMoeForward(CustomTestCase):
     """MiniMaxM3MoE.forward_normal: where the kernels replace the stock chain."""
 
@@ -384,7 +392,7 @@ class TestLowBatchMoeForward(CustomTestCase):
         )
         for name in (
             "_forward_router_experts",
-            "_low_batch_moe",
+            "_get_low_batch_moe",
             "_forward_low_batch_experts",
         ):
             setattr(moe, name, partial(getattr(minimax_m3.MiniMaxM3MoE, name), moe))

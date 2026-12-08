@@ -773,7 +773,7 @@ class MiniMaxM3MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             low_batch = None
             if defer_finalize and envs.SGLANG_MINIMAX_M3_LOW_BATCH_MOE.get():
-                low_batch = self._low_batch_moe(hidden_states.shape[0])
+                low_batch = self._get_low_batch_moe(hidden_states.shape[0])
             if (
                 self.alt_stream is not None
                 and self.shared_experts is not None
@@ -848,7 +848,7 @@ class MiniMaxM3MoE(nn.Module):
             )
         return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
 
-    def _low_batch_moe(self, rows: int):
+    def _get_low_batch_moe(self, rows: int):
         """SGLANG_MINIMAX_M3_LOW_BATCH_MOE: the low-batch routed MoE kernels for a
         deferred-finalize call of 1-32 rows, or None for the stock path."""
         from sglang.srt.models.minimax_common.nvidia import low_batch_moe
