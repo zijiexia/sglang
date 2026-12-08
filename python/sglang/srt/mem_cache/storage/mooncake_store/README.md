@@ -79,6 +79,33 @@ larger loads take several passes. The buffer is allocated after the KV pool and
 is not counted in `--mem-fraction-static`, so lower that fraction to leave room
 for it.
 
+### Lease shaping
+
+Mooncake ranks eviction candidates by lease deadline: an object that was read or
+probed keeps a lease for `default_kv_lease_ttl`, and the master evicts unleased
+objects first. Two things follow for a prefix cache. A page that was just
+written has no lease until someone reads it, so the newest pages sort ahead of
+everything that was ever read. And the store is only asked about pages the
+device does not hold, so the head of a conversation that is being served from
+the device ages while its tail is renewed, and a chain without its head cannot
+be restored.
+
+Three linker options (in `--unified-cache-external-linker-config`, all off by
+default) change which pages hold a lease:
+
+* `lease_on_put`: probe every object right after its put succeeds, so it starts
+  with a lease.
+* `renew_prefix_on_lookup`: once per request, also probe the pages of its prefix
+  that the device holds.
+* `heal_prefix_on_renew` (with `renew_prefix_on_lookup`): when that probe finds
+  device-held pages missing from the store, write them back from the device.
+
+With these on, most of the pool can be under lease at once. A master that never
+evicts leased objects then has nothing to evict and rejects puts
+("insufficient space") until leases run out. Use them only with a master that
+can evict leased objects when the pool is full (oldest lease first), or with a
+pool large enough to hold everything touched within one lease period.
+
 ### Decode context parallelism (DCP)
 
 Mooncake L3 supports DCP for one materialized MLA KV pool and optional KDA

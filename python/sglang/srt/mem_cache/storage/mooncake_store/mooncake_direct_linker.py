@@ -182,6 +182,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
+        # On a lookup, also probe the pages the device already holds, so the
+        # head of a chain never has an older lease than its tail.
+        self.renew_prefix_on_lookup = bool(
+            extra_config.pop("renew_prefix_on_lookup", False)
+        )
+        # With it: write back device-held pages a renewal finds missing.
+        self.heal_prefix_on_renew = bool(
+            extra_config.pop("heal_prefix_on_renew", False)
+        )
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -312,7 +321,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tuple[list[PoolTransfer], int, list[object], str | None] | None
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
-        self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.stats = {"lookup": 0, "load": 0, "offload": 0, "renew": 0}
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
@@ -454,6 +463,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         future = Future()
         self.lookup_queue.put((future, rid, list(transfers)))
         return future
+
+    def renew(self, transfers: list[PoolTransfer]) -> int | None:
+        """Renew the leases of these pages; returns how many leading pages the
+        store still holds (None when nothing was asked)."""
+        expanded = self.pool_group.resolve_transfers(transfers)
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        if not expanded or kv is None or not kv.keys:
+            return None
+        # Not the non-leasing probe: the point is to lease every page.
+        result = self.storage.batch_exists_v2(list(kv.keys), expanded, probe=False)
+        self.stats["renew"] += 1
+        if result is None:
+            return None
+        return max(result.restorable_prefix_pages or [0])
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;

@@ -672,6 +672,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 and self._supports_group_ids
                 and self._replicate_config_cls is not None
             )
+            # ExistKey renews an object's lease and a finished put grants none,
+            # so both knobs below shape which pages the master evicts first.
+            # Pages probed per ExistKey batch on a lookup; the batch doubles and
+            # the probe stops at the first missing page. 0 probes all at once.
+            self.exists_probe_pages = max(
+                0, int((extra_config or {}).get("exists_probe_pages", 0))
+            )
+            # Lease each object right after its put succeeds.
+            self.lease_on_put = bool((extra_config or {}).get("lease_on_put", False))
             if self.enable_group_semantics and not self._supports_group_ids:
                 logger.warning(
                     "Mooncake group semantics is enabled, but the installed "
@@ -1576,6 +1585,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
+                if getattr(self, "lease_on_put", False):
+                    self._lease_stored(
+                        [
+                            all_key_strs[i]
+                            for i, res in zip(missing_idx, put_results)
+                            if res == 0
+                        ]
+                    )
         else:
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
@@ -1589,6 +1606,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 key_multiplier=key_multiplier,
             )
         return results
+
+    def _lease_stored(self, key_strs: List[str]) -> None:
+        """Give freshly stored objects a read lease.
+
+        Without one they sort ahead of every object that was ever read, and the
+        master evicts them first.
+        """
+        if not key_strs:
+            return
+        try:
+            self._batch_exist(key_strs)
+        except Exception:
+            logger.warning("Mooncake lease-on-put probe failed", exc_info=True)
 
     def _build_pool_buffer_meta(
         self,
@@ -2059,10 +2089,27 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 key_multiplier = 2
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            exist_result = self._batch_exist(query_keys)
-        for i in range(len(query_keys)):
-            if exist_result[i] != 1:
-                return i // key_multiplier
+            return self._leading_existing_pages(query_keys, key_multiplier)
+
+    def _leading_existing_pages(
+        self, query_keys: List[str], key_multiplier: int
+    ) -> int:
+        """Count the leading pages whose objects all exist.
+
+        Pages past the first missing one cannot be restored, and probing them
+        would renew their leases, so a chunked probe stops there.
+        """
+        chunk = getattr(self, "exists_probe_pages", 0) * key_multiplier
+        if chunk <= 0:
+            chunk = len(query_keys)
+        start = 0
+        while start < len(query_keys):
+            states = self._batch_exist(query_keys[start : start + chunk])
+            for i, state in enumerate(states):
+                if state != 1:
+                    return (start + i) // key_multiplier
+            start += chunk
+            chunk *= 2
         return len(query_keys) // key_multiplier
 
     def _mount_hbm_segment(self) -> Optional[MooncakeHbmSegment]:

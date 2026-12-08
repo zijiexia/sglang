@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -283,6 +284,15 @@ class UnifiedCacheLinker(ABC):
     ) -> list[list[int]]:
         return [self.lookup(rid, transfers) for rid, transfers in requests]
 
+    # Mooncake options, see its README ("Lease shaping").
+    renew_prefix_on_lookup = False
+    heal_prefix_on_renew = False
+
+    def renew(self, transfers: list[PoolTransfer]) -> Optional[int]:
+        """Renew the store leases of pages this rank already holds on device.
+        Returns how many leading pages the store still has, when it knows."""
+        return None
+
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         """Queue a load into the given device indices.
@@ -378,6 +388,9 @@ class _PendingOffload(NamedTuple):
     lock_params: DecLockRefParams
     publish_node_ids: list[NodeId]
     queued_at: float
+    # A repair of device-held pages the store had lost: the tree already
+    # counts them as stored, so its offload state is not touched.
+    heal: bool = False
 
 
 class UnifiedCacheLinkerWrapper:
@@ -441,6 +454,10 @@ class UnifiedCacheLinkerWrapper:
         # PP: ACKs popped from the backend but not yet committed, oldest first.
         self.acked_offloads: list[bool] = []
         self.next_offload_seq = 0
+        # Device-held prefixes renewed in the store, and what the store had
+        # lost of them; requests whose prefix a layer-wise match has renewed.
+        self.renew_stats: Counter = Counter()
+        self.renewed_rids: set[str] = set()
         self.pp_offload_store = pp_offload_store
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
@@ -495,6 +512,17 @@ class UnifiedCacheLinkerWrapper:
         if self.load_mode == "prefetch":
             # Prefetch is issued on enqueue; only completed GPU KV is matchable.
             return result
+        if (
+            device_hit_len >= page
+            and not frozen_boundary
+            and req.rid not in self.renewed_rids
+        ):
+            # Once per request: the store is not asked about the pages the
+            # device holds, so their leases would age while it serves them.
+            self.renewed_rids.add(req.rid)
+            self._renew_device_prefix(
+                req, device_hit_len // page, result.last_device_node
+            )
         if frozen_boundary and known_hit_len is None:
             req.external_cache_hit_length = 0
             self._warn_missing_pp_boundary()
@@ -701,6 +729,9 @@ class UnifiedCacheLinkerWrapper:
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
         start = req.prefix_len
+        # Also when the device holds the whole prompt: the store is never asked
+        # about those pages otherwise.
+        self._renew_device_prefix(req, start // page)
         last_hash = self.cache.get_last_hash_value(req.last_node)
         if len(key) <= start or (start and last_hash is None):
             return
@@ -1006,6 +1037,106 @@ class UnifiedCacheLinkerWrapper:
                 self.metrics.increment_linker_load_tokens(len(full), "prefetch")
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+
+    def _renew_device_prefix(
+        self, req: Req, device_pages: int, node: Optional[NodeId] = None
+    ) -> None:
+        """Renew the store leases of the prefix the device holds for ``req``.
+
+        Lookups probe only what the device lacks, so without this the head of a
+        chain keeps the oldest lease in the store and is evicted before its
+        tail, which then cannot be restored.
+        """
+        if not device_pages or not self.cache_linker.renew_prefix_on_lookup:
+            return
+        cache = self.cache
+        # The match itself calls this before the request's last_node is set.
+        node = req.last_node if node is None else node
+        hashes = (
+            cache.get_prefix_hash_values(node) + cache.tree_core.get_hash_values(node)
+        )[:device_pages]
+        if len(hashes) < device_pages:
+            return
+        transfers = [
+            c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
+            for c in self._components
+        ]
+        if any(t is None for t in transfers):
+            return
+        present = None
+        try:
+            present = self.cache_linker.renew(transfers)
+        except Exception:
+            logger.warning("External linker prefix renewal failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("renew")
+        if not isinstance(present, int):
+            present = device_pages
+        if self.cache_linker.heal_prefix_on_renew:
+            # A repair takes a tree lock and an offload slot, so every rank of
+            # the attention group acts on the same answer.
+            agreed = torch.tensor([present], dtype=torch.int)
+            cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+            present = int(agreed.item())
+        # How much of what the device holds the store has lost: the part a
+        # later lookup from the head of the chain could not restore.
+        self.renew_stats["requests"] += 1
+        self.renew_stats["pages"] += device_pages
+        if present < device_pages:
+            self.renew_stats["broken_requests"] += 1
+            self.renew_stats["missing_pages"] += device_pages - present
+            if self.cache_linker.heal_prefix_on_renew:
+                self._heal_device_prefix(req, hashes, present, device_pages, node)
+
+    def _heal_device_prefix(
+        self,
+        req: Req,
+        hashes: Sequence[str],
+        present: int,
+        device_pages: int,
+        node: Optional[NodeId] = None,
+    ) -> None:
+        """Write back the device-held pages from ``present`` on that the store
+        no longer has. The tree marks a stored node once and never offers it
+        again, so the write is built from the request's own prefix; the put
+        path skips every page the store still holds."""
+        if len(self._components) != 1:
+            # Window and state pools keep their own slots; not covered.
+            return
+        cache = self.cache
+        page = cache.page_size
+        node = req.last_node if node is None else node
+        indices = cache.path_device_indices(node)
+        if len(indices) < device_pages * page:
+            return
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            device_indices=indices[present * page : device_pages * page].to(
+                torch.int64
+            ),
+            keys=list(hashes[present:device_pages]),
+        )
+        # The pages stay on the device until the write has been acknowledged.
+        lock_params = cache.inc_lock_ref(node).to_dec_params()
+        try:
+            queued = self.cache_linker.offload([transfer])
+        except BaseException:
+            cache.dec_lock_ref(node, lock_params)
+            raise
+        if not queued:
+            cache.dec_lock_ref(node, lock_params)
+            return
+        self.pending_offloads.append(
+            _PendingOffload(node, lock_params, [], time.perf_counter(), heal=True)
+        )
+        self.next_offload_seq += 1
+        self.renew_stats["heal_writes"] += 1
+        self.renew_stats["heal_pages"] += device_pages - present
+        if self.metrics is not None:
+            self.metrics.increment_linker_offload_tokens(
+                (device_pages - present) * page
+            )
+            self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
@@ -1358,7 +1489,7 @@ class UnifiedCacheLinkerWrapper:
         self, ack_id: NodeId, old_node_id: NodeId, new_node_ids: list[NodeId]
     ) -> None:
         for index, pending in enumerate(self.pending_offloads):
-            if pending.lock_node_id != ack_id:
+            if pending.lock_node_id != ack_id or pending.heal:
                 continue
             publish_node_ids = []
             for node_id in pending.publish_node_ids:
@@ -1386,9 +1517,12 @@ class UnifiedCacheLinkerWrapper:
         now = time.perf_counter()
         for success in successes:
             pending = self.pending_offloads.pop(0)
-            self.cache.tree_core.finish_external_linker_offload(
-                pending.publish_node_ids, pending.lock_node_id, success
-            )
+            if pending.heal:
+                self.renew_stats["heal_done" if success else "heal_failed"] += 1
+            else:
+                self.cache.tree_core.finish_external_linker_offload(
+                    pending.publish_node_ids, pending.lock_node_id, success
+                )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
             if self.metrics is not None:
                 self.metrics.observe_linker_offload_duration(now - pending.queued_at)
@@ -1515,17 +1649,20 @@ class UnifiedCacheLinkerWrapper:
                 self.pp_offload_store.pop(seq)
         self.acked_offloads.clear()
         for pending in self.pending_offloads:
-            self.cache.tree_core.finish_external_linker_offload(
-                pending.publish_node_ids, pending.lock_node_id, False
-            )
+            if not pending.heal:
+                self.cache.tree_core.finish_external_linker_offload(
+                    pending.publish_node_ids, pending.lock_node_id, False
+                )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
         self.pending_offloads.clear()
+        self.renewed_rids.clear()
         if self.metrics is not None:
             self.metrics.set_linker_offloads_in_flight(0)
 
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.renewed_rids.discard(rid)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.

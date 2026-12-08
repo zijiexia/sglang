@@ -679,5 +679,56 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertTrue(set(keys_a).isdisjoint(keys_b))
 
 
+class TestMooncakeLeaseShaping(CustomTestCase):
+    def _store(self, **extra):
+        cfg = _make_config(enable_group_semantics=False, is_mla_model=True)
+        cfg.extra_config.update(extra)
+        return _make_store(storage_config=cfg)
+
+    def test_chunked_probe_stops_at_the_first_missing_page(self):
+        store, fake_store = self._store(exists_probe_pages=2)
+        pages = [f"page{i}" for i in range(7)]
+        store.exists_probe_pages = 0
+        self.assertEqual(store.batch_exists(pages), 0)
+        (keys,) = fake_store.batch_exist_calls
+        self.assertEqual(len(keys), 7)
+        # Page 5 is missing; page 6 exists past the cut.
+        fake_store.existing_keys.update(keys[:5] + keys[6:])
+
+        fake_store.batch_exist_calls.clear()
+        self.assertEqual(store.batch_exists(pages), 5)
+        self.assertEqual(fake_store.batch_exist_calls, [keys])
+
+        store.exists_probe_pages = 2
+        fake_store.batch_exist_calls.clear()
+        self.assertEqual(store.batch_exists(pages), 5)
+        self.assertEqual(fake_store.batch_exist_calls, [keys[:2], keys[2:6]])
+
+        fake_store.existing_keys.add(keys[5])
+        fake_store.batch_exist_calls.clear()
+        self.assertEqual(store.batch_exists(pages), 7)
+        self.assertEqual(fake_store.batch_exist_calls, [keys[:2], keys[2:6], keys[6:]])
+
+    def test_lease_on_put_probes_only_the_objects_just_stored(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                store, fake_store = self._store(lease_on_put=enabled)
+                store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+                transfer = PoolTransfer(
+                    name=PoolName.INDEXER,
+                    keys=["page0", "page1"],
+                    host_indices=torch.tensor([0, 1]),
+                )
+                fake_store.existing_keys.add("page0__indexer")
+                result = store.batch_set_v2([transfer])
+                self.assertEqual(result[PoolName.INDEXER], [True, True])
+                stored = fake_store.batch_put_calls[0]["keys"]
+                self.assertEqual(stored, ["page1__indexer"])
+                probes = fake_store.batch_exist_calls
+                self.assertEqual(len(probes), 2 if enabled else 1)
+                if enabled:
+                    self.assertEqual(probes[-1], stored)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=3)

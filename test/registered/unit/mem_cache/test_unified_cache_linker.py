@@ -879,6 +879,61 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
+    def test_lookup_renews_the_device_prefix_only_when_enabled(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                cache, backend, req, allocator = self._fixture()
+                backend.renew_prefix_on_lookup = enabled
+                backend.renew = MagicMock()
+                cache.insert(
+                    InsertParams(
+                        key=RadixKey(req.origin_input_ids[:2]),
+                        value=allocator.alloc(2),
+                        inserted_len=2,
+                    )
+                )
+                self._enqueue(cache, req)
+                backend.lookup.assert_called_once()
+                if not enabled:
+                    backend.renew.assert_not_called()
+                    continue
+                (transfers,) = backend.renew.call_args.args
+                kv = next(t for t in transfers if t.name == PoolName.KV)
+                held = cache.tree_core.get_hash_values(req.last_node)
+                assert len(held) == 1 and list(kv.keys) == held
+                call = backend.lookup.call_args
+                looked_up = call.kwargs.get("transfers") or call.args[1]
+                tail = next(t for t in looked_up if t.name == PoolName.KV)
+                assert not set(kv.keys) & set(tail.keys)
+
+    def test_renewal_writes_back_a_device_page_the_store_lost(self):
+        for heal in (False, True):
+            with self.subTest(heal=heal):
+                cache, backend, req, allocator = self._fixture()
+                backend.renew_prefix_on_lookup = True
+                backend.heal_prefix_on_renew = heal
+                # The store no longer has the page the device holds.
+                backend.renew = MagicMock(return_value=0)
+                cache.insert(
+                    InsertParams(
+                        key=RadixKey(req.origin_input_ids[:2]),
+                        value=allocator.alloc(2),
+                        inserted_len=2,
+                    )
+                )
+                writes = len(backend.queued_offloads)
+                self._enqueue(cache, req)
+                linker = cache.linker
+                assert linker.renew_stats["missing_pages"] == 1
+                if not heal:
+                    assert len(backend.queued_offloads) == writes
+                    continue
+                (transfer,) = backend.queued_offloads[-1]
+                held = cache.tree_core.get_hash_values(req.last_node)
+                assert transfer.name == PoolName.KV and list(transfer.keys) == held
+                assert linker.pending_offloads[-1].heal
+                assert linker.renew_stats["heal_writes"] == 1
+
     def test_out_of_order_completions_isolate_rids_and_reused_attempts(self):
         cache, backend, old, allocator = self._fixture()
         prefix = allocator.alloc(2)
