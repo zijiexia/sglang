@@ -46,11 +46,21 @@ class CustomAllReduceFusion:
     decode and target-verify rows that fit the registered plane.
     ``defers_finalize``: the layer's MoE can hand off its finalize.
     ``final_norm_eps``: set by install_terminal_finalize when the model's final
-    norm takes a handoff, so the last layer may defer too."""
+    norm takes a handoff, so the last layer may defer too.
+    ``finalize_early_release``: at an attention input, the finalize kernel
+    releases its PDL dependents before its residual add and norm. The model
+    promises that the attention's first launch waits before it reads the norm."""
 
-    def __init__(self, *, hidden_size: int, defers_finalize: bool) -> None:
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        defers_finalize: bool,
+        finalize_early_release: bool = False,
+    ) -> None:
         self.hidden_size = int(hidden_size)
         self.defers_finalize = defers_finalize
+        self.finalize_early_release = finalize_early_release
         self.final_norm_eps: Optional[float] = None
 
     def attn_input_fusions(self, plan) -> tuple:
@@ -113,7 +123,13 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
-        return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
+        return self._run_finalize(
+            owed,
+            residual,
+            gamma,
+            plan.norm.variance_epsilon,
+            early_release=self.finalize_early_release,
+        )
 
     def _all_reduce_add_norm(
         self, plan, owed, residual, forward_batch, post_residual_addition
@@ -158,7 +174,7 @@ class CustomAllReduceFusion:
             eps=plan.norm.variance_epsilon,
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps):
+    def _run_finalize(self, handoff, residual, gamma, eps, early_release=False):
         return ar_fusion.moe_finalize_all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
             gemm2_out=handoff.routed_output,
@@ -168,6 +184,7 @@ class CustomAllReduceFusion:
             residual=residual,
             norm_weight=gamma,
             eps=eps,
+            early_release=early_release,
         )
 
     def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:
