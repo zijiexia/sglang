@@ -539,6 +539,128 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert cache.check_prefetch_progress(handle) and not backend.prefetch.called
         allocator.free(held)
 
+    def _timed_out(self, late_load=True):
+        """A request whose gate wait ran out: (cache, backend, allocator,
+        request, the slots that keep the pool too full for its load)."""
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_GATE_WAIT_S=0.0,
+            SGLANG_LINKER_OWNED_LATE_LOAD=late_load,
+        )
+        held = allocator.alloc(KV - 10)
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        self._load_admission(cache, [req])
+        assert cache.linker.owned.counters["plain_gate_timeout"] == 1
+        return cache, backend, allocator, req, held
+
+    def test_request_that_timed_out_at_the_gate_loads_once_it_fits(self):
+        cache, backend, allocator, req, held = self._timed_out()
+        owned = cache.linker.owned
+        handle = req.cache_request_handle
+        # It computes if prefill admission takes it, and holds nothing.
+        assert handle in owned.late and owned.plain[handle] == -1
+        assert cache.check_prefetch_progress(handle)
+        assert owned.ledger_tokens() == 0 and owned.drain_reserve() == 0
+        # The pass that gave up on the gate already offered it once.
+        assert owned.counters["late_load_refusals"] == 1
+        refusals, lookups = owned.counters["gate_refusals"], backend.lookup.call_count
+        self._load_admission(cache, [req])
+        assert owned.counters["late_load_refusals"] == 2
+        assert owned.counters["gate_refusals"] == refusals
+        assert handle not in owned.waiting and not backend.prefetch.called
+        assert backend.lookup.call_count == lookups  # no store call while it waits
+        assert owned.state()["waiting_late"] == 1
+        # Room appears: the store is asked again, then the read is issued.
+        allocator.free(held)
+        ops = []
+        reduce = cache._all_reduce_attn_groups
+
+        def recording(value, op):
+            ops.append(op)
+            return reduce(value, op)
+
+        cache._all_reduce_attn_groups = recording
+        self._load_admission(cache, [req])
+        cache._all_reduce_attn_groups = reduce
+        assert backend.lookup.call_count == lookups + 1
+        # Every rank agrees on the store's answer and on the submission.
+        assert ops.count(torch.distributed.ReduceOp.MIN) >= 2
+        assert list(owned.loads) == [handle]
+        assert handle not in owned.plain and not owned.late
+        assert not cache.check_prefetch_progress(handle)
+        assert owned.counters["late_loads"] == 1
+        assert (
+            owned.counters["late_load_tokens"] == owned.counters["admitted_tokens"] > 0
+        )
+        assert owned.counters["reprobes"] == 1
+        # From here on it is a load like any other.
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        adder, _ = self._admission_pass(cache, allocator, [req])
+        assert [r.rid for r in adder.can_run_list] == ["a"]
+        assert req.storage_hit_length == owned.counters["late_load_tokens"]
+        assert owned.counters["loads_adopted"] == 1
+        assert owned.counters["late_load_computed"] == 0
+        cache.unlock(req.lock)
+        cache.linker.private_load_indices.pop(req.rid)
+        assert owned.ledger_tokens() == 0 and not owned.loads
+
+    def test_late_load_is_off_by_default(self):
+        assert envs.SGLANG_LINKER_OWNED_LATE_LOAD.get() is False
+        cache, backend, allocator, req, held = self._timed_out(late_load=False)
+        owned = cache.linker.owned
+        assert not owned.late
+        allocator.free(held)
+        self._load_admission(cache, [req])
+        assert not owned.loads and not backend.prefetch.called
+        assert owned.plain[req.cache_request_handle] == -1
+        assert "late_loads" not in owned.counters
+
+    def test_timed_out_request_prefill_admission_takes_first_computes(self):
+        cache, backend, allocator, req, held = self._timed_out()
+        owned = cache.linker.owned
+        allocator.free(held)
+        adder, _ = self._admission_pass(cache, allocator, [req])
+        assert [r.rid for r in adder.can_run_list] == ["a"]
+        assert not owned.late and not owned.loads and not backend.prefetch.called
+        assert owned.counters["late_load_computed"] == 1
+        assert req.storage_hit_length == 0
+        cache.unlock(req.lock)
+
+    def test_late_load_computes_when_the_store_dropped_the_span(self):
+        cache, backend, allocator, req, held = self._timed_out()
+        owned = cache.linker.owned
+        handle = req.cache_request_handle
+        backend.lookup.side_effect = lambda rid, transfers: []
+        allocator.free(held)
+        free = self._free(allocator)
+        self._load_admission(cache, [req])
+        assert not owned.loads and not backend.prefetch.called and not owned.late
+        assert owned.counters["late_load_store_lost"] == 1
+        assert owned.plain[handle] == -1 and cache.check_prefetch_progress(handle)
+        # Nothing was taken and the prefix lock is back.
+        assert self._free(allocator) == free
+        self._assert_balanced(cache, allocator)
+
+    def test_late_load_respects_the_load_cap_and_ends_with_its_request(self):
+        cache, backend, allocator, req, held = self._timed_out()
+        owned = cache.linker.owned
+        owned.max_loading = 1
+        other = self._request("b", start=400)
+        allocator.free(held)
+        self._enqueue(cache, other)
+        # Arrival order: the timed-out request is older and loads first.
+        self._load_admission(cache, [other, req])
+        assert [h.rid for h in owned.loads] == ["a"]
+        assert owned.waiting[other.cache_request_handle] == ("load_cap", None)
+
+        cache, backend, allocator, req, held = self._timed_out()
+        owned = cache.linker.owned
+        owned.release(req.cache_request_handle)
+        assert not owned.late and not owned.plain
+        allocator.free(held)
+
     def test_drain_stops_later_loads_until_the_refused_request_fits(self):
         cache, backend, allocator = self._fixture(
             SGLANG_LINKER_OWNED_DRAIN_AFTER_S=0.0, SGLANG_LINKER_OWNED_GATE_WAIT_S=1e9

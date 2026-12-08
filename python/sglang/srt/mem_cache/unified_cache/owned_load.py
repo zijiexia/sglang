@@ -166,6 +166,13 @@ class OwnedLoads:
         self.scan = max(1, envs.SGLANG_LINKER_OWNED_SCAN.get())
         self.max_lookups = max(1, envs.SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS.get())
         self.gate_wait_s = envs.SGLANG_LINKER_OWNED_GATE_WAIT_S.get()
+        # SGLANG_LINKER_OWNED_LATE_LOAD: requests that compute because the
+        # gate wait ran out, with the time the gate first refused them. They
+        # stay plain, so prefill admission takes them as before; load
+        # admission offers each the gate again on every pass, without holding
+        # anything for it, and one that fits loads instead of computing.
+        self.late_load = envs.SGLANG_LINKER_OWNED_LATE_LOAD.get()
+        self.late: dict[CacheRequestHandle, float] = {}
         # A load issued this long after its lookup asks the store again first,
         # so the leases its read relies on are fresh. Negative disables.
         self.reprobe_after_s = envs.SGLANG_LINKER_OWNED_REPROBE_AFTER_S.get()
@@ -200,6 +207,7 @@ class OwnedLoads:
             return
         # A re-queued attempt is evaluated afresh.
         self.plain.pop(request, None)
+        self.late.pop(request, None)
         self.waiting.pop(request, None)
         self.lookups.pop(request, None)
         if self.cache.disable:
@@ -226,6 +234,7 @@ class OwnedLoads:
             lookup[0].cancel()
         self.arrival.pop(request, None)
         self.plain.pop(request, None)
+        self.late.pop(request, None)
         self.waiting.pop(request, None)
         self.lookups.pop(request, None)
         if self.adopted.get(request.rid) == request:
@@ -253,6 +262,7 @@ class OwnedLoads:
             self.loads[request].released = True
             self._drop(request, "reset")
         self.plain.clear()
+        self.late.clear()
         self.waiting.clear()
         self.draining = None
         self.drain_need = 0
@@ -364,7 +374,10 @@ class OwnedLoads:
             for req in reqs
             if req.cache_request_handle in self.arrival
             and req.cache_request_handle not in self.loads
-            and req.cache_request_handle not in self.plain
+            and (
+                req.cache_request_handle not in self.plain
+                or req.cache_request_handle in self.late
+            )
         ]
         if not candidates:
             return
@@ -377,6 +390,12 @@ class OwnedLoads:
         closed = False
         for req in candidates:
             request = req.cache_request_handle
+            if request in self.late:
+                issued, lookups_left = self._admit_late(
+                    req, lookups_left, loading, running_need
+                )
+                loading += issued
+                continue
             if request in self.plain:
                 continue
             plan, lookups_left = self._plan(req, lookups_left)
@@ -432,6 +451,64 @@ class OwnedLoads:
                 tail = self._tail(req, end)
             if self._issue(req, start, hashes, tail, anchor_lock):
                 loading += 1
+
+    def _admit_late(
+        self, req: Req, lookups_left: int, loading: int, running_need: int
+    ) -> tuple[bool, int]:
+        """Offer the gate to a request that computes because its gate wait
+        ran out. It holds no place: a refusal is not counted, closes no scan
+        and reserves nothing, and the request stays plain, so prefill
+        admission may still take it for compute in this pass. When it fits,
+        the store is asked again (its lookup is as old as the wait, and the
+        read leases with it) and the load is issued; the request then waits
+        for its read like any other load. Returns (issued, lookups left)."""
+        request = req.cache_request_handle
+        plan, lookups_left = self._plan(req, lookups_left)
+        if plan is None:
+            if self.plain.get(request) != _PLAIN_FINAL:
+                # The device took over the prefix, or the store has no part
+                # of it any more: an ordinary plain request from here on.
+                self.late.pop(request, None)
+            return False, lookups_left
+        start, hashes = plan
+        end = start + len(hashes) * self.cache.page_size
+        need = end - start + self._tail(req, end)
+        if (
+            self.draining is not None
+            and self.arrival[request] > self.arrival[self.draining]
+        ) or (self.max_loading and loading >= self.max_loading):
+            return False, lookups_left
+        anchor_lock = self.cache.inc_lock_ref(req.last_node).to_dec_params()
+        room = self.wrapper._kv_room() - self.ledger_tokens() - running_need
+        if room < need:
+            self.cache.dec_lock_ref(req.last_node, anchor_lock)
+            self.counters["late_load_refusals"] += 1
+            return False, lookups_left
+        hashes = self._reprobe(req, start, hashes, force=True)
+        waited = time.perf_counter() - self.late.pop(request)
+        if not hashes:
+            # The store dropped the head of the span while the request waited.
+            self.cache.dec_lock_ref(req.last_node, anchor_lock)
+            self.counters["late_load_store_lost"] += 1
+            return False, lookups_left
+        end = start + len(hashes) * self.cache.page_size
+        if not self._issue(req, start, hashes, self._tail(req, end), anchor_lock):
+            return False, lookups_left
+        del self.plain[request]
+        self.counters["late_loads"] += 1
+        self.counters["late_load_tokens"] += end - start
+        self.counters["late_load_wait_ms"] += int(waited * 1000)
+        if self.lookup_log_sample > 0:
+            logger.info(
+                "Linker owned late load: rid=%s prompt=%d device=%d store=%d "
+                "gate_wait_s=%.1f",
+                request.rid,
+                self.prompt_len.get(request, -1),
+                start,
+                end - start,
+                waited,
+            )
+        return True, lookups_left
 
     def _mark(self, request: CacheRequestHandle, stage: str, add: float = 0.0) -> None:
         """Lookup log: the first time ``request`` reached ``stage``, or, with
@@ -618,22 +695,27 @@ class OwnedLoads:
             start, list(hashes), restorable, req.cache_request_handle, "sync"
         )
 
-    def _reprobe(self, req: Req, start: int, hashes: list[str]) -> list[str]:
+    def _reprobe(
+        self, req: Req, start: int, hashes: list[str], force: bool = False
+    ) -> list[str]:
         """The pages of ``hashes`` the store still has, asked again when the
         request's lookup is older than ``reprobe_after_s``. A store that may
         evict leased objects (the lease only orders them) can drop a span
         between the lookup and a read that waited for memory or a reader;
         asking again renews the leases right before the read. Whether a
-        lookup is old is a clock reading, so the ranks agree on it first."""
+        lookup is old is a clock reading, so the ranks agree on it first;
+        ``force`` asks whatever the clock says (every rank passes the same)."""
         request = req.cache_request_handle
-        memo = self.lookups.get(request)
-        asked_at = memo.at if memo is not None else 0.0
-        stale = torch.tensor(
-            [time.perf_counter() - asked_at > self.reprobe_after_s], dtype=torch.int
-        )
-        self.cache._all_reduce_attn_groups(stale, torch.distributed.ReduceOp.MAX)
-        if not stale.item():
-            return hashes
+        if not force:
+            memo = self.lookups.get(request)
+            asked_at = memo.at if memo is not None else 0.0
+            stale = torch.tensor(
+                [time.perf_counter() - asked_at > self.reprobe_after_s],
+                dtype=torch.int,
+            )
+            self.cache._all_reduce_attn_groups(stale, torch.distributed.ReduceOp.MAX)
+            if not stale.item():
+                return hashes
         wrapper = self.wrapper
         lookups = [
             c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
@@ -854,7 +936,10 @@ class OwnedLoads:
         self.cache._all_reduce_attn_groups(flags, torch.distributed.ReduceOp.MAX)
         for request, (timed_out, drain_due) in zip(gated, flags.tolist()):
             if timed_out:
+                since = self.waiting[request][1]
                 self._set_plain(request, _PLAIN_FINAL, "gate_timeout")
+                if self.late_load:
+                    self.late[request] = since
             elif drain_due and self.draining is None:
                 # `gated` is in arrival order: the earliest due request drains.
                 self.draining = request
@@ -1036,6 +1121,9 @@ class OwnedLoads:
         self.lookups.pop(request, None)
         self.waiting.pop(request, None)
         was_plain = self.plain.pop(request, None) is not None
+        if self.late.pop(request, None) is not None:
+            # Prefill admission took it first: it computes its store part.
+            self.counters["late_load_computed"] += 1
         if was_plain:
             self.counters["plain_admitted"] += 1
         line = self.timeline.pop(request, None)
@@ -1159,6 +1247,7 @@ class OwnedLoads:
             "waiting_cap": waiting["load_cap"] + waiting["scan_closed"],
             "waiting_drain": waiting["drain"],
             "plain": len(self.plain),
+            "waiting_late": len(self.late),
             "known": len(self.arrival),
             **dict(sorted(self.counters.items())),
             # Device-held prefixes renewed in the store, and how much of them
