@@ -1808,6 +1808,12 @@ class UnifiedRadixCache(BasePrefixCache):
         assert (
             new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
         ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        if self.linker is not None:
+            self.linker.note_rebind(
+                req,
+                kv_indices_orig[req.kv.cache_protected_len : len(new_indices)],
+                new_indices[req.kv.cache_protected_len :],
+            )
         self.req_to_token_pool.write(
             (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
             new_indices[req.kv.cache_protected_len :],

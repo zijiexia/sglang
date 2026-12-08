@@ -348,6 +348,8 @@ class _PendingOffload(NamedTuple):
     # A repair of device-held pages the store had lost: the tree already
     # counts them as stored, so its offload state is not touched.
     heal: bool = False
+    # Owner of the draft tail pool pins this write holds until it is acknowledged.
+    draft_pin: Optional[object] = None
 
 
 class UnifiedCacheLinkerWrapper:
@@ -1068,19 +1070,29 @@ class UnifiedCacheLinkerWrapper:
             keys=list(hashes[present:device_pages]),
         )
         self.set_draft_tail([transfer], req, present * page)
+        if self.draft_tail is not None and self.draft_tail.pages is not None:
+            self._skip_offload_draft_holes(transfer)
+        draft_pin = self._pin_offload_draft(transfer)
         # The pages stay on the device until the write has been acknowledged.
         lock_params = cache.inc_lock_ref(req.last_node).to_dec_params()
         try:
             queued = self.cache_linker.offload([transfer])
         except BaseException:
             cache.dec_lock_ref(req.last_node, lock_params)
+            self._unpin_offload_draft(draft_pin)
             raise
         if not queued:
             cache.dec_lock_ref(req.last_node, lock_params)
+            self._unpin_offload_draft(draft_pin)
             return
         self.pending_offloads.append(
             _PendingOffload(
-                req.last_node, lock_params, [], time.perf_counter(), heal=True
+                req.last_node,
+                lock_params,
+                [],
+                time.perf_counter(),
+                heal=True,
+                draft_pin=draft_pin,
             )
         )
         self.renew_stats["heal_writes"] += 1
@@ -1124,7 +1136,7 @@ class UnifiedCacheLinkerWrapper:
         if tail is None:
             return
         self.insert_req = req
-        if not tail.missing:
+        if tail.pages is not None or not tail.missing:
             return
         # The pages this request computed carry their draft KV; the ones it
         # took from the tree or loaded keep what they had.
@@ -1139,11 +1151,79 @@ class UnifiedCacheLinkerWrapper:
     def end_insert(self) -> None:
         self.insert_req = None
 
+    def note_rebind(
+        self, req: Req, old_slots: torch.Tensor, new_slots: torch.Tensor
+    ) -> None:
+        """An insert moved ``req``'s record from ``old_slots`` to the tree's
+        ``new_slots`` (the same tokens, published by another request first).
+        With the prefill draft tail pool the draft pages follow."""
+        tail = self.draft_tail
+        if tail is None or tail.pages is None or not len(new_slots):
+            return
+        page = self.cache.page_size
+        old_pages = (old_slots[::page] // page).cpu().tolist()
+        new_pages = (new_slots[::page] // page).cpu().tolist()
+        for old_page, new_page in zip(old_pages, new_pages):
+            if old_page != new_page:
+                tail.pages.rebind(req.cache_request_handle, old_page, new_page)
+
+    def _skip_offload_draft_holes(self, kv: PoolTransfer) -> None:
+        """Never write draft KV from rows that hold none: the draft part of a
+        store write starts after the last page without draft rows."""
+        tail = self.draft_tail
+        first = kv.tail_from or 0
+        if tail is None or not tail.has_missing() or first >= len(kv.keys):
+            return
+        page = self.cache.page_size
+        kv_pages = self._kv_pages(kv.device_indices[first * page :])
+        holes = [i for i, kv_page in enumerate(kv_pages) if tail.is_missing(kv_page)]
+        if holes:
+            tail.stats["offload_pages_without_draft"] += len(holes)
+            kv.tail_from = first + holes[-1] + 1
+
+    def _pin_offload_draft(self, kv: Optional[PoolTransfer]) -> Optional[object]:
+        """Hold the draft pages a store write reads until it is acknowledged;
+        the request that pinned them may leave first."""
+        tail = self.draft_tail
+        if tail is None or tail.pages is None or kv is None or not kv.keys:
+            return None
+        first = kv.tail_from or 0
+        if first >= len(kv.keys):
+            return None
+        owner = object()
+        page = self.cache.page_size
+        tail.pages.pin(
+            owner, self._kv_pages(kv.device_indices[first * page :]), forced=True
+        )
+        return owner
+
+    def _unpin_offload_draft(self, owner: Optional[object]) -> None:
+        if owner is not None:
+            self.draft_tail.pages.release(owner)
+
+    def draft_tail_gate(self, req: Req, device_len: int) -> list[int] | None:
+        """Prefill draft tail pool, at admission: the KV pages of ``req``'s
+        last window that its device prefix ``[0, device_len)`` holds, for the
+        request to pin; None when one of them has no draft KV. The request's
+        device prefix is then capped there and it is admitted in a later pass."""
+        tail = self.draft_tail
+        page = self.cache.page_size
+        first = tail.first_page(len(req.full_untruncated_fill_ids))
+        if first * page >= device_len:
+            return []
+        slots = self.cache.path_device_indices(req.last_node)
+        kv_pages = self._kv_pages(slots[first * page : device_len // page * page])
+        missing = tail.first_missing(kv_pages)
+        if missing is None:
+            return kv_pages
+        req.draft_tail_prefix_cap = (first + missing) * page
+        return None
+
     def draft_tail_device_cap(self, req: Req, device_len: int) -> Optional[int]:
         """Where ``req``'s device prefix has to stop because a page of its
         draft window was read without draft KV; None when it is whole."""
         tail = self.draft_tail
-        if tail is None or not tail.missing:
+        if tail is None or not tail.has_missing():
             return None
         page = self.cache.page_size
         first = tail.first_page(len(req.full_untruncated_fill_ids))
@@ -1375,22 +1455,20 @@ class UnifiedCacheLinkerWrapper:
             return
         page = self.cache.page_size
         info = self.cache.tree_core.collect_path_info([node_id])[0][-1]
-        first = self.set_draft_tail(
+        self.set_draft_tail(
             transfers, self.insert_req, info.path_end - len(kv.keys) * page
         )
-        if tail.missing and first < len(kv.keys):
-            kv_pages = self._kv_pages(kv.device_indices[first * page :])
-            holes = [i for i, kv_page in enumerate(kv_pages) if kv_page in tail.missing]
-            if holes:
-                tail.stats["offload_pages_without_draft"] += len(holes)
-                first += holes[-1] + 1
-                kv.tail_from = first
+        self._skip_offload_draft_holes(kv)
+        first = kv.tail_from
         tail.stats["offload_pages"] += len(kv.keys)
         tail.stats["offload_draft_pages"] += len(kv.keys) - first
 
     def _offload_node(self, node_id: NodeId, transfers: list[PoolTransfer]) -> None:
         cache = self.cache
         self._set_offload_draft_tail(node_id, transfers)
+        draft_pin = self._pin_offload_draft(
+            next((t for t in transfers if t.name == PoolName.KV), None)
+        )
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
         try:
             queued = self.cache_linker.offload(
@@ -1398,14 +1476,22 @@ class UnifiedCacheLinkerWrapper:
             )
         except BaseException:
             cache.dec_lock_ref(node_id, lock_params)
+            self._unpin_offload_draft(draft_pin)
             raise
         if not queued:
             cache.dec_lock_ref(node_id, lock_params)
+            self._unpin_offload_draft(draft_pin)
             return
 
         cache.tree_core.mark_external_linker_offload_pending(node_id)
         self.pending_offloads.append(
-            _PendingOffload(node_id, lock_params, [node_id], time.perf_counter())
+            _PendingOffload(
+                node_id,
+                lock_params,
+                [node_id],
+                time.perf_counter(),
+                draft_pin=draft_pin,
+            )
         )
         if self.metrics is not None:
             kv = next((t for t in transfers if t.name == PoolName.KV), None)
@@ -1452,6 +1538,7 @@ class UnifiedCacheLinkerWrapper:
                     pending.publish_node_ids, pending.lock_node_id, success
                 )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
+            self._unpin_offload_draft(pending.draft_pin)
             if self.metrics is not None:
                 self.metrics.observe_linker_offload_duration(now - pending.queued_at)
                 if not success:
@@ -1540,6 +1627,7 @@ class UnifiedCacheLinkerWrapper:
                     pending.publish_node_ids, pending.lock_node_id, False
                 )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
+            self._unpin_offload_draft(pending.draft_pin)
         self.pending_offloads.clear()
         if self.metrics is not None:
             self.metrics.set_linker_offloads_in_flight(0)
@@ -1556,6 +1644,8 @@ class UnifiedCacheLinkerWrapper:
         self._cancel_prefetch(request, reason="released")
         if self.owned is not None:
             self.owned.release(request)
+        if self.draft_tail is not None and self.draft_tail.pages is not None:
+            self.draft_tail.pages.release(request)
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):

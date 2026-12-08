@@ -863,6 +863,19 @@ class KVCacheConfigurator:
                             draft_virtual_id_space
                         )
                 sizes = msgspec.structs.replace(sizes, **size_overrides)
+            elif self._prefill_draft_tail_pool():
+                from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
+                    prefill_draft_tail_pool_rows,
+                )
+
+                sizes = msgspec.structs.replace(
+                    sizes,
+                    max_total_num_tokens=prefill_draft_tail_pool_rows(
+                        self.model_config.hf_config,
+                        request_rows=req_to_token_pool.req_to_token.shape[0],
+                        page_size=max(int(self.pool_page_size or 1), 1),
+                    ),
+                )
             elif get_spec().speculative_dflash_draft_kv_ring:
                 from sglang.srt.speculative.dflash_draft_ring import (
                     draft_kv_ring_pool_rows_from_config,
@@ -2988,6 +3001,45 @@ class KVCacheConfigurator:
 
         return hbm_segment_bytes()
 
+    def _prefill_draft_tail_pool(self) -> bool:
+        """SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL on a PD prefill server."""
+        from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
+            prefill_draft_tail_pool_enabled,
+        )
+
+        return (
+            self.spec_algorithm.is_dflash_family()
+            and prefill_draft_tail_pool_enabled(get_disagg().disaggregation_mode)
+        )
+
+    def _prefill_draft_tail_pool_bytes(self) -> int:
+        if self.is_draft_worker or not self._prefill_draft_tail_pool():
+            return 0
+        from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
+            prefill_draft_tail_pool_rows,
+        )
+
+        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+        page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
+        rows = prefill_draft_tail_pool_rows(
+            self.spec_aux_config.draft_model_config.hf_config,
+            # Request rows, PD pre-alloc rows and the padding row.
+            request_rows=(
+                self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
+            ),
+            page_size=page_size,
+        )
+        # The pool adds one padding page.
+        pool_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
+        logger.info(
+            "DSpark prefill draft KV tail pool: %d rows, %.2f GB charged to the "
+            "KV budget in place of %d B per token.",
+            rows,
+            pool_bytes / (1 << 30),
+            int(self.dflash_draft_cell_size_per_token),
+        )
+        return pool_bytes
+
     def _dflash_draft_kv_ring_bytes(self) -> int:
         if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
             return 0
@@ -3361,6 +3413,7 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= self._prefill_draft_tail_pool_bytes() / (1 << 30)
         rest_memory -= self._hbm_segment_bytes() / (1 << 30)
 
         # Loaded weights (target + draft) can exceed the static budget

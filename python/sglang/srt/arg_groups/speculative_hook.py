@@ -1148,10 +1148,44 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     )
 
 
+def _check_prefill_draft_tail_pool(cfg) -> None:
+    """SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL: the prefill draft pool holds
+    last-window pages only, which the cache has to know about: it needs the
+    Mooncake linker in owned mode with draft_tail_tokens."""
+    from sglang.srt.mem_cache.unified_cache.linker_config import (
+        parse_linker_load_options,
+    )
+
+    load_mode = draft_tail_tokens = None
+    if cfg.enable_unified_cache_external_linker:
+        load_mode, _, _, backend_config = parse_linker_load_options(
+            cfg.unified_cache_external_linker_config
+        )
+        draft_tail_tokens = backend_config.get("draft_tail_tokens")
+    if (
+        cfg.unified_cache_external_linker_backend != "mooncake"
+        or load_mode != "owned"
+        or not draft_tail_tokens
+    ):
+        raise ValueError(
+            "SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL=1 needs the Mooncake "
+            "external linker with load_mode 'owned' and draft_tail_tokens set to "
+            "the draft's sliding window."
+        )
+    logger.info("DSpark prefill draft KV tail pool: on.")
+
+
 def _resolve_dspark_draft_kv_tail_ring(server_args: ServerArgs) -> None:
     """SGLANG_DSPARK_DRAFT_KV_TAIL_RING: the decode server's draft KV becomes a
-    per-request ring; the prefill server keeps its per-token draft pool."""
+    per-request ring; the prefill server keeps its per-token draft pool, or
+    with SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL a pool of last-window pages."""
+    tail_pool = envs.SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL.get()
     if not envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+        if tail_pool and server_args.disaggregation_mode == "prefill":
+            raise ValueError(
+                "SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL=1 needs "
+                "SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1 on both roles."
+            )
         return
     from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
         draft_kv_tail_ring_unsupported_reason,
@@ -1179,6 +1213,8 @@ def _resolve_dspark_draft_kv_tail_ring(server_args: ServerArgs) -> None:
         raise ValueError(f"SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1, but {reason}.")
     if cfg.disaggregation_mode != "decode":
         logger.info("DSpark draft KV tail ring: prefill sends the last draft window.")
+        if tail_pool:
+            _check_prefill_draft_tail_pool(cfg)
         return
     logger.info("DSpark draft KV tail ring: on.")
     declare_resolution(

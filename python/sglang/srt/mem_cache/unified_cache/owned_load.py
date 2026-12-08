@@ -128,6 +128,11 @@ class OwnedLoads:
         self.renewed: set[CacheRequestHandle] = set()
         # Draft tail: the device prefix length each request was last checked at.
         self.tail_checked: dict[CacheRequestHandle, int] = {}
+        # Prefill draft tail pool: the pages of its last window a request's
+        # device prefix holds, from the admission gate until the commit pins
+        # them; and when a load was first refused for lack of draft pages.
+        self.tail_gate_pages: dict[CacheRequestHandle, list[int]] = {}
+        self.draft_page_waits: dict[CacheRequestHandle, float] = {}
         # SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE: log every lookup and every
         # request that computes; prompt length per request for those lines.
         self.lookup_log_sample = envs.SGLANG_LINKER_OWNED_LOOKUP_LOG_SAMPLE.get()
@@ -213,6 +218,8 @@ class OwnedLoads:
         self.relooked.pop(request, None)
         self.following.pop(request, None)
         self.tail_checked.pop(request, None)
+        self.tail_gate_pages.pop(request, None)
+        self.draft_page_waits.pop(request, None)
         self.prompt_len.pop(request, None)
         lookup = self.pending_lookups.pop(request, None)
         if lookup is not None:
@@ -258,6 +265,8 @@ class OwnedLoads:
         self.relooked.clear()
         self.following.clear()
         self.tail_checked.clear()
+        self.tail_gate_pages.clear()
+        self.draft_page_waits.clear()
         self.prompt_len.clear()
         self.lookups.clear()
         self.arrival.clear()
@@ -760,6 +769,8 @@ class OwnedLoads:
             None,
             time.perf_counter(),
         )
+        # Prefill draft tail pool: no draft pages for the load's last window.
+        draft_pages_short = False
         try:
             for component in wrapper._components:
                 transfer = component.build_external_linker_transfer(
@@ -773,12 +784,17 @@ class OwnedLoads:
                 first = wrapper.set_draft_tail(transfers, req, start)
                 if wrapper.draft_tail is not None:
                     kv = next(t for t in transfers if t.name == PoolName.KV)
-                    wrapper.draft_tail.mark_loaded(
-                        wrapper._kv_pages(kv.device_indices), first
+                    draft_pages_short = not wrapper.draft_tail.mark_loaded(
+                        wrapper._kv_pages(kv.device_indices),
+                        first,
+                        # The read writes these pages until it is dropped or
+                        # adopted, also when its request leaves first.
+                        owner=("load", request),
                     )
-                load.future = wrapper.cache_linker.prefetch(
-                    [t for _, t in load.component_transfers]
-                )
+                if not draft_pages_short:
+                    load.future = wrapper.cache_linker.prefetch(
+                        [t for _, t in load.component_transfers]
+                    )
         except Exception:
             logger.warning("External linker owned submission failed", exc_info=True)
         accepted = torch.tensor([load.future is not None], dtype=torch.int)
@@ -790,10 +806,20 @@ class OwnedLoads:
                 load.discard = True
                 load.stop_reason = "submit_refused"
                 load.future.cancel()
+            elif draft_pages_short and (
+                time.perf_counter()
+                - self.draft_page_waits.setdefault(request, time.perf_counter())
+                <= max(self.gate_wait_s, 0)
+            ):
+                # Loads and store writes in flight hold the tail pool's pages:
+                # the read is issued again in a later pass.
+                self._drop(request, "draft_pages_short")
+                self._set_waiting(request, "draft_pages")
             else:
                 self._drop(request, "submit_refused")
                 self.plain[request] = _PLAIN_FINAL
             return False
+        self.draft_page_waits.pop(request, None)
         self._end_drain(request)
         self.waiting.pop(request, None)
         self.counters["loads_admitted"] += 1
@@ -867,6 +893,10 @@ class OwnedLoads:
         no writer can touch the slots any more."""
         load = self.loads.pop(request)
         assert load.future is None or load.future.done()
+        tail = self.wrapper.draft_tail
+        if tail is not None and tail.pages is not None:
+            # No reader writes the load's draft pages any more.
+            tail.pages.release(("load", request))
         try:
             self.wrapper._update_load(
                 ExternalLinkerLoadPhase.ABORT, None, load.component_transfers, load.end
@@ -913,6 +943,27 @@ class OwnedLoads:
         self.counters["plain_prefix_shrunk"] += 1
         self.counters["plain_prefix_shrunk_tokens"] += start - req.prefix_len
         return False
+
+    def draft_tail_gate(self, req: Req) -> bool:
+        """Prefill draft tail pool, before ``req``'s load is adopted: False
+        when a page of its last window in its device prefix has no draft KV
+        (the pool gave the page to another request since the prefix was
+        published). Its prefix is then capped there and it is not admitted in
+        this pass; the next one computes from the cap."""
+        tail = self.wrapper.draft_tail
+        if tail is None or tail.pages is None:
+            return True
+        request = req.cache_request_handle
+        if is_virtual_node(req.last_node):
+            self.tail_gate_pages[request] = []
+            return True
+        kv_pages = self.wrapper.draft_tail_gate(req, req.prefix_len)
+        if kv_pages is None:
+            self.tail_gate_pages.pop(request, None)
+            self.counters["draft_tail_gate_caps"] += 1
+            return False
+        self.tail_gate_pages[request] = kv_pages
+        return True
 
     def adopt(self, req: Req) -> Optional[int]:
         """Hand a landed load to ``req``, whose match just ran: its prefix
@@ -1005,6 +1056,15 @@ class OwnedLoads:
         self.arrival.pop(request, None)
         self.lookups.pop(request, None)
         self.waiting.pop(request, None)
+        gate_pages = self.tail_gate_pages.pop(request, None)
+        if gate_pages is not None:
+            # The request holds a row now: its window's pages stay until it
+            # leaves. Nothing took a draft page since the gate looked.
+            pages = self.wrapper.draft_tail.pages
+            loaded = pages.held(("load", request))
+            if not pages.pin(request, [*gate_pages, *loaded], admitted=True):
+                self.counters["draft_tail_gate_pin_failed"] += 1
+            pages.release(("load", request))
         if self.plain.pop(request, None) is not None:
             self.counters["plain_admitted"] += 1
         if self.adopted.pop(req.rid, None) is None:
@@ -1111,8 +1171,13 @@ class OwnedLoads:
         if tail is None:
             return {}
         return {
-            "draft_tail_pages_without_draft": len(tail.missing),
+            "draft_tail_pages_without_draft": tail.num_missing(),
             **{f"draft_tail_{k}": v for k, v in sorted(tail.stats.items())},
+            **(
+                {f"draft_pool_{k}": v for k, v in tail.pages.state().items()}
+                if tail.pages is not None
+                else {}
+            ),
         }
 
     def _maybe_log(self) -> None:

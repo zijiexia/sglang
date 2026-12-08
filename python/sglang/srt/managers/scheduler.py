@@ -5096,6 +5096,16 @@ class Scheduler(
                         if bounded_active:
                             self.policy.mark_admission_skipped(req)
                         continue
+                    if not owned.draft_tail_gate(req):
+                        # Prefill draft tail pool: a page of its last window in
+                        # the device prefix has no draft KV any more. The prefix
+                        # is capped; a later pass admits it from there.
+                        pass_fill.skipped("other_skip")
+                        if defer_cow_slot:
+                            self._drop_unadmitted_match(req)
+                        if bounded_active:
+                            self.policy.mark_admission_skipped(req)
+                        continue
                     # A landed load becomes the request's prefix; its tail leaves
                     # the reservation it is about to be priced against.
                     owned_tail = owned.adopt(req)

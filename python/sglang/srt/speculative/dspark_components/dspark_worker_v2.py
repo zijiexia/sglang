@@ -674,9 +674,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
         context_cap = envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT.get()
         if not get_spec().speculative_dflash_draft_kv_ring:
-            # Prefill: the per-token draft pool stays; only the send changes.
+            # Prefill: the send changes, and with the tail pool the draft pool
+            # holds only the pages of a last window.
+            tail_pages = self._init_prefill_draft_tail_pages(pool, window_left + 1)
             self.draft_kv_tail_sender = DSparkDraftTailSender(
-                pool=pool, window_left=window_left, context_cap=context_cap
+                pool=pool,
+                window_left=window_left,
+                context_cap=context_cap,
+                tail_pages=tail_pages,
             )
             return
         req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
@@ -702,6 +707,53 @@ class DSparkWorkerV2(BaseSpecWorker):
                 req_to_token_rows,
                 pool.size,
             )
+
+    def _init_prefill_draft_tail_pages(self, pool, window: int):
+        from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
+            PrefillDraftTailPages,
+            prefill_draft_tail_pool_enabled,
+        )
+
+        if not prefill_draft_tail_pool_enabled(get_disagg().disaggregation_mode):
+            return None
+        if envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT.get():
+            raise ValueError(
+                "SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL keeps the whole draft "
+                "window; unset SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT."
+            )
+        page = pool.page_size
+        request_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+        target_tokens = self.model_runner.token_to_kv_pool_allocator.size
+        tail_pages = PrefillDraftTailPages(
+            draft_pages=pool.size // page,
+            # The target pool's pages, its padding page and a spare.
+            target_pages=target_tokens // page + 2,
+            page_size=page,
+            window=window,
+            request_rows=request_rows,
+            device=self.device,
+        )
+        pool.draft_tail_pages = tail_pages
+        self._kv_injector.draft_tail_pages = tail_pages
+        if get_parallel().tp_rank == 0:
+            cell = sum(
+                (k[0].nbytes + v[0].nbytes)
+                for k, v in zip(pool.k_buffer, pool.v_buffer)
+            )
+            logger.info(
+                "DSpark prefill draft KV tail pool: %d pages (%d rows, %.2f GB) "
+                "for a target pool of %d tokens (%.2f GB per-token); %d pages "
+                "per request, %d request rows, %d pages for loads.",
+                tail_pages.capacity,
+                pool.size,
+                pool.size * cell / (1 << 30),
+                target_tokens,
+                target_tokens * cell / (1 << 30),
+                tail_pages.pages_per_req,
+                request_rows,
+                tail_pages.pending_budget,
+            )
+        return tail_pages
 
     def _build_hicache_draft_plan(self):
         # A ring does not follow the target's KV pages: no cache tier keeps it.

@@ -46,6 +46,9 @@ from sglang.srt.mem_cache.unified_cache.draft_store_tail import DraftStoreTail
 from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
+    PrefillDraftTailPages,
+)
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.kits.unified_radix_cache import fixtures as shared_cache_suite
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
@@ -183,6 +186,8 @@ class TestLinkerOwnedLoad(CustomTestCase):
                 continue
             req.init_next_round_input(cache)
             if not owned.plain_prefix_kept(req):
+                continue
+            if not owned.draft_tail_gate(req):
                 continue
             tail = owned.adopt(req)
             if tail is not None:
@@ -1246,6 +1251,198 @@ class TestLinkerOwnedLoad(CustomTestCase):
         )
         cache.linker.begin_insert(req, values[: 2 * PAGE])
         assert tail.missing == {5}
+
+    # ---- prefill draft tail pool: the draft pool holds last-window pages only ----
+
+    def _pool_fixture(self, draft_pages=8, request_rows=2, **env):
+        cache, backend, allocator = self._fixture(**env)
+        pages = PrefillDraftTailPages(
+            draft_pages=draft_pages,
+            target_pages=128,
+            page_size=PAGE,
+            window=PAGE,  # a request holds at most 2 pages
+            request_rows=request_rows,
+        )
+        backend.draft_tail = DraftStoreTail(PAGE, PAGE, pages=pages)
+        return cache, backend, allocator, pages
+
+    def test_pool_load_maps_and_holds_its_tail_until_the_request_leaves(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        req = self._request("a")  # 7 tokens: pages 0-2 in the store, tail = page 2
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        ((transfers,), _) = backend.prefetch.call_args
+        kv_pages = (transfers[0].device_indices[::PAGE] // PAGE).tolist()
+        request = req.cache_request_handle
+        assert [pages.mapped(p) for p in kv_pages] == [False, False, True]
+        assert pages.held(("load", request)) == kv_pages[2:]
+        state = cache.linker.owned.state()
+        assert state["draft_pool_pinned"] == 1 and state["draft_pool_pending_pins"] == 1
+        # The read lands and the request is admitted: the request holds the page.
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        adder, results = self._admission_pass(cache, allocator, [req])
+        assert adder.can_run_list == [req]
+        assert pages.held(request) == kv_pages[2:]
+        assert pages.held(("load", request)) == []
+        assert pages.state()["pending_pins"] == 0
+        cache.linker.release_request(request)
+        assert pages.state()["pinned"] == 0 and pages.mapped(kv_pages[2])
+
+    def test_pool_dropped_load_lets_its_pages_go(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        request = req.cache_request_handle
+        assert pages.state()["pinned"] == 1
+        # The request leaves while the read is in flight: the read keeps the
+        # page it writes until it has stopped.
+        cache.linker.release_request(request)
+        assert pages.state()["pinned"] == 1
+        cache.check_hicache_events()
+        assert not cache.linker.owned.loads
+        assert pages.state()["pinned"] == 0
+
+    def test_pool_load_waits_when_no_draft_page_is_left_for_it(self):
+        cache, backend, allocator, pages = self._pool_fixture(
+            draft_pages=6, request_rows=2, SGLANG_LINKER_OWNED_GATE_WAIT_S=60
+        )
+        assert pages.pending_budget == 2
+        pages.place(("load", "other"), [60, 61], 0, admitted=False)
+        req = self._request("a")
+        self._enqueue(cache, req)
+        free = self._free(allocator)
+        self._load_admission(cache, [req])
+        owned = cache.linker.owned
+        request = req.cache_request_handle
+        backend.prefetch.assert_not_called()
+        assert request not in owned.loads and request not in owned.plain
+        assert owned.waiting[request][0] == "draft_pages"
+        assert owned.counters["dropped_draft_pages_short"] == 1
+        assert self._free(allocator) == free  # the load's slots went back
+        # The other load is adopted or dropped: the read is issued.
+        pages.release(("load", "other"))
+        self._load_admission(cache, [req])
+        assert request in owned.loads
+        assert request not in owned.draft_page_waits
+
+    def test_pool_device_prefix_is_capped_at_a_page_without_draft(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        hit = self._request("h", 5, start=400)  # window = page 1
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        self._enqueue(cache, hit)
+        self._load_admission(cache, [hit])
+        owned = cache.linker.owned
+        # The pages were published without draft KV (computed below a window).
+        assert hit.draft_tail_prefix_cap == PAGE
+        assert owned.plain[hit.cache_request_handle] == PAGE
+        assert owned.counters["draft_tail_device_caps"] == 1
+
+    def test_pool_gate_holds_the_window_of_a_device_hit(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        hit = self._request("h", 5, start=400)  # window = page 1
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        node = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(hit.origin_input_ids[:4]))
+        ).last_device_node
+        kv_pages = (cache.path_device_indices(node)[::PAGE] // PAGE).tolist()
+        # An earlier request left its last window there.
+        pages.place("earlier", kv_pages[1:], 0, admitted=True)
+        pages.release("earlier")
+        self._enqueue(cache, hit)
+        self._load_admission(cache, [hit])
+        owned = cache.linker.owned
+        request = hit.cache_request_handle
+        assert getattr(hit, "draft_tail_prefix_cap", None) is None
+        assert owned.plain[request] == 2 * PAGE
+        hit.init_next_round_input(cache)
+        assert owned.draft_tail_gate(hit)
+        assert owned.tail_gate_pages[request] == kv_pages[1:]
+        owned.commit(hit)
+        assert pages.held(request) == kv_pages[1:] and pages.is_admitted(request)
+        cache.linker.release_request(request)
+        assert pages.state()["pinned"] == 0
+
+    def test_pool_gate_caps_a_request_whose_window_was_given_away(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        hit = self._request("h", 5, start=400)
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        node = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(hit.origin_input_ids[:4]))
+        ).last_device_node
+        kv_pages = (cache.path_device_indices(node)[::PAGE] // PAGE).tolist()
+        pages.place("earlier", kv_pages[1:], 0, admitted=True)
+        pages.release("earlier")
+        self._enqueue(cache, hit)
+        self._load_admission(cache, [hit])  # the early check passes
+        owned = cache.linker.owned
+        request = hit.cache_request_handle
+        # While it queued the pool gave the page to other requests.
+        pages.place("x", list(range(40, 48)), 0, admitted=True)
+        assert not pages.mapped(kv_pages[1])
+        hit.init_next_round_input(cache)
+        assert not owned.draft_tail_gate(hit)
+        assert hit.draft_tail_prefix_cap == PAGE
+        assert owned.counters["draft_tail_gate_caps"] == 1
+        assert request not in owned.tail_gate_pages
+        # The next pass matches up to the cap, load admission takes the
+        # request back, and the gate lets it through from there.
+        hit.init_next_round_input(cache)
+        assert hit.prefix_len == PAGE
+        assert not owned.plain_prefix_kept(hit)
+        self._load_admission(cache, [hit])
+        assert owned.plain[request] == PAGE
+        hit.init_next_round_input(cache)
+        assert owned.draft_tail_gate(hit)
+        assert owned.tail_gate_pages[request] == []
+
+    def test_pool_store_write_holds_its_draft_pages_until_acknowledged(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        backend.offload = MagicMock(return_value=True)
+        req = self._request("a")  # 7 tokens: tail = page 2
+        req.full_untruncated_fill_ids = req.origin_input_ids
+        cache.linker.insert_req = req
+        key = RadixKey(req.origin_input_ids[:6])
+        full = getattr(allocator, "full_attn_allocator", allocator)
+        value = full.alloc(6)
+        kv_pages = (value[::PAGE] // PAGE).tolist()
+        # The prefill forward placed the request's pages.
+        pages.place(req.cache_request_handle, kv_pages, 2, admitted=True)
+        cache.insert(InsertParams(key=key, value=value))
+        (transfers,), _ = backend.offload.call_args
+        kv = next(t for t in transfers if t.name == PoolName.KV)
+        assert kv.tail_from == 2
+        pending = cache.linker.pending_offloads[-1]
+        assert pages.held(pending.draft_pin) == kv_pages[2:]
+        # The request leaves before the store has the page.
+        cache.linker.release_request(req.cache_request_handle)
+        assert pages.state()["pinned"] == 1
+        backend.num_completed_offloads = MagicMock(return_value=1)
+        backend.pop_completed_offload = MagicMock(return_value=True)
+        cache.check_hicache_events()
+        assert pages.state()["pinned"] == 0
+
+    def test_pool_store_write_skips_pages_without_draft(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        backend.offload = MagicMock(return_value=True)
+        # No inserting request known, and nothing placed: no page has draft KV.
+        other = self._request("b", start=300)
+        self._publish_prefix(cache, backend, allocator, other, 6)
+        (transfers,), _ = backend.offload.call_args
+        kv = next(t for t in transfers if t.name == PoolName.KV)
+        assert kv.tail_from == len(kv.keys) == 3
+        assert cache.linker.pending_offloads[-1].draft_pin is None
+
+    def test_pool_rebind_moves_draft_pages_to_the_tree_s_slots(self):
+        cache, backend, allocator, pages = self._pool_fixture()
+        pages.place("a", [10, 11], 0, admitted=True)
+        req = SimpleNamespace(cache_request_handle="a")
+        old = torch.arange(10 * PAGE, 12 * PAGE)
+        new = torch.cat([torch.arange(20 * PAGE, 21 * PAGE), old[PAGE:]])
+        cache.linker.note_rebind(req, old, new)
+        assert not pages.mapped(10) and pages.mapped(20)
+        assert pages.held("a") == [11, 20]
 
     def test_renewal_writes_back_device_pages_the_store_lost(self):
         cache, backend, allocator = self._fixture()

@@ -149,6 +149,7 @@ def _charges_dflash_draft_kv_per_token(kvc: KVCacheConfigurator) -> bool:
         # DFLASH and DSPARK only build the draft on the final PP stage.
         and (kvc.pp_size == 1 or kvc.pp_group.is_last_rank)
         and not get_spec().speculative_dflash_draft_kv_ring
+        and not kvc._prefill_draft_tail_pool()
     )
 
 

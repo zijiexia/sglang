@@ -43,9 +43,15 @@ def is_post_capture_kv_active(
         # A dflash-family draft pool is indexed by the target's token ids, so it
         # follows the target pool's post-capture backing. A draft KV ring is a
         # fixed pool indexed by request slot instead.
+        from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
+            prefill_draft_tail_pool_enabled,
+        )
+
         return (
             spec_algorithm.is_dflash_family()
             and not get_spec().speculative_dflash_draft_kv_ring
+            # Nor is the prefill draft tail pool: a fixed pool with a page table.
+            and not prefill_draft_tail_pool_enabled(server_args.disaggregation_mode)
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
     return post_capture_kv_sizing_planned(server_args) and current_platform.is_cuda()

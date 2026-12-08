@@ -1,5 +1,6 @@
 from typing import NamedTuple, Optional
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
@@ -34,6 +35,9 @@ class TargetHiddenKvInjector:
     # Set by the worker when the draft KV is a per-request ring
     # (SGLANG_DSPARK_DRAFT_KV_TAIL_RING).
     draft_kv_ring = None
+    # Set by the worker on a PD prefill server whose draft pool holds only the
+    # pages of a last window (SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL).
+    draft_tail_pages = None
 
     def __init__(
         self,
@@ -139,6 +143,8 @@ class TargetHiddenKvInjector:
         # The draft KV goes to the slots the target prefill writes.
         iteration_ids = self.model_runner.runner_ids.own_plan(batch)
         cache_loc = self.ids_for(iteration_ids)
+        if self.draft_tail_pages is not None:
+            cache_loc = self._place_tail_pages(batch, cache_loc)
         pool = self.draft_model_runner.token_to_kv_pool
         swa_loc = None
         if hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
@@ -156,6 +162,50 @@ class TargetHiddenKvInjector:
                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
             )
         return PrefillPlacement(cache_loc, positions, state_slot, final_pos, swa_loc)
+
+    def _place_tail_pages(
+        self, batch: ScheduleBatch, cache_loc: torch.Tensor
+    ) -> torch.Tensor:
+        """Give the pages this prefill computes inside their request's last
+        window a draft page, and return the draft pool rows of ``cache_loc``
+        (the sink page for every other token)."""
+        pages = self.draft_tail_pages
+        page = pages.page
+        if cache_loc.shape[0] != sum(batch.extend_lens):
+            raise RuntimeError(
+                "DSpark prefill draft tail pool: the write ids do not match the "
+                f"batch ({cache_loc.shape[0]} != {sum(batch.extend_lens)})."
+            )
+        kv_page = (cache_loc // page).cpu().numpy()
+        req_to_token = self.model_runner.req_to_token_pool.req_to_token
+        offset = 0
+        for index, req in enumerate(batch.reqs):
+            prefix, count = batch.prefix_lens[index], batch.extend_lens[index]
+            if count <= 0:
+                continue
+            owner = req.cache_request_handle
+            first = pages.first_page(len(req.full_untruncated_fill_ids))
+            if not pages.is_admitted(owner) and prefix > first * page:
+                # Not admitted through the linker's gate: hold what the prefix
+                # has of the window (nothing if a page of it has no draft KV).
+                row = int(batch.req_pool_indices[index])
+                window = req_to_token[row, first * page : prefix : page] // page
+                if not pages.pin(owner, window.cpu().tolist(), admitted=True):
+                    pages.stats["ungated_prefix_without_draft"] += 1
+            # One entry per page: the extend's first token and every page start.
+            positions = prefix + np.arange(count)
+            starts = np.flatnonzero(positions % page == 0)
+            if not len(starts) or starts[0] != 0:
+                starts = np.concatenate(([0], starts))
+            position_pages = positions[starts] // page
+            pages.place(
+                owner,
+                kv_page[offset + starts].tolist(),
+                int(np.searchsorted(position_pages, first)),
+                admitted=True,
+            )
+            offset += count
+        return pages.rows(cache_loc)
 
     def inject_prefill(
         self,

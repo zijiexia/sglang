@@ -175,10 +175,15 @@ class DSparkDraftTailSender:
     sends_floor = False
     sends_target_rows = True
 
-    def __init__(self, *, pool, window_left: int, context_cap: int = 0):
+    def __init__(
+        self, *, pool, window_left: int, context_cap: int = 0, tail_pages=None
+    ):
         self.pool = pool
         self.window_left = int(window_left)
         self.context_cap = int(context_cap)
+        # SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL: the draft pool is small and
+        # this maps a target KV page to its draft page.
+        self.tail_pages = tail_pages
 
     def ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         return self.pool.get_contiguous_buf_infos()
@@ -193,4 +198,16 @@ class DSparkDraftTailSender:
         token lives at the target's slot id."""
         page = self.pool.page_size
         floor = draft_tail_floor(seq_len, self.window_left, page, self.context_cap)
-        return (req_to_token[req_pool_idx, floor:seq_len:page] // page).to(torch.int32)
+        kv_pages = req_to_token[req_pool_idx, floor:seq_len:page] // page
+        if self.tail_pages is None:
+            return kv_pages.to(torch.int32)
+        draft_pages = self.tail_pages.draft_pages(kv_pages.cpu().numpy())
+        # Every page of the window is pinned by the request; counted, never
+        # hidden, if one is not there.
+        self.tail_pages.stats["sent_pages"] += len(draft_pages)
+        self.tail_pages.stats["sent_pages_without_draft"] += int(
+            (draft_pages == 0).sum()
+        )
+        return torch.as_tensor(
+            draft_pages, dtype=torch.int32, device=req_to_token.device
+        )

@@ -247,6 +247,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # draft_store_tail.py.
         draft_tail_tokens = int(extra_config.pop("draft_tail_tokens", 0) or 0)
         self.draft_tail = None
+        # SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL: the draft pool's page table.
+        draft_tail_pages = (
+            getattr(self.pools[PoolName.DRAFT].device_pool, "draft_tail_pages", None)
+            if PoolName.DRAFT in self.pools
+            else None
+        )
+        if draft_tail_pages is not None and (
+            draft_tail_tokens != draft_tail_pages.window
+        ):
+            raise ValueError(
+                "The prefill draft KV tail pool keeps draft KV for the last "
+                f"{draft_tail_pages.window} tokens of a prompt; the linker needs "
+                f"draft_tail_tokens={draft_tail_pages.window}, got {draft_tail_tokens}."
+            )
         if draft_tail_tokens:
             if self.load_mode != "owned":
                 raise ValueError("draft_tail_tokens requires load_mode 'owned'.")
@@ -260,7 +274,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     f"draft_tail_tokens={draft_tail_tokens} is below the draft "
                     f"model's sliding window of {window} tokens."
                 )
-            self.draft_tail = DraftStoreTail(draft_tail_tokens, self.page_size)
+            self.draft_tail = DraftStoreTail(
+                draft_tail_tokens, self.page_size, pages=draft_tail_pages
+            )
             logger.info(
                 "Mooncake direct linker draft tail: draft KV stored for the last "
                 "%d tokens of a prompt (draft window %s)",

@@ -2010,6 +2010,15 @@ class Envs:
     # Measurement only: send at most this many draft rows per request (0 = the
     # whole window). Lowers real acceptance; set the same on both roles.
     SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT = EnvInt(0)
+    # With the tail ring and the linker's draft_tail_tokens: the PREFILL server
+    # keeps draft KV only for pages in the last window of a request, in a small
+    # pool with a page table (speculative/dspark_components/
+    # dspark_prefill_draft_pages.py), instead of one row per target KV slot.
+    # Ignored on the decode server.
+    SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL = EnvBool(False)
+    # Pages of that pool; 0 sizes it from the request rows (a window's pages for
+    # each row and for 32 loads), -n for each row and n loads.
+    SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL_PAGES = EnvInt(0)
     # Disable the compact-slot SWA window lookup for compact MLA drafts.
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.

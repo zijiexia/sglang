@@ -808,6 +808,10 @@ def _sidecar_draft_entries(
                 page_size,
                 indices_from_pool=PoolName.KV,
             )
+            tail_pages = getattr(draft_pool, "draft_tail_pages", None)
+            if tail_pages is not None:
+                # A prefill draft tail pool is addressed through its page table.
+                entry._index_mapper = tail_pages.map_indices
         entries.append(entry)
     return entries
 
