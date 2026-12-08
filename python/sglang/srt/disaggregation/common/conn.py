@@ -885,7 +885,7 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
+        if msg[0] not in (b"BOOTSTRAP", b"REBIND", b"ABORT"):
             return False
         try:
             room = int(msg[1])
@@ -897,6 +897,11 @@ class CommonKVManager(BaseKVManager):
             self._notify_bootstrap(
                 room, self.deferred_bootstrap.register(room, endpoint)
             )
+            return True
+        if msg[0] == b"REBIND":
+            # Late decode-rank binding: another decode rank takes the room over
+            # after readiness; later status goes to it.
+            self._notify_bootstrap(room, self.deferred_bootstrap.rebind(room, endpoint))
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
@@ -2746,6 +2751,9 @@ class CommonKVReceiver(BaseKVReceiver):
         self.init_time: Optional[float] = None
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
+        # Late decode-rank binding: this rank takes over a room whose prefill
+        # is already complete, so init() sends REBIND instead of BOOTSTRAP.
+        self.rebind: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
@@ -2825,7 +2833,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 with lock:
                     sock.send_multipart(
                         [
-                            b"BOOTSTRAP",
+                            b"REBIND" if self.rebind else b"BOOTSTRAP",
                             str(self.bootstrap_room).encode("ascii"),
                             self.kv_mgr.local_ip.encode("ascii"),
                             str(self.kv_mgr.rank_port).encode("ascii"),
@@ -3191,6 +3199,19 @@ class CommonKVReceiver(BaseKVReceiver):
         )
         if self.kv_mgr.defer_decode_allocation:
             self._owns_bootstrap_room = False
+
+    def detach(self) -> None:
+        """Drop the room on this rank without telling prefill (late decode-rank
+        binding): the request moves to another rank, which rebinds the room.
+        Nothing was published from here, so there is nothing to abort."""
+        with self._lifecycle_lock:
+            if not self._owns_bootstrap_room:
+                return
+            self.abort_notified = True
+            self.conclude_state = KVPoll.Failed
+            self._clear()
+            with self.kv_mgr.failure_lock:
+                self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
