@@ -253,6 +253,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if PoolName.DRAFT in self.pools
             else None
         )
+        if draft_tail_pages is None and PoolName.DRAFT in self.pools:
+            from sglang.srt.speculative.dspark_components.dspark_prefill_draft_pages import (
+                prefill_draft_tail_pool_enabled,
+            )
+
+            if prefill_draft_tail_pool_enabled(
+                getattr(server_args, "disaggregation_mode", None)
+            ):
+                raise ValueError(
+                    "SGLANG_DSPARK_PREFILL_DRAFT_KV_TAIL_POOL=1, but the draft "
+                    "KV pool the linker was given has no page table."
+                )
         if draft_tail_pages is not None and (
             draft_tail_tokens != draft_tail_pages.window
         ):

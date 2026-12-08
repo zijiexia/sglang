@@ -161,6 +161,11 @@ class TargetHiddenKvInjector:
             swa_loc = iteration_ids.write_ids(
                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
             )
+        if self.draft_tail_pages is not None and swa_loc is not None:
+            raise RuntimeError(
+                "DSpark prefill draft tail pool: the draft pool has a window "
+                "sub-pool, which the page table does not cover."
+            )
         return PrefillPlacement(cache_loc, positions, state_slot, final_pos, swa_loc)
 
     def _place_tail_pages(
