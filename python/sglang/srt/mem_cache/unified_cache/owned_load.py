@@ -125,6 +125,8 @@ class OwnedLoads:
         self.lookups: dict[CacheRequestHandle, _Lookup] = {}
         # Requests whose device-held prefix had its store leases renewed.
         self.renewed: set[CacheRequestHandle] = set()
+        # Draft tail: the device prefix length each request was last checked at.
+        self.tail_checked: dict[CacheRequestHandle, int] = {}
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
         # hashes, submit time) until every rank has its answer.
@@ -192,6 +194,7 @@ class OwnedLoads:
         """The request left (finished, aborted, or its attempt was abandoned)."""
         self._end_drain(request)
         self.renewed.discard(request)
+        self.tail_checked.pop(request, None)
         lookup = self.pending_lookups.pop(request, None)
         if lookup is not None:
             # A lookup writes no device memory: nothing to wait for.
@@ -232,6 +235,7 @@ class OwnedLoads:
             future.cancel()
         self.pending_lookups.clear()
         self.renewed.clear()
+        self.tail_checked.clear()
         self.lookups.clear()
         self.arrival.clear()
         self.adopted.clear()
@@ -404,6 +408,25 @@ class OwnedLoads:
             self._set_plain(request, _PLAIN_FINAL, "unsupported")
             return None, lookups_left
         page = cache.page_size
+        if (
+            self.wrapper.draft_tail is not None
+            and self.tail_checked.get(request, -1) < start
+        ):
+            # The device prefix must carry the draft KV of the request's last
+            # window. A page read without it caps the prefix there, on every
+            # rank alike; the cap holds for the request's later matches too,
+            # and the request computes from there. Checked again only when
+            # the prefix has grown.
+            self.tail_checked[request] = start
+            cap = self.wrapper.draft_tail_device_cap(req, start)
+            agreed = torch.tensor([start if cap is None else cap], dtype=torch.int)
+            cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+            if agreed.item() < start:
+                req.draft_tail_prefix_cap = int(agreed.item())
+                self.counters["draft_tail_device_caps"] += 1
+                self.counters["draft_tail_capped_tokens"] += start - agreed.item()
+                req.init_next_round_input(cache, cow_mamba=False)
+                start = req.prefix_len
         key = RadixKey(
             req.full_untruncated_fill_ids,
             extra_key=req.extra_key,
@@ -457,6 +480,7 @@ class OwnedLoads:
         ]
         if any(t is None for t in lookups):
             return _Lookup(start, start, [])
+        wrapper.set_draft_tail(lookups, req, start)
         if self.async_lookup:
             future = None
             try:
@@ -510,6 +534,7 @@ class OwnedLoads:
         ]
         restorable: list[int] = []
         if not any(t is None for t in lookups):
+            wrapper.set_draft_tail(lookups, req, start)
             try:
                 restorable = wrapper.cache_linker.lookup(req.rid, lookups)
             except Exception:
@@ -613,6 +638,13 @@ class OwnedLoads:
                     break
                 load.component_transfers.append((component, transfer))
             if len(load.component_transfers) == len(wrapper._components):
+                transfers = [t for _, t in load.component_transfers]
+                first = wrapper.set_draft_tail(transfers, req, start)
+                if wrapper.draft_tail is not None:
+                    kv = next(t for t in transfers if t.name == PoolName.KV)
+                    wrapper.draft_tail.mark_loaded(
+                        wrapper._kv_pages(kv.device_indices), first
+                    )
                 load.future = wrapper.cache_linker.prefetch(
                     [t for _, t in load.component_transfers]
                 )
@@ -932,6 +964,16 @@ class OwnedLoads:
             # Device-held prefixes renewed in the store, and how much of them
             # the store no longer had.
             **{f"renew_{k}": v for k, v in sorted(self.wrapper.renew_stats.items())},
+            **self._draft_tail_state(),
+        }
+
+    def _draft_tail_state(self) -> dict[str, int]:
+        tail = self.wrapper.draft_tail
+        if tail is None:
+            return {}
+        return {
+            "draft_tail_pages_without_draft": len(tail.missing),
+            **{f"draft_tail_{k}": v for k, v in sorted(tail.stats.items())},
         }
 
     def _maybe_log(self) -> None:

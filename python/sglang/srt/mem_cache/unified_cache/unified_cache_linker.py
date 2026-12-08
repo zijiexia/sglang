@@ -401,6 +401,8 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids: list[str] = []
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
+        # The request whose insert is walking the tree (draft tail only).
+        self.insert_req: Optional[Req] = None
         self.inflight_load_index = -1
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
@@ -1017,6 +1019,7 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(t is None for t in transfers):
             return
+        self.set_draft_tail(transfers, req, 0)
         present = None
         try:
             present = self.cache_linker.renew(transfers)
@@ -1064,6 +1067,7 @@ class UnifiedCacheLinkerWrapper:
             ),
             keys=list(hashes[present:device_pages]),
         )
+        self.set_draft_tail([transfer], req, present * page)
         # The pages stay on the device until the write has been acknowledged.
         lock_params = cache.inc_lock_ref(req.last_node).to_dec_params()
         try:
@@ -1086,6 +1090,69 @@ class UnifiedCacheLinkerWrapper:
                 (device_pages - present) * page
             )
             self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
+
+    # ---- draft tail: draft KV kept for the last window of a prompt ----
+
+    @property
+    def draft_tail(self):
+        return getattr(self.cache_linker, "draft_tail", None)
+
+    def set_draft_tail(
+        self, transfers: Sequence[PoolTransfer], req: Optional[Req], first_token: int
+    ) -> int:
+        """Tell the store which pages of these transfers, a span starting at
+        ``first_token``, need draft KV for ``req``; returns the first one."""
+        tail = self.draft_tail
+        if tail is None:
+            return 0
+        prompt = len(req.full_untruncated_fill_ids) if req is not None else None
+        first = 0
+        for transfer in transfers:
+            if transfer.name == PoolName.KV and transfer.keys:
+                first = tail.tail_from(prompt, first_token, len(transfer.keys))
+                transfer.tail_from = first
+        return first
+
+    def _kv_pages(self, device_indices: torch.Tensor) -> list[int]:
+        page = self.cache.page_size
+        return (device_indices[::page] // page).tolist()
+
+    def begin_insert(self, req: Req, values: torch.Tensor) -> None:
+        """An insert of ``req``'s record ``values`` (slot per token, from the
+        prompt's start) is about to walk the tree."""
+        tail = self.draft_tail
+        if tail is None:
+            return
+        self.insert_req = req
+        if not tail.missing:
+            return
+        # The pages this request computed carry their draft KV; the ones it
+        # took from the tree or loaded keep what they had.
+        page = self.cache.page_size
+        loaded_end = 0
+        if getattr(req, "storage_hit_start", None) is not None:
+            loaded_end = req.storage_hit_start + (req.storage_hit_length or 0)
+        first = -(-max(req.kv.cache_protected_len, loaded_end) // page) * page
+        if first < len(values):
+            tail.mark_computed(self._kv_pages(values[first:]))
+
+    def end_insert(self) -> None:
+        self.insert_req = None
+
+    def draft_tail_device_cap(self, req: Req, device_len: int) -> Optional[int]:
+        """Where ``req``'s device prefix has to stop because a page of its
+        draft window was read without draft KV; None when it is whole."""
+        tail = self.draft_tail
+        if tail is None or not tail.missing:
+            return None
+        page = self.cache.page_size
+        first = tail.first_page(len(req.full_untruncated_fill_ids))
+        if first * page >= device_len:
+            return None
+        slots = self.cache.path_device_indices(req.last_node)
+        window = slots[first * page : device_len // page * page]
+        missing = tail.first_missing(self._kv_pages(window))
+        return None if missing is None else (first + missing) * page
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
@@ -1297,8 +1364,33 @@ class UnifiedCacheLinkerWrapper:
             kept.append(transfer)
         return kept
 
+    def _set_offload_draft_tail(
+        self, node_id: NodeId, transfers: list[PoolTransfer]
+    ) -> None:
+        """Draft KV is written for the pages of the node that lie in the
+        inserting request's last window, and never from rows that hold none."""
+        tail = self.draft_tail
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        if tail is None or kv is None or not kv.keys:
+            return
+        page = self.cache.page_size
+        info = self.cache.tree_core.collect_path_info([node_id])[0][-1]
+        first = self.set_draft_tail(
+            transfers, self.insert_req, info.path_end - len(kv.keys) * page
+        )
+        if tail.missing and first < len(kv.keys):
+            kv_pages = self._kv_pages(kv.device_indices[first * page :])
+            holes = [i for i, kv_page in enumerate(kv_pages) if kv_page in tail.missing]
+            if holes:
+                tail.stats["offload_pages_without_draft"] += len(holes)
+                first += holes[-1] + 1
+                kv.tail_from = first
+        tail.stats["offload_pages"] += len(kv.keys)
+        tail.stats["offload_draft_pages"] += len(kv.keys) - first
+
     def _offload_node(self, node_id: NodeId, transfers: list[PoolTransfer]) -> None:
         cache = self.cache
+        self._set_offload_draft_tail(node_id, transfers)
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
         try:
             queued = self.cache_linker.offload(

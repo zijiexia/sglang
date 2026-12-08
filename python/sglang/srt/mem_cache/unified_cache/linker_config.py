@@ -35,6 +35,17 @@ def parse_linker_load_options(
         "pack_page_objects"
     ):
         raise ValueError("Linker pack_page_split needs pack_page_objects.")
+    # Mooncake backend: keep draft KV in the store for the last N tokens of a
+    # prompt only (0: every page). Needs request-owned loads.
+    draft_tail_tokens = backend_config.get("draft_tail_tokens", 0)
+    if (
+        isinstance(draft_tail_tokens, bool)
+        or not isinstance(draft_tail_tokens, int)
+        or draft_tail_tokens < 0
+    ):
+        raise ValueError("Linker draft_tail_tokens must be a non-negative integer.")
+    if draft_tail_tokens and load_mode != "owned":
+        raise ValueError("Linker draft_tail_tokens needs load_mode 'owned'.")
     if not isinstance(prefetch_async_lookup, bool):
         raise ValueError("Linker prefetch_async_lookup must be a boolean.")
     return load_mode, prefetch_policy, prefetch_async_lookup, backend_config

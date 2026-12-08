@@ -21,6 +21,10 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     _page_pack_layout,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.unified_cache.draft_store_tail import (
+    DraftStoreTail,
+    draft_sliding_window,
+)
 from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
@@ -64,6 +68,11 @@ class MemoryStore:
                 ctypes.string_at(ptr, size) for ptr, size in zip(key_ptrs, key_sizes)
             )
         return [0] * len(keys)
+
+    def batch_put_from(self, keys, ptrs, sizes, config=None):
+        return self.batch_put_from_multi_buffers(
+            keys, [[ptr] for ptr in ptrs], [[size] for size in sizes], config
+        )
 
     def batch_get_into_multi_buffers(self, keys, ptrs, sizes):
         results = []
@@ -151,6 +160,7 @@ def make_linker(
     groups=False,
     seed=0,
     index_mapper=None,
+    tail_tokens=0,
 ):
     """A direct linker over CPU pools; only the Mooncake transport is fake."""
     linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
@@ -186,13 +196,17 @@ def make_linker(
     storage._use_group_semantics = groups
     storage._supports_session_ids = False
     storage._replicate_config_cls = SimpleNamespace
+    linker.draft_tail = DraftStoreTail(tail_tokens, PAGE) if tail_tokens else None
+    storage.tail_pools = (PoolName.DRAFT,) if tail_tokens else ()
     (
         storage.page_pack_pools,
         storage.page_pack_suffix,
         linker.page_pack_offsets,
         storage.page_pack_head,
     ) = (
-        _page_pack_layout(linker.pools, {}, "cp0_pp0", split=split)
+        _page_pack_layout(
+            linker.pools, {}, "cp0_pp0", split=split, apart=storage.tail_pools
+        )
         if packed
         else ((), "", {}, 0)
     )
@@ -235,23 +249,31 @@ def page_bytes(linker, pages):
     ]
 
 
-def page_transfer(keys, pages=None, index_base=0):
+def page_transfer(keys, pages=None, index_base=0, tail_from=None):
     """The tree's one logical transfer: keys plus token-level device indices."""
     indices = None
     if pages is not None:
         indices = torch.tensor(
             [index_base + p * PAGE + i for p in pages for i in range(PAGE)]
         )
-    return [PoolTransfer(name=PoolName.KV, keys=list(keys), device_indices=indices)]
+    return [
+        PoolTransfer(
+            name=PoolName.KV,
+            keys=list(keys),
+            device_indices=indices,
+            tail_from=tail_from,
+        )
+    ]
 
 
-def offload(linker, keys, pages, index_base=0):
-    assert linker.offload(page_transfer(keys, pages, index_base))
+def offload(linker, keys, pages, index_base=0, tail_from=None):
+    assert linker.offload(page_transfer(keys, pages, index_base, tail_from))
     return linker.offload_results.get(timeout=5)
 
 
-def prefetch(linker, keys, pages):
-    return linker.prefetch(page_transfer(keys, pages)).result(timeout=5)
+def prefetch(linker, keys, pages, tail_from=None):
+    transfers = page_transfer(keys, pages, tail_from=tail_from)
+    return linker.prefetch(transfers).result(timeout=5)
 
 
 def load_layer_wise(linker, keys, pages):
@@ -546,6 +568,164 @@ class TestPagePackLayout(CustomTestCase):
             parse_linker_load_options({"pack_page_objects": True, "pack_page_split": 1})
         with self.assertRaisesRegex(ValueError, "needs pack_page_objects"):
             parse_linker_load_options({"pack_page_split": True})
+
+
+TAIL_PACK_SUFFIX = "_cp0_pp0_pack1_k-indexer"
+DRAFT_SUFFIX = "_cp0_pp0_draft"
+
+
+class TestDraftStoreTail(CustomTestCase):
+    """Draft KV kept in the store for the last window of a prompt only."""
+
+    KEYS = ["a", "b", "c"]
+    SRC = [3, 5, 1]
+
+    def _linker(self, packed=True):
+        store = MemoryStore()
+        # Window of two pages; the tests pass the first tail page directly.
+        return store, make_linker(self, store, packed=packed, tail_tokens=2 * PAGE)
+
+    def _draft_keys(self, store):
+        return sorted(k for k in store.objects if k.endswith(DRAFT_SUFFIX))
+
+    def test_tail_window_in_pages(self):
+        tail = DraftStoreTail(4096, 128)
+        self.assertEqual(tail.first_page(1000), 0)
+        self.assertEqual(tail.first_page(4096 + 127), 0)
+        self.assertEqual(tail.first_page(4096 + 128), 1)
+        # A span of 10 pages starting at token 1280 (page 10), prompt 10,000:
+        # the window starts in page 46, past the span.
+        self.assertEqual(tail.tail_from(10000, 1280, 10), 10)
+        self.assertEqual(tail.tail_from(6000, 1280, 10), 4)
+        self.assertEqual(tail.tail_from(3000, 1280, 10), 0)
+        # No prompt length: every page needs its draft KV.
+        self.assertEqual(tail.tail_from(None, 1280, 10), 0)
+
+    def test_pages_read_without_draft_are_remembered_until_computed(self):
+        tail = DraftStoreTail(4096, 128)
+        tail.mark_loaded([7, 8, 9], 2)
+        self.assertEqual(tail.missing, {7, 8})
+        self.assertEqual(tail.first_missing([9, 8, 7]), 1)
+        self.assertIsNone(tail.first_missing([9, 10]))
+        tail.mark_computed([8])
+        tail.mark_loaded([7], 0)
+        self.assertEqual(tail.missing, set())
+
+    def test_draft_window_is_read_from_the_draft_config(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as path:
+            self.assertIsNone(draft_sliding_window(path))
+            with open(f"{path}/config.json", "w") as f:
+                json.dump({"text_config": {"sliding_window": 4096}}, f)
+            self.assertEqual(draft_sliding_window(path), 4096)
+        self.assertIsNone(draft_sliding_window(None))
+
+    def test_page_object_drops_the_draft_and_only_tail_pages_get_one(self):
+        for packed in (True, False):
+            with self.subTest(packed=packed):
+                store, linker = self._linker(packed)
+                self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=1))
+                self.assertEqual(
+                    self._draft_keys(store), [f"{k}{DRAFT_SUFFIX}" for k in "bc"]
+                )
+                self.assertEqual(len(store.objects[f"b{DRAFT_SUFFIX}"]), 4)
+                if packed:
+                    for key in self.KEYS:
+                        self.assertEqual(
+                            len(store.objects[f"{key}{TAIL_PACK_SUFFIX}"]),
+                            PAGE_BYTES - PAGE * DRAFT_BYTES,
+                        )
+                    self.assertEqual(len(store.objects), 5)
+                else:
+                    # The unpacked keys are today's; only fewer are written.
+                    self.assertEqual(len(store.objects), 8)
+
+    def test_no_draft_object_when_the_tail_starts_past_the_pages(self):
+        store, linker = self._linker()
+        self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=3))
+        self.assertEqual(self._draft_keys(store), [])
+        self.assertEqual(len(store.objects), 3)
+
+    def test_hit_needs_the_draft_of_tail_pages_only(self):
+        store, linker = self._linker()
+        self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=1))
+        store.exist_calls.clear()
+        self.assertEqual(
+            linker.lookup("r", page_transfer(self.KEYS, tail_from=1)), [1, 2, 3]
+        )
+        # The draft of the page before the tail was not asked about.
+        self.assertNotIn(f"a{DRAFT_SUFFIX}", sum(store.exist_calls, []))
+        # A request whose window reaches back to page a cannot use the hit.
+        self.assertEqual(linker.lookup("r", page_transfer(self.KEYS, tail_from=0)), [])
+        # No tail on the query: every page's draft is required.
+        self.assertEqual(linker.lookup("r", page_transfer(self.KEYS)), [])
+        # A missing tail page cuts the hit back to it.
+        del store.objects[f"c{DRAFT_SUFFIX}"]
+        self.assertEqual(
+            linker.lookup("r", page_transfer(self.KEYS, tail_from=1)), [1, 2]
+        )
+        self.assertEqual(linker.renew(page_transfer(self.KEYS, tail_from=1)), 2)
+        self.assertEqual(linker.renew(page_transfer(self.KEYS, tail_from=3)), 3)
+
+    def test_read_fills_the_draft_of_tail_pages_only(self):
+        for packed in (True, False):
+            with self.subTest(packed=packed):
+                store, linker = self._linker(packed)
+                self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=1))
+                want = snapshot(linker)
+                for buffer in buffers(linker):
+                    buffer.zero_()
+                dst = [0, 2, 4]
+                self.assertTrue(prefetch(linker, self.KEYS, dst, tail_from=1))
+                got = snapshot(linker)
+                for index, (pool_want, pool_got) in enumerate(zip(want, got)):
+                    rows = pool_want.shape[0] // PAGES
+                    view = lambda t: t.reshape(PAGES, rows, -1)  # noqa: E731
+                    is_draft = index == len(want) - 1
+                    filled = dst[1:] if is_draft else dst
+                    source = self.SRC[1:] if is_draft else self.SRC
+                    self.assertTrue(
+                        torch.equal(view(pool_got)[filled], view(pool_want)[source])
+                    )
+                    rest = [p for p in range(PAGES) if p not in filled]
+                    self.assertFalse(torch.any(view(pool_got)[rest]))
+
+    def test_read_fails_when_a_tail_draft_object_is_gone(self):
+        store, linker = self._linker()
+        self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=1))
+        del store.objects[f"b{DRAFT_SUFFIX}"]
+        self.assertFalse(prefetch(linker, self.KEYS, [0, 2, 4], tail_from=1))
+        # The same pages for a request that does not need that draft.
+        self.assertTrue(prefetch(linker, self.KEYS, [0, 2, 4], tail_from=2))
+
+    def test_a_later_prompt_adds_the_draft_of_a_stored_page(self):
+        store, linker = self._linker()
+        self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=2))
+        store.put_calls.clear()
+        self.assertTrue(offload(linker, self.KEYS, self.SRC, tail_from=1))
+        self.assertEqual(sum(store.put_calls, []), [f"b{DRAFT_SUFFIX}"])
+
+    def test_read_or_write_without_a_tail_is_refused(self):
+        _, linker = self._linker()
+        with self.assertRaisesRegex(ValueError, "has no tail"):
+            linker.offload(page_transfer(self.KEYS, self.SRC))
+        with self.assertRaisesRegex(ValueError, "has no tail"):
+            linker.prefetch(page_transfer(self.KEYS, [0, 2, 4]))
+
+    def test_switch_is_validated(self):
+        _, _, _, backend = parse_linker_load_options(
+            {"load_mode": "owned", "draft_tail_tokens": 4096}
+        )
+        self.assertEqual(backend, {"draft_tail_tokens": 4096})
+        with self.assertRaisesRegex(ValueError, "needs load_mode 'owned'"):
+            parse_linker_load_options({"draft_tail_tokens": 4096})
+        for bad in (True, -1, "4096"):
+            with self.assertRaisesRegex(ValueError, "non-negative integer"):
+                parse_linker_load_options(
+                    {"load_mode": "owned", "draft_tail_tokens": bad}
+                )
 
 
 if __name__ == "__main__":
