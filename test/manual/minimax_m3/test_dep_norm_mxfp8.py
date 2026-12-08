@@ -19,8 +19,8 @@ import torch
 H = 6144
 EPS = 1e-6
 # One row, both rows of a CTA, an odd tail, each scale row group (32, 64, 96)
-# and the 128-row ceiling.
-ROWS = [1, 2, 3, 8, 31, 32, 33, 64, 65, 97, 127, 128]
+# a full 128-row scale tile, and two and three tiles.
+ROWS = [1, 2, 3, 8, 31, 32, 33, 64, 65, 97, 127, 128, 129, 192, 300, 384]
 # FlashInfer's own geometry, then one row per CTA.
 WIDTHS = [0, 128, 256]
 
@@ -137,3 +137,83 @@ def test_bf16_norm_matches_stock(rows: int, spread: float, width: int):
         add_rmsnorm(got_x, got_res, weight, EPS, weight_bias=1.0, threads_per_row=width)
         assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
         assert torch.equal(_u8(got_x), _u8(want_x)), "norm"
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("rows", [1, 2, 33, 96, 128, 129, 144, 192, 256, 384])
+@pytest.mark.parametrize("spread", [0.0, 3.0])
+def test_shared_addend_matches_separate_add(rows: int, spread: float, width: int):
+    """SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED: one launch for
+    ``bf16(x + shared) + residual`` gives the bytes of the BF16 add followed
+    by the MXFP8-writing norm."""
+    from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import add_rmsnorm_mxfp8
+
+    for seed in range(3):
+        x, residual, weight = _inputs(rows, 3000 * rows + seed, spread)
+        shared, _, _ = _inputs(rows, 5000 * rows + seed, spread)
+        if seed == 1:
+            # Sums that round: addends many binades apart, and near-cancelling.
+            shared = shared * 257.0
+            shared[:, ::7] = -x[:, ::7] * 1.0078125
+        want_res, want_q, want_sf = _stock(x + shared, residual, weight)
+        x_in, shared_in, got_res = x.clone(), shared.clone(), residual.clone()
+        got_q, got_sf = add_rmsnorm_mxfp8(
+            x_in,
+            got_res,
+            weight,
+            EPS,
+            weight_bias=1.0,
+            threads_per_row=width,
+            shared=shared_in,
+        )
+        assert torch.equal(_u8(x_in), _u8(x)), "x was written"
+        assert torch.equal(_u8(shared_in), _u8(shared)), "shared was written"
+        assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
+        assert torch.equal(_u8(got_q), _u8(want_q)), "E4M3 values"
+        assert torch.equal(_u8(got_sf), _u8(want_sf)), "UE8M0 scales"
+
+
+@pytest.mark.parametrize("rows", [1, 96, 148, 192, 256, 384])
+def test_bf16_norm_with_shared_addend(rows: int):
+    """The BF16 norm with a second addend, written over that addend's partner:
+    the bytes of add, then stock add + norm. (Kernel option only: in the server
+    it measured slower than the MXFP8-writing norm at 192-256 rows.)"""
+    from sgl_kernel import gemma_fused_add_rmsnorm
+
+    from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import add_rmsnorm
+
+    for seed in range(3):
+        x, residual, weight = _inputs(rows, 7000 * rows + seed, 3.0 * (seed % 2))
+        shared, _, _ = _inputs(rows, 9000 * rows + seed, 3.0 * (seed % 2))
+        want_x, want_res = x + shared, residual.clone()
+        gemma_fused_add_rmsnorm(want_x, want_res, weight, EPS)
+        x_in, out, got_res = x.clone(), shared.clone(), residual.clone()
+        add_rmsnorm(out, got_res, weight, EPS, weight_bias=1.0, shared=x_in)
+        assert torch.equal(_u8(x_in), _u8(x)), "the MoE output was written"
+        assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
+        assert torch.equal(_u8(out), _u8(want_x)), "norm"
+
+
+@pytest.mark.parametrize("rows", [1, 8, 96, 128])
+def test_fast_sum_is_close(rows: int):
+    """SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM: the residual keeps its bytes; the
+    BF16 norm may move by one BF16 step where the sum's rounding differs."""
+    from sgl_kernel import gemma_fused_add_rmsnorm
+
+    from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import add_rmsnorm
+
+    x, residual, weight = _inputs(rows, 11000 + rows, 3.0)
+    want_x, want_res = x.clone(), residual.clone()
+    gemma_fused_add_rmsnorm(want_x, want_res, weight, EPS)
+    got_x, got_res = x.clone(), residual.clone()
+    add_rmsnorm(
+        got_x, got_res, weight, EPS, weight_bias=1.0, threads_per_row=256, fast_sum=True
+    )
+    assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
+    a, b = got_x.float(), want_x.float()
+    moved = (got_x.view(torch.int16) != want_x.view(torch.int16)).float().mean().item()
+    step = (a - b).abs() / b.abs().clamp_min(1e-30)
+    print(
+        f"fast_sum rows={rows}: {moved:.4%} of BF16 values differ, max rel {step.max().item():.2e}"
+    )
+    assert step.max().item() <= 2.0**-7, "more than one BF16 step"

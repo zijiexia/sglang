@@ -11,7 +11,7 @@ more epilogue.
 
 The hook sits in the boundary's ``attn_front`` slot, behind the fused front
 when that is enabled too (the front takes the batches it serves; this takes
-the rest up to 128 rows). Every decision reads host state only and is the same
+the rest up to 384 rows). Every decision reads host state only and is the same
 on every rank.
 
 ``SGLANG_MINIMAX_M3_DEP_NORM_MXFP8=1`` is the same under attention DP with the
@@ -100,8 +100,27 @@ def _early_release() -> bool:
     return envs.SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_EARLY_RELEASE.get()
 
 
-def _threads_per_row() -> int:
-    return envs.SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW.get()
+_sm_count: dict = {}
+
+
+def _threads_per_row(x=None) -> int:
+    """The flag's row width for the rows ``x``: a CTA per row is the faster
+    geometry only while every row gets an SM in one pass, so a larger batch
+    keeps FlashInfer's (0)."""
+    width = envs.SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW.get()
+    if width and x is not None:
+        sms = _sm_count.get(x.device)
+        if sms is None:
+            props = torch.cuda.get_device_properties(x.device)
+            sms = _sm_count[x.device] = props.multi_processor_count
+        if x.shape[0] >= sms:
+            return 0
+    return width
+
+
+def _fast_sum(width: int) -> bool:
+    """SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM, for the one-row-per-CTA geometry."""
+    return bool(width) and envs.SGLANG_MINIMAX_M3_DEP_NORM_FAST_SUM.get()
 
 
 def dep_applies() -> bool:
@@ -119,7 +138,7 @@ def dep_applies() -> bool:
 class DepInputNorm(GemmaRMSNorm):
     """A sparse-attention layer's input norm under DEP. While armed with the
     layer (:meth:`arm`, around the attention boundary's prepare for decode and
-    target-verify batches), the residual add + norm of 1-128 rows returns
+    target-verify batches), the residual add + norm of 1-384 rows returns
     :class:`NormMxfp8Output` in place of the BF16 norm; ``x`` is not written.
     Every other call, and any batch the kernel does not take, is the stock
     norm. The decision reads host state only."""
@@ -127,6 +146,49 @@ class DepInputNorm(GemmaRMSNorm):
     armed_for = None
     _usable: Optional[bool] = None
     _announced = False
+    # SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED: (MoE output, shared-expert output)
+    # the previous layer's MoE left for this norm to add; see defer_shared.
+    _deferred = None
+    _announced_shared = False
+
+    def defer_shared(self, routed, shared, forward_batch) -> bool:
+        """Called by the previous layer's MegaMoE block in place of its
+        ``routed + shared``: True when this norm's next call will add
+        ``shared`` itself (the caller then returns ``routed`` as it is).
+        Decode and target-verify batches of 1-128 BF16 rows only, the batches
+        the layer arms this norm for. Host state only."""
+        from sglang.kernels.ops.layernorm import add_rmsnorm_mxfp8_cute as kernel
+
+        mode = forward_batch.forward_mode
+        if (
+            self._usable is False
+            or not (mode.is_decode() or mode.is_target_verify())
+            or not kernel.supports(routed, shared)
+        ):
+            return False
+        if self._deferred is not None:
+            raise RuntimeError(
+                "MiniMax-M3 DEP norm: a deferred shared-expert output was never "
+                "added (SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED)"
+            )
+        object.__setattr__(self, "_deferred", (routed, shared))
+        return True
+
+    def take_deferred(self, x):
+        """The shared-expert output owed to ``x``, or None; clears it."""
+        deferred = self._deferred
+        if deferred is None:
+            return None
+        object.__setattr__(self, "_deferred", None)
+        routed, shared = deferred
+        if x is not routed:
+            # Anything but the MoE output itself would lack the shared expert.
+            raise RuntimeError(
+                "MiniMax-M3 DEP norm: the layer boundary did not hand the MoE "
+                "output to the input norm unchanged; unset "
+                "SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED"
+            )
+        return shared
 
     def arm(self, layer) -> None:
         """``layer`` (None to disarm) as a plain attribute: assigning a module
@@ -145,13 +207,19 @@ class DepInputNorm(GemmaRMSNorm):
                 why = f"norm weight is {self.weight.dtype}"
             else:
                 try:
-                    kernel.precompile(
-                        x.shape[-1],
-                        1.0,
-                        x.device,
-                        _early_release(),
-                        _threads_per_row(),
-                    )
+                    shared = envs.SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED.get()
+                    for width in {0, _threads_per_row()}:
+                        for add_shared in {False, shared}:
+                            kernel.precompile(
+                                x.shape[-1],
+                                1.0,
+                                x.device,
+                                _early_release(),
+                                width,
+                                True,
+                                add_shared,
+                                _fast_sum(width),
+                            )
                 except Exception as e:  # noqa: BLE001 - any build failure declines
                     why = f"kernel build failed: {e!r}"
             self._usable = why is None
@@ -161,7 +229,7 @@ class DepInputNorm(GemmaRMSNorm):
             return False
         if x.shape[0] > kernel.MAX_ROWS:
             # Larger batches are the stock norm's, and the unfused front's.
-            return _decline(f"more than {kernel.MAX_ROWS} rows ({x.shape[0]})")
+            return _decline(f"more than {kernel.MAX_ROWS} rows")
         return kernel.supports(x, residual) or _decline(
             f"rows {tuple(x.shape)} {x.dtype}, contiguous "
             f"{x.is_contiguous()} / {residual.is_contiguous()}"
@@ -169,6 +237,7 @@ class DepInputNorm(GemmaRMSNorm):
 
     def forward(self, x, residual=None, post_residual_addition=None, **kwargs):
         layer = self.armed_for
+        shared = self.take_deferred(x)
         if (
             layer is None
             or residual is None
@@ -176,10 +245,21 @@ class DepInputNorm(GemmaRMSNorm):
             or kwargs
             or not self._takes(layer, x, residual)
         ):
+            if shared is not None:
+                x = x + shared
             return super().forward(x, residual, post_residual_addition, **kwargs)
         from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import (
             add_rmsnorm_mxfp8,
         )
+
+        if shared is not None and not DepInputNorm._announced_shared:
+            DepInputNorm._announced_shared = True
+            logger.info(
+                "MiniMax-M3 DEP input norm adds the shared expert's output "
+                "(first: layer %s, %d rows)",
+                layer.layer_id,
+                x.shape[0],
+            )
 
         if not DepInputNorm._announced:
             DepInputNorm._announced = True
@@ -192,7 +272,9 @@ class DepInputNorm(GemmaRMSNorm):
             envs.SGLANG_MINIMAX_M3_NORM_MXFP8_COMPARE.get()
             and not torch.cuda.is_current_stream_capturing()
         )
-        before = (x.clone(), residual.clone()) if compare else None
+        before = None
+        if compare:
+            before = (x.clone() if shared is None else x + shared, residual.clone())
         data, scales = add_rmsnorm_mxfp8(
             x,
             residual,
@@ -201,7 +283,9 @@ class DepInputNorm(GemmaRMSNorm):
             weight_bias=1.0,
             # The next launch is the QKV + index GEMM.
             early_release=_early_release(),
-            threads_per_row=_threads_per_row(),
+            threads_per_row=_threads_per_row(x),
+            shared=shared,
+            fast_sum=_fast_sum(_threads_per_row(x)),
         )
         if compare:
             normed, stock_residual = before
@@ -217,7 +301,7 @@ class DepInputNorm(GemmaRMSNorm):
 
 
 class DepWideNorm(GemmaRMSNorm):
-    """A Gemma norm under DEP whose residual add + norm of 1-128 rows runs one
+    """A Gemma norm under DEP whose residual add + norm of 1-384 rows runs one
     row per CTA (SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW threads). Same
     bytes as the stock norm, which takes every other call."""
 
@@ -227,7 +311,8 @@ class DepWideNorm(GemmaRMSNorm):
     def _takes(self, x, residual) -> bool:
         from sglang.kernels.ops.layernorm import add_rmsnorm_mxfp8_cute as kernel
 
-        if x.dim() != 2 or x.shape[0] > kernel.MAX_ROWS:
+        if x.dim() != 2 or x.shape[0] > kernel.MAX_ROWS or not _threads_per_row(x):
+            # Larger batches are the stock norm's: the same kernel geometry.
             return False
         if self._usable is None:
             why = None
@@ -236,7 +321,14 @@ class DepWideNorm(GemmaRMSNorm):
             else:
                 try:
                     kernel.precompile(
-                        x.shape[-1], 1.0, x.device, False, _threads_per_row(), False
+                        x.shape[-1],
+                        1.0,
+                        x.device,
+                        False,
+                        _threads_per_row(),
+                        False,
+                        False,
+                        _fast_sum(_threads_per_row()),
                     )
                 except Exception as e:  # noqa: BLE001 - any build failure declines
                     why = f"kernel build failed: {e!r}"
@@ -274,6 +366,7 @@ class DepWideNorm(GemmaRMSNorm):
             self.variance_epsilon,
             weight_bias=1.0,
             threads_per_row=_threads_per_row(),
+            fast_sum=_fast_sum(_threads_per_row()),
         )
         if compare:
             _log_wide_compare(x, residual, *super().forward(*before))

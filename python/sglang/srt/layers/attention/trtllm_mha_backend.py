@@ -1650,6 +1650,135 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         assert self.is_nvfp4_kvcache
         return self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
 
+    def _run_draft_prims_ts(
+        self,
+        query: torch.Tensor,
+        kv_cache,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        bmm1_scale,
+        bmm2_scale,
+        window_left: int,
+        q_len: int,
+        out: Optional[torch.Tensor],
+        out_dtype: torch.dtype,
+        mask_type: str = "causal",
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_OPT_DRAFT_PRIMS_TS_DECODE: the draft's fixed-query-length decode
+        on FlashInfer's task-scheduled paged decode (``prims_ts``) instead of the
+        TRT-LLM kernel. Same inputs, cache layout and scales, and the same
+        mask: each request's ``q_len`` queries are the last positions of its KV
+        length, causal among themselves. Returns None (the TRT-LLM launch then
+        runs) for anything this does not take."""
+        rows = query.shape[0]
+        batch = rows // max(q_len, 1)
+        why = None
+        if not (isinstance(kv_cache, tuple) and len(kv_cache) == 2):
+            why = f"KV cache is {type(kv_cache).__name__}"
+        elif kv_cache[0].dim() != 4:
+            why = f"K cache has {kv_cache[0].dim()} dims"
+        elif window_left is not None and window_left >= 0 and mask_type != "causal":
+            why = f"window_left {window_left} with a {mask_type} mask"
+        elif not isinstance(bmm1_scale, (int, float)) or not isinstance(
+            bmm2_scale, (int, float)
+        ):
+            why = (
+                f"scales are {type(bmm1_scale).__name__} / {type(bmm2_scale).__name__}"
+            )
+        elif query.dim() != 3 or rows == 0 or rows != batch * q_len:
+            why = f"query {tuple(query.shape)} with {q_len} queries per request"
+        elif seq_lens.shape[0] < batch or block_tables.shape[0] < batch:
+            why = (
+                f"{seq_lens.shape[0]} lengths / {block_tables.shape[0]} table rows "
+                f"for {batch} requests"
+            )
+        if why is not None:
+            return self._decline_draft_prims_ts(why)
+        # The metadata buffers may be longer than the batch (graph buckets).
+        seq_lens = seq_lens[:batch]
+        block_tables = block_tables[:batch]
+        k_cache, v_cache = kv_cache
+        heads, head_dim = query.shape[1], query.shape[2]
+        window = -1 if window_left is None else int(window_left)
+        key = (
+            batch,
+            q_len,
+            heads,
+            k_cache.shape[1],
+            head_dim,
+            query.dtype,
+            mask_type,
+            window,
+        )
+        plans = self.__dict__.setdefault("_draft_prims_ts_plans", {})
+        wrapper = plans.get(key)
+        if wrapper is None:
+            if torch.cuda.is_current_stream_capturing():
+                # Plans compile and allocate: only on eager calls (the graph
+                # runner's eager warm-up plans every captured row count).
+                return self._decline_draft_prims_ts(
+                    f"no plan for {rows} rows in capture"
+                )
+            try:
+                from flashinfer.attention.prims_ts import BatchDecodePagedTSWrapper
+
+                wrapper = BatchDecodePagedTSWrapper("HND")
+                wrapper.plan(
+                    query.device,
+                    batch,
+                    heads,
+                    k_cache.shape[1],
+                    head_dim,
+                    self.page_size,
+                    self.max_context_len,
+                    max_q_len=q_len,
+                    q_dtype=query.dtype,
+                    kv_dtype=k_cache.dtype,
+                    out_dtype=out_dtype,
+                    mask_type=mask_type,
+                    window_left=window,
+                )
+            except Exception as e:  # noqa: BLE001 - any plan failure declines
+                plans[key] = False
+                return self._decline_draft_prims_ts(f"plan failed: {e!r}")
+            plans[key] = wrapper
+            if not self.__dict__.get("_draft_prims_ts_announced"):
+                self._draft_prims_ts_announced = True
+                logger.info(
+                    "Draft decode attention on FlashInfer prims_ts (first plan: %d requests "
+                    "x %d queries, %s mask, %d heads, page %d)",
+                    batch,
+                    q_len,
+                    mask_type,
+                    heads,
+                    self.page_size,
+                )
+        if wrapper is False:
+            return None
+        if out is None:
+            out = torch.empty(
+                (rows, heads, head_dim), dtype=out_dtype, device=query.device
+            )
+        wrapper.run(
+            query.view(batch, q_len, heads, head_dim),
+            (k_cache, v_cache),
+            seq_lens,
+            block_tables,
+            softmax_scale=float(bmm1_scale),
+            output_scale=float(bmm2_scale),
+            out=out.view(batch, q_len, heads, head_dim),
+            validate=False,
+        )
+        return out
+
+    def _decline_draft_prims_ts(self, why: str) -> None:
+        seen = self.__dict__.setdefault("_draft_prims_ts_declined", set())
+        if why not in seen and len(seen) < 8:
+            seen.add(why)
+            logger.info("Draft decode attention prims_ts declined: %s", why)
+        return None
+
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -1676,6 +1805,27 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
         def run_group(group_query, group_block_tables, group_seq_lens, group_out=None):
+            if (
+                self.is_draft_runner
+                and mask is None
+                and sinks is None
+                and kv_cache_sf is None
+                and envs.SGLANG_OPT_DRAFT_PRIMS_TS_DECODE.get()
+            ):
+                done = self._run_draft_prims_ts(
+                    group_query,
+                    kv_cache,
+                    group_block_tables,
+                    group_seq_lens,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    window_left=window_left,
+                    q_len=q_len_per_req,
+                    out=group_out,
+                    out_dtype=resolved_out_dtype,
+                )
+                if done is not None:
+                    return done
             kwargs = {}
             if q_len_per_req != 1:
                 kwargs["q_len_per_req"] = q_len_per_req
@@ -2022,24 +2172,52 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     "ENCODER_ONLY target_verify requires the expanded decode "
                     "metadata (built only on the draft worker)"
                 )
-                o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                    query=q,
-                    kv_cache=kv_cache,
-                    workspace_buffer=self.workspace_buffer,
-                    block_tables=self.forward_metadata.encoder_page_table,
-                    seq_lens=self.forward_metadata.encoder_cache_seqlens,
-                    max_seq_len=self.max_context_len,
-                    bmm1_scale=bmm1_scale,
-                    bmm2_scale=bmm2_scale,
-                    window_left=layer.sliding_window_size,
-                    sinks=attention_sink,
-                    skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
-                    out=native_out,
-                    out_dtype=(None if uses_native_fp4 else self.q_data_type),
-                    kv_cache_sf=kv_cache_block_scales,
-                    q_len_per_req=1,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                )
+                o = None
+                if (
+                    envs.SGLANG_OPT_DRAFT_PRIMS_TS_DECODE.get()
+                    and self.is_draft_runner
+                    and attention_sink is None
+                    and kv_cache_block_scales is None
+                    and not uses_native_fp4
+                ):
+                    # The same single-token rows, tables and window as the
+                    # TRT-LLM launch below. (One dense launch per request block,
+                    # the reference's shape, was tried: 9.7 us against 30 here,
+                    # but the draft it produced was rejected every step, so it is
+                    # not in this tree.)
+                    window = layer.sliding_window_size
+                    o = self._run_draft_prims_ts(
+                        q,
+                        kv_cache,
+                        self.forward_metadata.encoder_page_table,
+                        self.forward_metadata.encoder_cache_seqlens,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        window_left=-1 if window is None else window,
+                        q_len=1,
+                        out=None,
+                        out_dtype=self.q_data_type,
+                        mask_type="causal",
+                    )
+                if o is None:
+                    o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                        query=q,
+                        kv_cache=kv_cache,
+                        workspace_buffer=self.workspace_buffer,
+                        block_tables=self.forward_metadata.encoder_page_table,
+                        seq_lens=self.forward_metadata.encoder_cache_seqlens,
+                        max_seq_len=self.max_context_len,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        window_left=layer.sliding_window_size,
+                        sinks=attention_sink,
+                        skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                        out=native_out,
+                        out_dtype=(None if uses_native_fp4 else self.q_data_type),
+                        kv_cache_sf=kv_cache_block_scales,
+                        q_len_per_req=1,
+                        multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    )
             elif self.forward_metadata.is_ragged_verify:
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                     query=q,

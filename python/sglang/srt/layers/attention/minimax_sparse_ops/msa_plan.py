@@ -287,6 +287,9 @@ def _check_index_heads(num_index_heads: int) -> int:
     return int(num_index_heads)
 
 
+_ROW_LAYOUT_LOGGED: set = set()
+
+
 class MSAV1DecodeIndexerPlan:
     """Graph-safe adapter from SGLang decode rows to MSA-v1 multi-head indexers."""
 
@@ -326,6 +329,7 @@ class MSAV1DecodeIndexerPlan:
         self.use_cuda_graph = bool(use_cuda_graph)
         self.use_qmul4 = bool(prefer_qmul4)
         self.fp8_fallback_scratch = fp8_fallback_scratch
+        self._row_layout_ok: bool | None = None
         self.qmul4_fallback_reason: str | None = None
         # The attention plan and the MSA wrappers read these; refresh() rewrites them.
         self.page_table = torch.empty(
@@ -411,6 +415,22 @@ class MSAV1DecodeIndexerPlan:
             dtype=torch.int32,
             device=self.device,
         )
+        # SGLANG_MINIMAX_M3_FMHA_SM100_INDEXER: the external package's indexer
+        # for a single-chunk Q8KV4 plan (None otherwise).
+        self.fmha_indexer = None
+        if self.use_qmul4 and len(self.chunks) == 1:
+            from sglang.srt.layers.attention.minimax_sparse_ops import (
+                fmha_sm100_indexer,
+            )
+
+            self.fmha_indexer = fmha_sm100_indexer.build(
+                self.page_table,
+                self.chunk_seq_lens[0],
+                num_heads=self.num_index_heads,
+                query_length=self.query_length,
+                max_pages=self.max_pages,
+                use_cuda_graph=self.use_cuda_graph,
+            )
 
     def plan(self, page_table: torch.Tensor, final_seq_lens: torch.Tensor) -> None:
         if tuple(page_table.shape) != (self.batch_size, self.max_pages):
@@ -436,6 +456,8 @@ class MSAV1DecodeIndexerPlan:
                 self.wrappers[chunk_idx].plan(self.page_table, seq_lens, **kwargs)
             if self.fp8_wrappers:
                 self.fp8_wrappers[chunk_idx].plan(self.page_table, seq_lens, **kwargs)
+        if self.fmha_indexer is not None:
+            self.fmha_indexer.update()
 
     def refresh(
         self,
@@ -475,6 +497,8 @@ class MSAV1DecodeIndexerPlan:
         # Each MSA schedule reads the chunk lengths just written.
         for shared_plan in self.shared_plans:
             shared_plan.update()
+        if self.fmha_indexer is not None:
+            self.fmha_indexer.update()
 
     def run(
         self,
@@ -547,6 +571,74 @@ class MSAV1DecodeIndexerPlan:
         # Preserve the caller's strides for attention's alias-aware copy_.
         return result
 
+    def _run_fmha_indexer(self, wrapper, q_bqhd, k_cache, k_scale, result) -> bool:
+        """Select with the external package's indexer into ``result``'s
+        [query, head, 16] base; False when this plan has none or the pool
+        views are not its page layout."""
+        if self.fmha_indexer is None:
+            return False
+        from sglang.srt.layers.attention.minimax_sparse_ops import fmha_sm100_indexer
+
+        rows_out = result.permute(1, 0, 2)
+        pages = fmha_sm100_indexer.page_view(k_cache, k_scale)
+        if pages is None or not rows_out.is_contiguous():
+            return False
+        self.fmha_indexer.run(
+            q_bqhd.reshape(-1, self.num_index_heads, 128), pages, rows_out
+        )
+        if fmha_sm100_indexer.compares():
+            fmha_sm100_indexer.log_compare(
+                rows_out, wrapper.run(q_bqhd.contiguous(), k_cache, k_scale=k_scale)
+            )
+        return True
+
+    def _topk_row_layout(self, wrapper, result: torch.Tensor) -> bool:
+        """Whether the Q8KV4 indexer's selection can store into ``result``'s
+        base in [query, head, 16] order: the flag, a ``result`` that is the
+        (1, 0, 2) permutation of a contiguous buffer, and an MSA wrapper that
+        exposes its score GEMM, score buffer and per-row page counts."""
+        ok = self._row_layout_ok
+        if ok is None:
+            ok = False
+            if envs.SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT.get():
+                why = None
+                scores = getattr(wrapper, "_proxy_scores", None)
+                counts = getattr(wrapper, "_num_valid_pages", None)
+                if (
+                    scores is None
+                    or counts is None
+                    or not hasattr(getattr(wrapper, "_proxy_score", None), "run")
+                ):
+                    why = "the MSA indexer wrapper does not expose its score stage"
+                elif (
+                    counts.dtype != torch.int32
+                    or counts.numel() != scores.shape[0] * scores.shape[1]
+                    or not counts.is_contiguous()
+                    or scores.dtype != torch.float32
+                    or not scores.is_contiguous()
+                ):
+                    why = "unexpected score or page-count buffers"
+                elif not result.permute(1, 0, 2).is_contiguous():
+                    why = "the top-k buffer is not a permuted contiguous tensor"
+                else:
+                    try:
+                        from sglang.kernels.ops.attention import minimax_msa_topk_rows
+
+                        minimax_msa_topk_rows.precompile()
+                    except Exception as e:  # noqa: BLE001 - a build failure declines
+                        why = f"kernel build failed: {e!r}"
+                ok = why is None
+                message = (
+                    "stores in attention order (SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT)"
+                    if ok
+                    else f"row layout declined: {why}"
+                )
+                if message not in _ROW_LAYOUT_LOGGED:
+                    _ROW_LAYOUT_LOGGED.add(message)
+                    logger.info("MSA-v1 decode top-k %s", message)
+            self._row_layout_ok = ok
+        return ok
+
     def _run_chunks(
         self,
         q_bqhd: torch.Tensor,
@@ -561,6 +653,24 @@ class MSAV1DecodeIndexerPlan:
             wrapper = wrappers[0]
             if result.is_contiguous():
                 wrapper.run(q_bqhd.contiguous(), k_cache, out=result, **kwargs)
+            elif k_scale is not None and self._run_fmha_indexer(
+                wrapper, q_bqhd, k_cache, k_scale, result
+            ):
+                pass
+            elif k_scale is not None and self._topk_row_layout(wrapper, result):
+                # SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT: the wrapper's score GEMM,
+                # then the selection stored straight into the attention's
+                # [query, head, 16] buffer that ``result`` is a permuted view of.
+                from sglang.kernels.ops.attention.minimax_msa_topk_rows import (
+                    msa_topk_rows,
+                )
+
+                scores = wrapper._proxy_score.run(
+                    q_bqhd.contiguous(), k_cache, k_scale, out=wrapper._proxy_scores
+                )
+                msa_topk_rows(
+                    scores, wrapper._num_valid_pages.view(-1), result.permute(1, 0, 2)
+                )
             else:
                 result.copy_(wrapper.run(q_bqhd.contiguous(), k_cache, **kwargs))
             return
