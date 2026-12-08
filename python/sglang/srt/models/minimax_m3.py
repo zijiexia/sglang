@@ -394,6 +394,9 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
+_MEGAMOE_SHARED_MODES = ("fork", "serial", "lead", "skip_timing_only")
+
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax MoE implementation using DeepEP for Expert Parallel support."""
 
@@ -569,13 +572,22 @@ class MiniMaxM3MoE(nn.Module):
         num_tokens = hidden_states.shape[0]
         # Overlap with the router and MegaMoE in any capture. Breakable capture
         # joins forked streams before each segment ends, so a break stays correct.
+        shared_mode = envs.SGLANG_MINIMAX_M3_MEGAMOE_SHARED_MODE.get()
+        if shared_mode not in _MEGAMOE_SHARED_MODES:
+            raise ValueError(
+                f"SGLANG_MINIMAX_M3_MEGAMOE_SHARED_MODE={shared_mode!r}: "
+                f"expected one of {_MEGAMOE_SHARED_MODES}"
+            )
         fork_shared = (
             self.alt_stream is not None
             and self.shared_experts is not None
             and num_tokens > 0
             and get_is_capture_mode()
+            and shared_mode in ("fork", "lead")
         )
-        if fork_shared:
+        if shared_mode == "skip_timing_only":
+            shared = None
+        elif fork_shared:
             self.alt_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self.alt_stream):
                 shared = self._forward_shared_experts(hidden_states)
@@ -608,6 +620,8 @@ class MiniMaxM3MoE(nn.Module):
                 return hidden_states
             output = self._forward_trtllm_decode(hidden_states, topk_ids, topk_weights)
             return self._add_shared(output, shared, fork_shared)
+        if fork_shared and shared_mode == "lead":
+            torch.cuda.current_stream().wait_stream(self.alt_stream)
         output = run_mega_routed_experts(
             self.experts,
             hidden_states,
