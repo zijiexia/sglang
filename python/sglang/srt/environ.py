@@ -2661,6 +2661,14 @@ class Envs:
     #         epilogue rounds the projection to BF16 first, as that GEMM stores it
     #   f32   the epilogue works on the f32 accumulator. Same output formats, but not the
     #         bytes of the unfused chain (its inputs skip that BF16 rounding); faster
+    # MiniMax-M3 decode on the MSA-v1 Q8KV4 attention with 16 query heads per KV head: where
+    # the package launches the direct grid over at least one wave of work items (the row
+    # counts whose items are a whole number of waves of one item per SM, or leave more
+    # than half a wave over: 8-9, 12-14, 17-19, 22-23 ... requests of 8 rows on 152 SMs),
+    # run the same whole items as a precomputed work list on the persistent kernel
+    # instead. Same bytes; the direct launch runs a fixed few microseconds longer inside
+    # a decode layer.
+    SGLANG_MINIMAX_M3_MSA_DECODE_WORK_LIST = EnvBool(False)
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
