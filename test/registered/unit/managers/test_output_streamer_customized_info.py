@@ -163,7 +163,11 @@ def _enter_streamer_scope(test):
     """Patch what `SchedulerOutputStreamer` reads per call, for `test`."""
     serving_patch = patch(
         "sglang.srt.managers.scheduler_components.output_streamer.get_serving",
-        return_value=SimpleNamespace(stream_interval=1, weight_version="default"),
+        return_value=SimpleNamespace(
+            stream_interval=1,
+            stream_hold_first_chunk=False,
+            weight_version="default",
+        ),
     )
     observability_patch = patch(
         "sglang.srt.managers.scheduler_components.output_streamer.get_observability",
@@ -659,7 +663,14 @@ class TestOutputStreamerRequestStats(unittest.TestCase):
 class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
     def setUp(self):
         for target, value in (
-            ("get_serving", SimpleNamespace(stream_interval=1, weight_version="v")),
+            (
+                "get_serving",
+                SimpleNamespace(
+                    stream_interval=1,
+                    stream_hold_first_chunk=False,
+                    weight_version="v",
+                ),
+            ),
             (
                 "get_observability",
                 SimpleNamespace(
@@ -749,7 +760,14 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
         storage prefetch (none on staging) and, with speculative decoding,
         verified 3 times."""
         for target, value in (
-            ("get_serving", SimpleNamespace(stream_interval=1, weight_version="v")),
+            (
+                "get_serving",
+                SimpleNamespace(
+                    stream_interval=1,
+                    stream_hold_first_chunk=False,
+                    weight_version="v",
+                ),
+            ),
             (
                 "get_observability",
                 SimpleNamespace(

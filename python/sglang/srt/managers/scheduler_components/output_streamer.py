@@ -287,6 +287,7 @@ class SchedulerOutputStreamer:
             spec_algorithm=self.spec_algorithm,
             disaggregation_mode=current_disaggregation_mode(),
             default_stream_interval=get_serving().stream_interval,
+            hold_first_chunk=get_serving().stream_hold_first_chunk,
             default_force_stream_interval=DEFAULT_FORCE_STREAM_INTERVAL,
             build_request_stats=self.build_request_stats,
             is_request_level_customized_info_key=(
@@ -460,6 +461,9 @@ class _GenerationStreamAccumulator:
     disaggregation_mode: DisaggregationMode
     default_stream_interval: int
     default_force_stream_interval: int
+    # Hold the first chunk until stream_interval tokens are ready
+    # (--stream-hold-first-chunk) instead of sending the first token at once.
+    hold_first_chunk: bool = False
     build_request_stats: Callable[[Req], RequestOutputStats]
     is_request_level_customized_info_key: Callable[[str], bool]
     current_weight_version: Optional[str]
@@ -593,15 +597,20 @@ class _GenerationStreamAccumulator:
                 )
 
                 # Send every step at the default interval of 1. Otherwise send
-                # the first token at once, then whenever at least
-                # stream_interval tokens are unsent: a step can append several
-                # tokens (speculative decoding, dLLM), so it can pass a multiple
-                # of the interval without landing on it.
+                # the first token at once (unless hold_first_chunk), then
+                # whenever at least stream_interval tokens are unsent: a step
+                # can append several tokens (speculative decoding, dLLM), so it
+                # can pass a multiple of the interval without landing on it. A
+                # finished or aborted request is sent above whatever it holds.
                 num_unsent = len(req.output_ids) - req.send_token_offset
                 should_output = (
                     stream_interval == 1
                     or num_unsent >= stream_interval
-                    or (req.send_token_offset == 0 and num_unsent > 0)
+                    or (
+                        not self.hold_first_chunk
+                        and req.send_token_offset == 0
+                        and num_unsent > 0
+                    )
                 )
 
                 if should_output:

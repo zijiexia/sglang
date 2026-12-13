@@ -281,6 +281,14 @@ class Serving(msgspec.Struct):
         int,
         "The interval (or buffer size) for streaming in terms of the token length. A smaller value makes streaming smoother, while a larger value makes the throughput higher",
     ] = 1
+    stream_hold_first_chunk: A[
+        bool,
+        "With --stream-interval N > 1, hold a streaming request's first chunk "
+        "until N output tokens are ready, or the request finishes, instead of "
+        "sending the first token at once. Every chunk then carries N tokens, "
+        "the first one included. Works on a PD decode server with either "
+        "--disaggregation-decode-first-token-stream mode.",
+    ] = False
     batch_notify_size: A[
         int,
         "Number of streaming notifications to batch before yielding to the event loop. Reduces asyncio wakeup overhead under high concurrency.",

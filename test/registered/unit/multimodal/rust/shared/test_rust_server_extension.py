@@ -420,7 +420,9 @@ def build_rust_frame_metadata_fixture() -> dict:
             patch(
                 f"{streamer_module}.get_serving",
                 return_value=SimpleNamespace(
-                    stream_interval=1, weight_version="launch"
+                    stream_interval=1,
+                    stream_hold_first_chunk=False,
+                    weight_version="launch",
                 ),
             ),
             patch(
